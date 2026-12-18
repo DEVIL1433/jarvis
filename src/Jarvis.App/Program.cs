@@ -312,7 +312,7 @@ public static class Program
                     rCare ?? "null");
                 Check("holo-cmd-unknown-honest", rUnknown != null && rUnknown.Contains("not in my hologram library"),
                     rUnknown ?? "null");
-                // v2.7.1 hologram understanding (the user photos):
+                // v2.7.1 hologram understanding (dynamo photos):
                 // 'show a car lock like' unknown, 'car' asked chat-or-core.
                 {
                     bool HoloIs(string q, string name)
@@ -438,7 +438,7 @@ public static class Program
                 double rankTea = TextVector.Rank("tea drink", "Sir likes masala tea");
                 double rankOther = TextVector.Rank("tea drink", "Sir lives in Kolkata");
                 Check("memory-vector-rank", rankTea > rankOther, $"{rankTea:F2} > {rankOther:F2}");
-                Check("memory-extract", MemoryExtract.TryExtract("my name is the user") == "Sir's name is the user" &&
+                Check("memory-extract", MemoryExtract.TryExtract("my name is dynamo") == "Sir's name is dynamo" &&
                     MemoryExtract.TryExtract("I like coffee") != null &&
                     MemoryExtract.TryExtract("my password is hunter2") == null &&
                     MemoryExtract.TryExtract("explain gravity") == null);
@@ -618,10 +618,10 @@ public static class Program
                     System.Text.Encoding.UTF8.GetBytes(s))
                     .TrimEnd('=').Replace('+', '-').Replace('/', '_');
                 string jwt = B64Url("{\"alg\":\"none\"}") + "." +
-                             B64Url("{\"sub\":\"the user\",\"exp\":4102444800}") + ".sig";
+                             B64Url("{\"sub\":\"dynamo\",\"exp\":4102444800}") + ".sig";
                 string jwtText = CyberTools.JwtDecode(jwt);
                 Check("cyber-jwt-decode",
-                    jwtText.Contains("the user") && jwtText.Contains("NOT verified"), jwtText);
+                    jwtText.Contains("dynamo") && jwtText.Contains("NOT verified"), jwtText);
                 // read-only dashboard pieces on this PC
                 var sec = CyberTools.SecurityStatus();
                 Check("cyber-security-status",
@@ -748,8 +748,10 @@ public static class Program
                     healthText.Contains("Voice") && healthText.Contains("Cyber") &&
                     healthText.Contains("Autostart"), healthText.Split('\n')[0]);
                 Check("prod-setup-text", HealthCheck.SetupStateText(dataDir).Contains("Welcome"));
-                Check("prod-version-about", AppInfo.Version == "3.4.0.0" &&
-                    AppInfo.AboutText().Contains("3.4.0.0"));
+                var a10fails = Assistant10.SelfTest();
+                Check("assistant10-v40", a10fails.Count == 0, string.Join(",", a10fails));
+                Check("prod-version-about", AppInfo.Version == "4.0.0.0" &&
+                    AppInfo.AboutText().Contains("4.0.0.0"));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;
@@ -895,7 +897,7 @@ public static class Program
                     bool webDef = ws.WebSearchEnabled;
                     ws.WebSearchEnabled = false; ws.Save();
                     Check("web-settings-toggle", webDef && !WebSettings.Load(webDir).WebSearchEnabled);
-                    // v2.6.2 typo-tolerant commands (the user: 'setting' failed)
+                    // v2.6.2 typo-tolerant commands (dynamo: 'setting' failed)
                     Check("fuzzy-setting",
                         Fuzzy.Fix("setting") == "settings" &&
                         Fuzzy.Fix("setings") == "settings" &&

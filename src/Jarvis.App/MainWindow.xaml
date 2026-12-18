@@ -202,6 +202,17 @@
             <ToggleSwitch x:Name="CyberToggle" Header="Cyber mode enabled (own PC/lab assessment only; scans need scope approval)"/>
             <TextBlock x:Name="CyberState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
             <TextBlock x:Name="AuditText" FontSize="12" FontFamily="Consolas" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <TextBlock Text="🤖 ASSISTANT v4 (briefing / phone / connectors / home)" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBox x:Name="CityBox" Header="Weather city (blank = approx by IP)"/>
+            <ToggleSwitch x:Name="BengaliVoiceToggle" Header="Bengali voice (bn_BD Piper; say 'download bengali voice')"/>
+            <PasswordBox x:Name="PhonePinBox" Header="Phone control PIN (4+ digits, LAN only)"/>
+            <TextBlock x:Name="PhoneState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <TextBox x:Name="HaUrlBox" Header="Home Assistant URL (e.g. http://192.168.1.10:8123)"/>
+            <PasswordBox x:Name="HaTokenBox" Header="Home Assistant token"/>
+            <PasswordBox x:Name="GmailTokenBox" Header="Gmail OAuth token"/>
+            <PasswordBox x:Name="SpotifyTokenBox" Header="Spotify token"/>
+            <PasswordBox x:Name="GithubTokenBox" Header="GitHub token (optional, public repo works without)"/>
+            <PasswordBox x:Name="InstagramTokenBox" Header="Instagram token"/>
             <TextBlock Text="⚙ PRODUCTION" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ToggleSwitch x:Name="BlueThemeToggle" Header="Blue theme — blue core UI (off = orange theme)"/>
             <ToggleSwitch x:Name="FullScreenToggle" Header="Start full screen (off = window mode; F11 / Alt+Enter toggles anytime)"/>

@@ -3,6 +3,20 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.0.0] - 2026-12-19
+
+### Added
+- Smart brain: profile, conversation summary, richer memory context, clear Gemini-key status.
+- Morning briefing: Open-Meteo weather, RSS news, reminders, ICS calendar, battery/security.
+- PC control (approval-gated): open any installed app, type, click, window focus/list, media keys.
+- Code helper: write/fix/explain, copy-code button, save, safe sandbox run (5s, risky code blocked).
+- Study mode: 14 networking lessons, quiz, SQLite progress.
+- Bengali voice: roman-Bengali/Bangla detection, Piper bn_BD voice download.
+- Phone control: LAN-only web page, PIN, rate limit, risky actions need PC approval.
+- Connectors framework: Gmail/Spotify/GitHub/Instagram (prepare -> confirm, honest not-connected).
+- Smart home: Home Assistant lights list/control with approval.
+- Auto-update from GitHub Releases with hash check and approval.
+
 ## [3.4.0] - 2026-12-18
 
 ### Added

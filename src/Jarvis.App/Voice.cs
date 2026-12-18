@@ -64,6 +64,7 @@ public static class VoicePaths
     public static bool WhisperReady => File.Exists(WhisperModel) && new FileInfo(WhisperModel).Length > 50_000_000;
     public static bool PiperReady => File.Exists(PiperExe) && File.Exists(PiperVoice);
     public static string StatusText() =>
+        $"Bengali voice: {(Bengali.VoiceReady ? "ready (bn_BD)" : "not downloaded — say download bengali voice")} • " +
         $"Whisper: {(WhisperReady ? "ready (base.en, local)" : "model missing")} • " +
         $"Piper: {(PiperReady ? "ready (northern male)" : "missing")} • " +
         $"Mic devices: {WaveInEvent.DeviceCount}, speakers: {WaveOut.DeviceCount}";
@@ -293,7 +294,8 @@ public sealed class VoiceService
             RedirectStandardError = true,
             WorkingDirectory = Path.GetDirectoryName(VoicePaths.PiperExe)!
         };
-        psi.ArgumentList.Add("--model"); psi.ArgumentList.Add(VoicePaths.PiperVoice);
+        string model = Bengali.IsBangla(text) && Bengali.VoiceReady && AssistantSettings.Load().BengaliVoice ? Bengali.VoicePath : VoicePaths.PiperVoice;
+        psi.ArgumentList.Add("--model"); psi.ArgumentList.Add(model);
         psi.ArgumentList.Add("--output_file"); psi.ArgumentList.Add(outWav);
         if (Math.Abs(speed - 1.0) > 0.01)
         {

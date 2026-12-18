@@ -110,6 +110,16 @@ public sealed partial class MainWindow : Window
         _effectiveQuality = _prod.SafeMode ? "Low" : _holoSettings.Quality;
         _holo.Mode = _holoSettings.Mode == "realistic" ? HoloMode.Realistic : HoloMode.Hologram;
         _voice.WakeSegmentEmpty += () => DispatcherQueue.TryEnqueue(MaybeRestartWake);
+        PhoneControl.Handler = async text =>
+        {
+            var hit = await Assistant10.TryHandleAsync(text, AskApprovalAsync,
+                async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); });
+            if (hit != null) return hit.Value.reply;
+            if (BrainRouter.LocalIntent(text) is string local) return local;
+            var br = await new BrainRouter().AskAsync(text, JarvisCore.RecentHistory());
+            return br.Text;
+        };
+        if (AssistantSettings.Load().PhoneEnabled) PhoneControl.Start();
         MaybeRestartWake(); // v2.7 wake default ON, battery/safe-mode guarded
         if (_prod.SafeMode)
             ReplyText.Text = "[Local] Safe mode ON, Sir. Wake word off, low quality. " +
@@ -388,6 +398,16 @@ public sealed partial class MainWindow : Window
             SpeakReply(prodReply.reply.Length > 220 ? prodReply.reply[..220] : prodReply.reply);
             return;
         }
+        // v4.0 all-10 assistant (briefing/PC/code/study/phone/connect/home/update)
+        if (await Assistant10.TryHandleAsync(q, AskApprovalAsync,
+                async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); }) is { } a10)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", a10.reply);
+            SetReply($"[{a10.tag}] " + a10.reply.Split('\n')[0], a10.reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(a10.reply.Length > 220 ? a10.reply[..220] : a10.reply);
+            return;
+        }
         // Milestone 7 cyber (defensive only, scope-gated scans)
         if (await CyberCommands.TryHandleAsync(q, AskApprovalAsync,
                 new ToolStore(), new PathGuard()) is { } cyber)
@@ -430,7 +450,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         // v3.1 premium route: car/sports/brand/robot -> REAL detailed
-        // GLB first, never procedural (the user rejected boxy car).
+        // GLB first, never procedural (dynamo rejected boxy car).
         if (WebModels.PremiumRoute(q) is { } premium)
         {
             if (premium.realistic) _holo.Mode = HoloMode.Realistic;
@@ -702,6 +722,19 @@ public sealed partial class MainWindow : Window
             },
         };
         stack.Children.Add(border);
+        if (!user && CodeHelper.ExtractCode(text) is string codeBlock)
+        {
+            var copyBtn = new Button { Content = "📋 Copy code", FontSize = 12,
+                HorizontalAlignment = HorizontalAlignment.Left };
+            copyBtn.Click += (s, e) =>
+            {
+                try { var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                      pkg.SetText(codeBlock);
+                      Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+                      copyBtn.Content = "✅ Copied"; } catch { }
+            };
+            stack.Children.Add(copyBtn);
+        }
         if (time.Length > 0)
             stack.Children.Add(new TextBlock
             {
@@ -1597,6 +1630,12 @@ public sealed partial class MainWindow : Window
         ProdState.Text = $"Jarvis New v{AppInfo.Version}. {Autostart.StatusText()}. " +
             $"Setup {( _prod.FirstRunDone ? "done" : "not done")}. " +
             "Backup never includes your Gemini key.";
+        var aSet = AssistantSettings.Load();
+        CityBox.Text = aSet.City;
+        BengaliVoiceToggle.IsOn = aSet.BengaliVoice;
+        HaUrlBox.Text = aSet.HaUrl;
+        PhoneState.Text = PhoneControl.Running ? "Phone: ON " + PhoneControl.Link()
+            : aSet.HasPhonePin ? "Phone: PIN set. Say 'phone control on'." : "Phone: PIN not set.";
         SettingsStatus.Text = "";
         SettingsPanel.Visibility = Visibility.Visible;
         KeyBox.Focus(FocusState.Programmatic);
@@ -1663,6 +1702,19 @@ public sealed partial class MainWindow : Window
         MemoryState.Text = $"Memories saved: {_memory.Count()}";
         AuditText.Text = string.Join("\n", new ToolStore().AuditLast(20));
         VoiceState.Text = VoicePaths.StatusText();
+        var aSave = AssistantSettings.Load();
+        aSave.City = CityBox.Text.Trim();
+        aSave.BengaliVoice = BengaliVoiceToggle.IsOn;
+        aSave.HaUrl = HaUrlBox.Text.Trim();
+        aSave.Save();
+        if (PhonePinBox.Password.Length >= 4) aSave.SetPhonePin(PhonePinBox.Password);
+        aSave.SaveSecret("ha-token", HaTokenBox.Password);
+        aSave.SaveSecret("gmail-token", GmailTokenBox.Password);
+        aSave.SaveSecret("spotify-token", SpotifyTokenBox.Password);
+        aSave.SaveSecret("github-token", GithubTokenBox.Password);
+        aSave.SaveSecret("instagram-token", InstagramTokenBox.Password);
+        PhonePinBox.Password = HaTokenBox.Password = GmailTokenBox.Password =
+            SpotifyTokenBox.Password = GithubTokenBox.Password = InstagramTokenBox.Password = "";
         SettingsStatus.Text = "Saved, Sir.";
         if (!_voiceSettings.WakeWord) { _voice.CancelListening(); _wakeArmed = false; }
         else MaybeRestartWake();
@@ -2020,7 +2072,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 vision = await GeminiVision.DescribeAsync(png, "image/png",
-                    "This is the user's PC screen. Answer in simple short English: " +
+                    "This is dynamo's PC screen. Answer in simple short English: " +
                     "what is on the screen? If there is an error message, explain " +
                     "the error and the fix step by step in simple words. Question: " + q);
             }

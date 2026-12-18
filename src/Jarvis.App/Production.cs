@@ -16,8 +16,8 @@ namespace Jarvis.App;
 
 public static class AppInfo
 {
-    public const string Version = "3.4.0.0";
-    public const string VersionShort = "3.4.0";
+    public const string Version = "4.0.0.0";
+    public const string VersionShort = "4.0.0";
     public static string AboutText() =>
         $"Jarvis New v{Version}, Sir. Native Windows hologram assistant: " +
         "Gemini main + Ollama backup brain, local Whisper/Piper voice, " +
@@ -78,7 +78,7 @@ public sealed class ProdSettings
             }
             else if (IsExistingUser(s._dir))
             {
-                // Upgrade from v2.1 or earlier: the user already set Jarvis up,
+                // Upgrade from v2.1 or earlier: dynamo already set Jarvis up,
                 // do not pop first-run wizard over his working app.
                 s.FirstRunDone = true;
                 s.SetupCompletedAt = "migrated-existing-user";

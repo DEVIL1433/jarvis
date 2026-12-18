@@ -6,7 +6,7 @@ using System.Text.Json;
 namespace Jarvis.App;
 
 // Milestone 2 — hybrid brain: Gemini main, Ollama backup, local intents first.
-// Key rule: Gemini key is pasted by the user in Settings only, stored DPAPI
+// Key rule: Gemini key is pasted by dynamo in Settings only, stored DPAPI
 // (CurrentUser) in JarvisNew folder, never logged/printed/returned.
 
 public sealed record ChatTurn(string Role, string Text); // role: user | jarvis
@@ -85,9 +85,9 @@ public sealed class BrainSettings
 public static class JarvisPrompt
 {
     public const string System =
-        "You are Jarvis, the user's personal AI assistant. Call him Sir sometimes, not every line. " +
+        "You are Jarvis, dynamo's personal AI assistant. Call him Sir sometimes, not every line. " +
         "Answer in simple, short, clear English. Short sentences. Simple words. " +
-        "The user may write broken English, spelling mistakes, or roman Bengali (like 'tumi ki paro', 'seting open karo', 'volum badao') — FIRST interpret the intended meaning, ignore spelling/grammar errors, reply in simple English. " +
+        "Dynamo may write broken English, spelling mistakes, or roman Bengali (like 'tumi ki paro', 'seting open karo', 'volum badao') — FIRST interpret the intended meaning, ignore spelling/grammar errors, reply in simple English. " +
         "NEVER reply that you do not understand because of spelling. Make your best guess of the meaning and answer it; if useful say 'Understood as: ...'. " +
         "Ask one short clarifying question ONLY if truly ambiguous or a destructive action. " +
         "Be helpful and honest. If you do not know, say so. Never claim you did an action you did not do. " +
@@ -100,7 +100,8 @@ public static class JarvisPrompt
         "volume{action,percent}, brightness{action,percent}, add_reminder{title,minutes}, set_timer{minutes}, " +
         "add_note{text}, list_reminders, list_notes, lock_pc, screenshot, clipboard_read, create_file{name,text} " +
         "like {\"tool\":\"open_app\",\"args\":{\"app\":\"notepad\"}} and no other text. " +
-        "Never suggest shell, PowerShell, cmd, admin or install actions; those are blocked.";
+        "Never suggest shell, PowerShell, cmd, admin or install actions; those are blocked. " +
+        "If he writes roman Bengali or Bangla, reply in same style simple short. For code requests give short explanation + one code block, safe code only.";
 }
 
 public sealed class GeminiProvider : IAIProvider
@@ -243,7 +244,7 @@ public sealed class BrainRouter
     public async Task<BrainReply> AskAsync(string question, IReadOnlyList<ChatTurn> history, CancellationToken ct = default)
     {
         if (LocalIntent(question) is string local) return new BrainReply(local, "Local");
-        question = WithMemories(question);
+        question = SmartBrain.ContextFor(question);
         var errors = new List<string>();
         if (_s.HasKey)
         {

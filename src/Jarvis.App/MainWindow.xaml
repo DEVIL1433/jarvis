@@ -1,0 +1,277 @@
+<Window x:Class="Jarvis.App.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:canvas="using:Microsoft.Graphics.Canvas.UI.Xaml" Title="Jarvis New">
+  <!-- Scene (Win2D) draws exact base design + live text. XAML only hosts
+       transparent input over pill + hidden settings overlay. Design unchanged. -->
+  <!-- v2.4 window mode: dark letterbox around the 1920x1080 scene,
+       Viewbox Uniform = fit, no crop, no distortion at any window size. -->
+  <Grid x:Name="RootGrid" Background="#05070A" KeyDown="OnKeyDown" KeyUp="OnKeyUp" AllowDrop="True" DragOver="OnDragOver" Drop="OnDrop">
+  <Viewbox Stretch="Uniform">
+    <Grid x:Name="SceneGrid" Width="1920" Height="1080" Background="#050302">
+      <canvas:CanvasAnimatedControl x:Name="Hologram" Draw="OnDraw" Update="OnUpdate" CreateResources="OnCreateResources"/>
+      <!-- Reply: clean glass strip above pill, max 2 lines, no overlap
+           with object label/platform. Colours warm in XAML; theme mapper
+           turns them blue in blue theme, exact orange in orange theme. -->
+      <Border x:Name="ReplyStrip" Visibility="Collapsed" HorizontalAlignment="Center" VerticalAlignment="Top"
+              Margin="0,826,0,0" Width="980" Padding="22,10" CornerRadius="16"
+              Background="#B3261606" BorderBrush="#66FF9A3C" BorderThickness="1">
+        <TextBlock x:Name="ReplyText" Text="" FontSize="20" FontFamily="Segoe UI Semilight"
+                   Foreground="#FFEBD2" TextWrapping="Wrap" TextAlignment="Center"
+                   MaxLines="2" TextTrimming="CharacterEllipsis"/>
+      </Border>
+      <Button x:Name="MicButton" Width="76" Height="76" CornerRadius="38" Background="Transparent" BorderThickness="0"
+              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="594,915,0,0" Click="OnMic"/>
+      <!-- Ask input: NO rectangle in any state. Text/caret sit directly on
+           the glass pill (scene draws pill + placeholder). All TextControl
+           state brushes transparent, no border/underline/focus visual. -->
+      <TextBox x:Name="AskBox" Width="540" Height="64" FontSize="34" FontFamily="Segoe UI" Padding="0"
+               TextAlignment="Center" VerticalContentAlignment="Center"
+               Background="Transparent" BorderBrush="Transparent" BorderThickness="0"
+               Foreground="#FFFFFF" PlaceholderForeground="Transparent"
+               UseSystemFocusVisuals="False" FocusVisualPrimaryThickness="0" FocusVisualSecondaryThickness="0"
+               HorizontalAlignment="Left" VerticalAlignment="Top" Margin="691,921,0,0" KeyDown="OnAskKey" TextChanged="OnAskTextChanged">
+        <TextBox.Resources>
+          <SolidColorBrush x:Key="TextControlBackground" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlBackgroundFocused" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlBackgroundDisabled" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlBorderBrush" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlBorderBrushPointerOver" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlBorderBrushFocused" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlBorderBrushDisabled" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlForeground" Color="#FFFFFF"/>
+          <SolidColorBrush x:Key="TextControlForegroundPointerOver" Color="#FFFFFF"/>
+          <SolidColorBrush x:Key="TextControlForegroundFocused" Color="#FFFFFF"/>
+          <SolidColorBrush x:Key="TextControlPlaceholderForeground" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlPlaceholderForegroundPointerOver" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlPlaceholderForegroundFocused" Color="Transparent"/>
+          <SolidColorBrush x:Key="TextControlSelectionHighlightColor" Color="#6645B4FF"/>
+          <SolidColorBrush x:Key="FocusVisualPrimaryBrush" Color="Transparent"/>
+          <SolidColorBrush x:Key="FocusVisualSecondaryBrush" Color="Transparent"/>
+        </TextBox.Resources>
+      </TextBox>
+      <Button Width="76" Height="76" CornerRadius="38" Background="Transparent" BorderThickness="0"
+              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="1250,915,0,0" Click="OnSend"/>
+
+      <!-- v2.5 chat panel Design 1: right tall glass panel, bubbles.
+           Covers Memory/System cards when open (mockup). Colours are
+           orange originals; theme mapper turns them blue in blue theme. -->
+      <Border x:Name="ChatPanel" Width="430" Height="620" CornerRadius="18"
+              HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,150,45,0"
+              Background="#591A0E06" BorderBrush="#CCFF9A3C" BorderThickness="1.5"
+              Padding="18,14">
+        <Border.Projection><PlaneProjection RotationY="-6"/></Border.Projection>
+        <Grid>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+          </Grid.RowDefinitions>
+          <!-- v2.5.2 glass light streak + inner highlight (see-through) -->
+          <Border x:Name="ChatGlassStreak" Grid.RowSpan="2" CornerRadius="18"
+                  Margin="-18,-14,-18,-14" IsHitTestVisible="False"
+                  BorderBrush="#55FFFFFF" BorderThickness="1">
+            <Border.Background>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                <GradientStop Color="#3DFFFFFF" Offset="0"/>
+                <GradientStop Color="#14FFFFFF" Offset="0.35"/>
+                <GradientStop Color="#00FFFFFF" Offset="0.6"/>
+                <GradientStop Color="#1AFFFFFF" Offset="1"/>
+              </LinearGradientBrush>
+            </Border.Background>
+          </Border>
+
+          <Grid Grid.Row="0">
+            <TextBlock x:Name="ChatHeader" Text="💬 CHAT" FontSize="22" FontFamily="Segoe UI Semibold"
+                       Foreground="#FFC98A" VerticalAlignment="Center"/>
+            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
+              <Button x:Name="ChatExportBtn" Content="Export" Background="#2EFFFFFF" BorderBrush="#88FFFFFF" BorderThickness="1" Foreground="#FFFFFF" FontSize="13" Padding="10,4" Click="OnExportChat"/>
+              <Button x:Name="ChatClearBtn" Content="Clear" Background="#2EFFFFFF" BorderBrush="#88FFFFFF" BorderThickness="1" Foreground="#FFFFFF" FontSize="13" Padding="10,4" Click="OnClearChat"/>
+              <Button x:Name="ChatCloseBtn" Content="✕" Background="#2EFFFFFF" BorderBrush="#88FFFFFF" BorderThickness="1" Foreground="#FFFFFF" FontSize="15" Padding="10,4" Click="OnCloseChat"/>
+            </StackPanel>
+          </Grid>
+          <ScrollViewer x:Name="ChatScroll" Grid.Row="1" Margin="0,12,0,0"
+                        VerticalScrollBarVisibility="Visible" HorizontalScrollBarVisibility="Disabled" VerticalScrollMode="Enabled">
+            <StackPanel x:Name="ChatList" Spacing="10" Padding="2,2,8,2"/>
+          </ScrollViewer>
+          <Button x:Name="ChatNewBtn" Content="↓ New message" Visibility="Collapsed"
+                  Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Bottom"
+                  Margin="0,0,0,10" Padding="16,6" CornerRadius="16" FontSize="14"
+                  Background="#CC0A3A7A" BorderBrush="#FF3CB4FF" BorderThickness="1"
+                  Foreground="#FFFFFF" Click="OnChatNewMsg"/>
+        </Grid>
+      </Border>
+      <!-- v2.7 wake indicator dot (green=listening for Jarvis) -->
+      <Border x:Name="WakeDot" Width="20" Height="20" CornerRadius="10"
+              Background="#FF35E065" BorderBrush="#CCFFFFFF" BorderThickness="1.5"
+              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="36,36,0,0"
+              IsHitTestVisible="False"/>
+      <TextBlock x:Name="WakeLabel" Text="Jarvis listening" FontSize="15"
+                 FontFamily="Segoe UI Semilight" Foreground="#BFE8FF"
+                 HorizontalAlignment="Left" VerticalAlignment="Top" Margin="64,38,0,0"
+                 IsHitTestVisible="False"/>
+      <!-- v2.7 attach file/photo/PDF button left of mic -->
+      <Button x:Name="AttachButton" Content="📎" FontFamily="Segoe UI Emoji" FontSize="24"
+              Width="64" Height="64" CornerRadius="32"
+              Background="#66261606" BorderBrush="#99FF9A3C" BorderThickness="1.5"
+              Foreground="#FFC98A" HorizontalAlignment="Left" VerticalAlignment="Top"
+              Margin="505,922,0,0" Click="OnAttach"/>
+      <!-- Chat toggle button near Ask pill -->
+      <Button x:Name="ChatButton" Content="💬" FontFamily="Segoe UI Emoji" FontSize="24" Width="64" Height="64" CornerRadius="32"
+              Background="#66261606" BorderBrush="#99FF9A3C" BorderThickness="1.5"
+              Foreground="#FFC98A" HorizontalAlignment="Left" VerticalAlignment="Top"
+              Margin="1385,922,0,0" Click="OnToggleChat"/>
+      <!-- v3.0 hologram controls toolbar (visible when model shown) -->
+      <Border x:Name="HoloToolbar" Visibility="Collapsed" CornerRadius="18"
+              Background="#4D061A30" BorderBrush="#992DAFFF" BorderThickness="1.2"
+              HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,26,0,0"
+              Padding="10,6">
+        <StackPanel Orientation="Horizontal" Spacing="6">
+          <Button x:Name="ModeButton" Content="Realistic" FontSize="15" Padding="14,6"
+                  CornerRadius="12" Background="#662DAFFF" Foreground="#FFFFFF" Click="OnHoloMode"/>
+          <Button Content="Front" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloView" Tag="front"/>
+          <Button Content="Back" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloView" Tag="back"/>
+          <Button Content="Left" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloView" Tag="left"/>
+          <Button Content="Right" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloView" Tag="right"/>
+          <Button Content="Top" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloView" Tag="top"/>
+          <Button Content="Bottom" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloView" Tag="bottom"/>
+          <Button Content="Wireframe" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloWire"/>
+          <Button Content="Reset" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloReset"/>
+          <Button Content="Info" FontSize="15" Padding="12,6" CornerRadius="12"
+                  Background="#33061A30" Foreground="#DFF4FF" Click="OnHoloInfo"/>
+        </StackPanel>
+      </Border>
+      <!-- v3.0 model info glass panel -->
+      <Border x:Name="HoloInfoPanel" Visibility="Collapsed" Width="400" CornerRadius="18"
+              Background="#4D061A30" BorderBrush="#992DAFFF" BorderThickness="1.2"
+              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="44,724,0,0"
+              Padding="18,12">
+        <StackPanel Spacing="4">
+          <TextBlock Text="MODEL INFO" FontSize="15" FontFamily="Segoe UI Semibold"
+                     Foreground="#7FD4FF"/>
+          <TextBlock x:Name="HoloInfoText" FontSize="15" FontFamily="Segoe UI Semilight"
+                     Foreground="#F2FAFF" TextWrapping="Wrap"/>
+        </StackPanel>
+      </Border>
+      <!-- Settings overlay (hidden; type "settings", F2, or Ctrl+O) -->
+      <Grid x:Name="SettingsPanel" Visibility="Collapsed" Background="#40020A18">
+        <Border Width="720" Padding="36" CornerRadius="22" Background="#66061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+                HorizontalAlignment="Center" VerticalAlignment="Center">
+          <ScrollViewer x:Name="SettingsScroll" MaxHeight="920" VerticalScrollBarVisibility="Visible" VerticalScrollMode="Enabled"><StackPanel Spacing="12">
+            <TextBlock Text="⚙ JARVIS SETTINGS" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock Text="Brain: Gemini main, Ollama local backup. Paste Gemini key here only — never in chat. Key is stored encrypted (DPAPI) on this PC."
+                       FontSize="16" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <TextBlock Text="🧠 BRAIN" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock x:Name="KeyState" FontSize="15" Foreground="#A8D4F2"/>
+            <PasswordBox x:Name="KeyBox" Header="Gemini API key" PlaceholderText="Paste key (leave blank to keep saved key)"/>
+            <TextBox x:Name="GeminiModelBox" Header="Gemini model"/>
+            <TextBox x:Name="OllamaModelBox" Header="Ollama model (backup)"/>
+            <TextBox x:Name="OllamaUrlBox" Header="Ollama URL"/>
+            <TextBlock Text="🎙 VOICE" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock x:Name="VoiceState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <ToggleSwitch x:Name="SpeakToggle" Header="Speak replies (Piper, local)"/>
+            <ToggleSwitch x:Name="MuteToggle" Header="Mute voice"/>
+            <ToggleSwitch x:Name="WakeToggle" Header="Wake word 'Jarvis' — say Jarvis + command (pauses under 30% battery)"/>
+            <TextBlock Text="🪟 WINDOWS TOOLS" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <ToggleSwitch x:Name="ToolsToggle" Header="Windows tools enabled"/>
+            <ToggleSwitch x:Name="ApprovalToggle" Header="Approval always for sensitive (level 2) actions — locked on" IsOn="True" IsEnabled="False"/>
+            <TextBlock Text="Recent tool audit (last 20)" FontSize="15" Foreground="#A8D4F2"/>
+            <TextBlock Text="🔷 HOLOGRAM 3D" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <ComboBox x:Name="QualityBox" Header="Hologram quality">
+              <ComboBoxItem Content="Low"/><ComboBoxItem Content="Medium"/><ComboBoxItem Content="High"/>
+            </ComboBox>
+            <ToggleSwitch x:Name="AutoRotateToggle" Header="Auto-rotate hologram object"/>
+            <ToggleSwitch x:Name="RealisticModeToggle" Header="Realistic mode default (off = hologram mode)"/>
+            <ToggleSwitch x:Name="WebModelsToggle" Header="Web models — unknown object: search web, download free model, add to library"/>
+            <TextBlock x:Name="HoloListText" FontSize="13" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <TextBlock Text="🧠 AGENTS + MEMORY" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <ToggleSwitch x:Name="MemoryToggle" Header="Long-term memory enabled"/>
+            <ToggleSwitch x:Name="AgentsToggle" Header="Agents enabled (multi-step tasks)"/>
+            <ToggleSwitch x:Name="AutoExtractToggle" Header="Auto-remember clear facts (my name is…, I like…)"/>
+            <TextBlock x:Name="MemoryState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+              <Button Content="Export memory" Click="OnExportMemory"/>
+              <Button Content="Clear all memory" Click="OnClearMemory"/>
+            </StackPanel>
+            <TextBlock Text="🛡 CYBER MODE (DEFENSIVE ONLY)" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <ToggleSwitch x:Name="CyberToggle" Header="Cyber mode enabled (own PC/lab assessment only; scans need scope approval)"/>
+            <TextBlock x:Name="CyberState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <TextBlock x:Name="AuditText" FontSize="12" FontFamily="Consolas" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <TextBlock Text="⚙ PRODUCTION" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <ToggleSwitch x:Name="BlueThemeToggle" Header="Blue theme — blue core UI (off = orange theme)"/>
+            <ToggleSwitch x:Name="FullScreenToggle" Header="Start full screen (off = window mode; F11 / Alt+Enter toggles anytime)"/>
+            <ToggleSwitch x:Name="WebToggle" Header="Web search online (say: search online topic)"/>
+            <ToggleSwitch x:Name="TrayToggle" Header="Close button hides to tray (Ctrl+Space show/hide, tray menu Quit)"/>
+            <ToggleSwitch x:Name="ChatToggle" Header="Chat panel open (right side; Ctrl+H or say 'chat' toggles)"/>
+            <ToggleSwitch x:Name="AutostartToggle" Header="Start Jarvis New with Windows (this user only, approval needed)"/>
+            <ToggleSwitch x:Name="AutoQualityToggle" Header="Auto quality by FPS / battery"/>
+            <ToggleSwitch x:Name="SafeModeToggle" Header="Safe mode (no wake word, low quality, next start)"/>
+            <TextBlock x:Name="ProdState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+              <Button Content="Backup now" Click="OnBackupNow"/>
+              <Button Content="Health check" Click="OnHealthCheck"/>
+              <Button Content="Setup wizard" Click="OnOpenSetup"/>
+            </StackPanel>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+              <Button Content="Save" Click="OnSaveSettings"/>
+              <Button Content="Test brain" Click="OnTestBrain"/>
+              <Button Content="Test voice" Click="OnTestVoice"/>
+              <Button Content="Close" Click="OnCloseSettings"/>
+            </StackPanel>
+            <TextBlock x:Name="SettingsStatus" FontSize="16" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+          </StackPanel></ScrollViewer>
+        </Border>
+      </Grid>
+      <!-- First-run setup overlay (M8; type "setup" to reopen) -->
+      <Grid x:Name="SetupPanel" Visibility="Collapsed" Background="#40020A18">
+        <Border Width="720" Padding="36" CornerRadius="22" Background="#66061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+                HorizontalAlignment="Center" VerticalAlignment="Center">
+          <StackPanel Spacing="14">
+            <TextBlock Text="⚙ JARVIS NEW SETUP" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock x:Name="SetupText" FontSize="17" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+              <Button Content="Test voice" Click="OnSetupTestVoice"/>
+              <Button Content="Open settings" Click="OnSetupOpenSettings"/>
+              <Button Content="Finish setup" Click="OnFinishSetup"/>
+              <Button Content="Skip" Click="OnFinishSetup"/>
+            </StackPanel>
+            <TextBlock x:Name="SetupStatus" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+          </StackPanel>
+        </Border>
+      </Grid>
+      <!-- Agent task progress overlay -->
+      <Grid x:Name="TaskPanel" Visibility="Collapsed" Background="#33020A18">
+        <Border Width="640" Padding="30" CornerRadius="22" Background="#66061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+                HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,120,0,0">
+          <StackPanel Spacing="10">
+            <TextBlock Text="🤖 AGENT TASK" FontSize="22" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock x:Name="TaskText" FontSize="16" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <Button Content="Cancel task" Click="OnCancelTask"/>
+          </StackPanel>
+        </Border>
+      </Grid>
+      <!-- Approval overlay for level-2 tool actions (exact action + target) -->
+      <Grid x:Name="ApprovalPanel" Visibility="Collapsed" Background="#40020A18">
+        <Border Width="640" Padding="36" CornerRadius="22" Background="#66061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+                HorizontalAlignment="Center" VerticalAlignment="Center">
+          <StackPanel Spacing="14">
+            <TextBlock Text="🛡 APPROVAL NEEDED" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock x:Name="ApprovalText" FontSize="18" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <TextBlock Text="Approve only if this is exactly what you asked. No answer in 60 seconds = denied."
+                       FontSize="14" FontFamily="Segoe UI Semilight" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <StackPanel Orientation="Horizontal" Spacing="12">
+              <Button Content="Approve" Click="OnApprove"/>
+              <Button Content="Deny" Click="OnDeny"/>
+            </StackPanel>
+          </StackPanel>
+        </Border>
+      </Grid>
+    </Grid>
+  </Viewbox>
+  </Grid>
+</Window>

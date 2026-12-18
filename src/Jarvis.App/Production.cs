@@ -1,0 +1,497 @@
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Data.Sqlite;
+using Microsoft.Win32;
+
+namespace Jarvis.App;
+
+// Milestone 8 — production polish: first-run setup state, autostart
+// (HKCU Run, user only, default OFF, approval-gated in UI), backup/export
+// (never includes brain-key.dpapi), crash log + safe mode, health check,
+// version/about, local-file update check (honest: no update server),
+// auto quality by FPS/battery, log rotation. Design/features unchanged.
+
+public static class AppInfo
+{
+    public const string Version = "3.4.0.0";
+    public const string VersionShort = "3.4.0";
+    public static string AboutText() =>
+        $"Jarvis New v{Version}, Sir. Native Windows hologram assistant: " +
+        "Gemini main + Ollama backup brain, local Whisper/Piper voice, " +
+        "Windows tools with approval policy, 3D hologram objects, " +
+        "agents + long-term memory, defensive cyber mode. " +
+        "Data folder: " + JarvisCore.DataDir + ". " +
+        "Say 'health check', 'backup jarvis', 'setup', or 'settings'. " +
+        "F11 or Alt+Enter toggles full screen / window mode. " +
+        "Say 'chat' or press Ctrl+H for the chat panel. Ctrl+Space show/hide from any app; " +
+        "say 'Jarvis' wake word; drop a file/photo/PDF to read it; ask 'what is on my screen'; " +
+        "50 hologram objects, drag to rotate.";
+}
+
+public sealed class ProdSettings
+{
+    public bool FirstRunDone { get; set; } = false;
+    public bool AutoQuality { get; set; } = true;
+    public bool SafeMode { get; set; } = false;
+    public string Theme { get; set; } = "blue"; // v2.3 default blue, orange restorable
+    // v2.4 window mode: start full screen (current behaviour) first time,
+    // then remember last mode + window bounds (physical pixels).
+    public bool StartFullScreen { get; set; } = true;
+    public int WindowX { get; set; } = 0;
+    public int WindowY { get; set; } = 0;
+    public int WindowWidth { get; set; } = 0;
+    public int WindowHeight { get; set; } = 0;
+    // v2.5 chat panel: open by default (he asked to see chats), persist choice.
+    public bool ChatPanelOpen { get; set; } = true;
+    public bool MinimizeToTray { get; set; } = true; // v2.7 close X -> tray
+    public string SetupCompletedAt { get; set; } = "";
+
+    readonly string _dir;
+    public ProdSettings(string? dir = null) => _dir = dir ?? JarvisCore.DataDir;
+    string JsonPath => Path.Combine(_dir, "production-settings.json");
+    public string SafeModeFlagPath => Path.Combine(_dir, "safemode.flag");
+
+    public static ProdSettings Load(string? dir = null)
+    {
+        var s = new ProdSettings(dir);
+        try
+        {
+            if (File.Exists(s.JsonPath))
+            {
+                using var doc = JsonDocument.Parse(File.ReadAllText(s.JsonPath));
+                var r = doc.RootElement;
+                if (r.TryGetProperty("FirstRunDone", out var a)) s.FirstRunDone = a.GetBoolean();
+                if (r.TryGetProperty("AutoQuality", out var b)) s.AutoQuality = b.GetBoolean();
+                if (r.TryGetProperty("SafeMode", out var c)) s.SafeMode = c.GetBoolean();
+                if (r.TryGetProperty("SetupCompletedAt", out var d)) s.SetupCompletedAt = d.GetString() ?? "";
+                if (r.TryGetProperty("Theme", out var th)) s.Theme = th.GetString() == "orange" ? "orange" : "blue";
+                if (r.TryGetProperty("StartFullScreen", out var fs)) s.StartFullScreen = fs.GetBoolean();
+                if (r.TryGetProperty("WindowX", out var wx)) s.WindowX = wx.GetInt32();
+                if (r.TryGetProperty("WindowY", out var wy)) s.WindowY = wy.GetInt32();
+                if (r.TryGetProperty("WindowWidth", out var ww)) s.WindowWidth = ww.GetInt32();
+                if (r.TryGetProperty("WindowHeight", out var wh)) s.WindowHeight = wh.GetInt32();
+                if (r.TryGetProperty("ChatPanelOpen", out var cp)) s.ChatPanelOpen = cp.GetBoolean();
+                if (r.TryGetProperty("MinimizeToTray", out var mt)) s.MinimizeToTray = mt.GetBoolean();
+            }
+            else if (IsExistingUser(s._dir))
+            {
+                // Upgrade from v2.1 or earlier: the user already set Jarvis up,
+                // do not pop first-run wizard over his working app.
+                s.FirstRunDone = true;
+                s.SetupCompletedAt = "migrated-existing-user";
+                s.Save();
+            }
+        }
+        catch { /* corrupt -> defaults */ }
+        if (File.Exists(s.SafeModeFlagPath)) s.SafeMode = true;
+        return s;
+    }
+
+    // Existing data (db + brain settings) means this is not a first run.
+    public static bool IsExistingUser(string dir) =>
+        File.Exists(Path.Combine(dir, "jarvis.db")) &&
+        new FileInfo(Path.Combine(dir, "jarvis.db")).Length > 0 &&
+        File.Exists(Path.Combine(dir, "brain-settings.json"));
+
+    public void Save()
+    {
+        Directory.CreateDirectory(_dir);
+        File.WriteAllText(JsonPath, JsonSerializer.Serialize(
+            new { FirstRunDone, AutoQuality, SafeMode, SetupCompletedAt, Theme,
+                  StartFullScreen, WindowX, WindowY, WindowWidth, WindowHeight, ChatPanelOpen, MinimizeToTray },
+            new JsonSerializerOptions { WriteIndented = true }));
+        try
+        {
+            if (SafeMode) File.WriteAllText(SafeModeFlagPath, DateTime.Now.ToString("o"));
+            else if (File.Exists(SafeModeFlagPath)) File.Delete(SafeModeFlagPath);
+        }
+        catch { }
+    }
+
+    public void CompleteSetup()
+    {
+        FirstRunDone = true;
+        SetupCompletedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm");
+        Save();
+    }
+}
+
+// v2.4 window-mode pure logic (selftested without a GUI).
+public static class WindowModePolicy
+{
+    public const int MinWidth = 960, MinHeight = 540;
+    public static bool Toggle(bool fullScreen) => !fullScreen;
+    // Command text -> true=full screen, false=window, null=not a window command.
+    public static bool? ParseCommand(string t) => Fuzzy.Fix(t) switch
+    {
+        "window mode" or "window" or "windowed" or "windowed mode" or
+        "exit full screen" or "exit fullscreen" or "leave full screen" => false,
+        "full screen" or "fullscreen" or "full-screen" or
+        "full screen mode" or "fullscreen mode" => true,
+        _ => null,
+    };
+    public static bool IsToggleCommand(string t) =>
+        Fuzzy.Fix(t) is "toggle full screen" or "toggle fullscreen" or "toggle window mode";
+    // Default window: 1280x720 (or work-area fit), centred.
+    public static (int x, int y, int w, int h) DefaultBounds(
+        int workX, int workY, int workW, int workH)
+    {
+        int w = Math.Clamp(1280, MinWidth, Math.Max(MinWidth, workW));
+        int h = Math.Clamp(720, MinHeight, Math.Max(MinHeight, workH));
+        if (w > workW) w = workW;
+        if (h > workH) h = workH;
+        return (workX + Math.Max(0, (workW - w) / 2),
+                workY + Math.Max(0, (workH - h) / 2), w, h);
+    }
+    // Clamp saved bounds into the work area; invalid size -> default.
+    public static (int x, int y, int w, int h) ClampBounds(
+        int x, int y, int w, int h, int workX, int workY, int workW, int workH)
+    {
+        if (w < MinWidth || h < MinHeight)
+            return DefaultBounds(workX, workY, workW, workH);
+        w = Math.Min(w, workW); h = Math.Min(h, workH);
+        x = Math.Clamp(x, workX, workX + Math.Max(0, workW - w));
+        y = Math.Clamp(y, workY, workY + Math.Max(0, workH - h));
+        return (x, y, w, h);
+    }
+}
+
+// Autostart: HKCU Run key, current user only, no admin. Default OFF.
+public static class Autostart
+{
+    public const string DefaultValueName = "JarvisNew";
+    const string RunKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
+
+    public static string ExePath =>
+        Environment.ProcessPath ?? Path.Combine(JarvisCore.DataDir, "JarvisNew.exe");
+
+    public static bool IsEnabled(string valueName = DefaultValueName)
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(RunKey);
+            return k?.GetValue(valueName) is string v && v.Length > 0;
+        }
+        catch { return false; }
+    }
+
+    public static string? CurrentValue(string valueName = DefaultValueName)
+    {
+        try
+        {
+            using var k = Registry.CurrentUser.OpenSubKey(RunKey);
+            return k?.GetValue(valueName) as string;
+        }
+        catch { return null; }
+    }
+
+    public static void Set(bool enabled, string? exePath = null,
+        string valueName = DefaultValueName)
+    {
+        using var k = Registry.CurrentUser.CreateSubKey(RunKey)
+            ?? throw new InvalidOperationException("HKCU Run key unavailable");
+        if (enabled) k.SetValue(valueName, "\"" + (exePath ?? ExePath) + "\"");
+        else k.DeleteValue(valueName, throwOnMissingValue: false);
+    }
+
+    public static string StatusText() => IsEnabled()
+        ? "Autostart with Windows: ON (HKCU Run, this user only)"
+        : "Autostart with Windows: OFF (default)";
+}
+
+public static class CrashLog
+{
+    public static string PathFor(string? dir = null) =>
+        Path.Combine(dir ?? JarvisCore.DataDir, "crash.log");
+
+    public static void Write(Exception ex, string where, string? dir = null)
+    {
+        try
+        {
+            string d = dir ?? JarvisCore.DataDir;
+            Directory.CreateDirectory(d);
+            string text = $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} CRASH {where}: " +
+                $"{ex.GetType().Name}: {Scrub(ex.Message)}\n" +
+                Scrub(ex.StackTrace ?? "") + "\n---\n";
+            File.AppendAllText(PathFor(dir), text);
+            LogRotation.Rotate(PathFor(dir), 1_000_000, keep: 2);
+        }
+        catch { /* crash logging must never crash */ }
+    }
+
+    // Never let a key/token-shaped string into the crash log.
+    public static string Scrub(string s) =>
+        System.Text.RegularExpressions.Regex.Replace(s,
+            @"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*\S+", "$1=***");
+
+    public static string LastLines(int n = 12, string? dir = null)
+    {
+        try
+        {
+            if (!File.Exists(PathFor(dir))) return "No crash log yet, Sir. Good.";
+            var lines = File.ReadAllLines(PathFor(dir));
+            return string.Join("\n", lines.TakeLast(n));
+        }
+        catch (Exception ex) { return "Crash log unreadable: " + ex.Message; }
+    }
+}
+
+public static class LogRotation
+{
+    // Rotate path -> path.1 -> path.2 ... when over maxBytes. Best effort.
+    public static void Rotate(string path, long maxBytes, int keep = 3)
+    {
+        try
+        {
+            if (!File.Exists(path) || new FileInfo(path).Length <= maxBytes) return;
+            for (int i = keep - 1; i >= 1; i--)
+            {
+                string src = path + "." + i, dst = path + "." + (i + 1);
+                if (File.Exists(src)) File.Move(src, dst, overwrite: true);
+            }
+            File.Move(path, path + ".1", overwrite: true);
+        }
+        catch { }
+    }
+}
+
+// Auto quality: user setting is the ceiling; FPS/battery can step down.
+public static class QualityPolicy
+{
+    public static int Rank(string q) => q switch { "Low" => 0, "Medium" => 1, _ => 2 };
+    public static string Name(int r) => r switch { <= 0 => "Low", 1 => "Medium", _ => "High" };
+    public static int ParticleBudget(string q) => q switch
+    { "Low" => 8000, "Medium" => 18000, _ => HologramScene.ParticleCount };
+
+    public static string Decide(string userQuality, string current,
+        double fps, int batteryPercent, bool charging)
+    {
+        int ceiling = Rank(userQuality);
+        if (!charging && batteryPercent >= 0)
+        {
+            if (batteryPercent < 15) ceiling = Math.Min(ceiling, 0);
+            else if (batteryPercent < 30) ceiling = Math.Min(ceiling, 1);
+        }
+        int cur = Math.Min(Rank(current), ceiling);
+        if (fps > 0 && fps < 30 && cur > 0) cur--;          // v3.2: below 30 step down (LOD target drops)
+        else if (fps >= 50 && cur < ceiling) cur++;          // headroom: step up
+        return Name(cur);
+    }
+}
+
+public static class BackupService
+{
+    // Files/folders that go into a backup. brain-key.dpapi is NEVER included.
+    public static readonly string[] ForbiddenNames =
+        { "brain-key.dpapi", "jarvis.log", "crash.log", "selftest.log" };
+
+    public static string CreateBackup(string? dataDir = null, string? destFolder = null)
+    {
+        string data = dataDir ?? JarvisCore.DataDir;
+        string dest = destFolder ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JarvisNotes");
+        Directory.CreateDirectory(dest);
+        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        string zipPath = Path.Combine(dest, $"jarvis-backup-{stamp}.zip");
+        for (int i = 2; File.Exists(zipPath); i++)
+            zipPath = Path.Combine(dest, $"jarvis-backup-{stamp}-{i}.zip"); // no overwrite
+
+        var included = new List<string>();
+        using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+        {
+            void AddFile(string fullPath, string entry)
+            {
+                if (ForbiddenNames.Contains(Path.GetFileName(fullPath),
+                        StringComparer.OrdinalIgnoreCase)) return;
+                if (!File.Exists(fullPath)) return;
+                zip.CreateEntryFromFile(fullPath, entry.Replace('\\', '/'),
+                    CompressionLevel.Optimal);
+                included.Add(entry);
+            }
+            void AddFolder(string folder, string entryPrefix)
+            {
+                if (!Directory.Exists(folder)) return;
+                foreach (string f in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
+                {
+                    string rel = Path.GetRelativePath(folder, f);
+                    AddFile(f, entryPrefix + "/" + rel.Replace('\\', '/'));
+                }
+            }
+
+            AddFile(Path.Combine(data, "jarvis.db"), "jarvis.db");
+            foreach (string f in Directory.Exists(data)
+                         ? Directory.GetFiles(data, "*-settings.json") : Array.Empty<string>())
+                AddFile(f, Path.GetFileName(f));
+            AddFolder(Path.Combine(data, "skills"), "skills");
+            AddFolder(Path.Combine(data, "plugins"), "plugins");
+            // Models: list only (name + size), model files stay on the PC.
+            var modelLines = new List<string>();
+            string modelsDir = Path.Combine(data, "models");
+            if (Directory.Exists(modelsDir))
+                foreach (string f in Directory.GetFiles(modelsDir))
+                    modelLines.Add($"{Path.GetFileName(f)}\t{new FileInfo(f).Length} bytes");
+            var listEntry = zip.CreateEntry("models-list.txt");
+            using (var w = new StreamWriter(listEntry.Open()))
+                w.Write(modelLines.Count == 0 ? "(no imported models)\n"
+                    : string.Join("\n", modelLines) + "\n");
+            included.Add("models-list.txt");
+
+            var manifest = zip.CreateEntry("backup-manifest.txt");
+            using (var w = new StreamWriter(manifest.Open()))
+            {
+                w.WriteLine($"Jarvis New backup v{AppInfo.Version}");
+                w.WriteLine($"Created: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
+                w.WriteLine("Contains: database, settings, skills, plugins, models list.");
+                w.WriteLine("NOT included (by design): brain-key.dpapi (Gemini key), " +
+                            "voice models, hologram model files, logs.");
+                w.WriteLine("Files:");
+                foreach (string e in included) w.WriteLine("- " + e);
+            }
+        }
+        return zipPath;
+    }
+
+    public static List<string> ListEntries(string zipPath)
+    {
+        using var zip = ZipFile.OpenRead(zipPath);
+        return zip.Entries.Select(e => e.FullName).ToList();
+    }
+
+    public static string RestoreInfoText() =>
+        "Restore is manual and approval-gated, Sir (never automatic):\n" +
+        "1. Close Jarvis New.\n" +
+        "2. Keep a copy of the current jarvis.db first.\n" +
+        "3. Unzip the backup and copy jarvis.db, *-settings.json, skills\\ " +
+        "and plugins\\ into " + JarvisCore.DataDir + ".\n" +
+        "4. Gemini key is not in any backup: paste it again in Settings if needed.\n" +
+        "5. Open Jarvis New and say 'health check'.";
+}
+
+// Local-file update check only. Honest: there is no Jarvis update server.
+public static class UpdateCheck
+{
+    public static (bool newerFound, string text) Check(string? folder = null)
+    {
+        string dir = folder ?? Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        var current = Version.Parse(AppInfo.Version);
+        string? bestName = null; Version? best = null;
+        try
+        {
+            if (Directory.Exists(dir))
+                foreach (string f in Directory.GetFiles(dir, "JarvisNew-Setup-v*.exe"))
+                {
+                    var m = System.Text.RegularExpressions.Regex.Match(
+                        Path.GetFileName(f), @"v(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?");
+                    if (!m.Success) continue;
+                    var v = new Version(int.Parse(m.Groups[1].Value),
+                        int.Parse(m.Groups[2].Value),
+                        m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0,
+                        m.Groups[4].Success ? int.Parse(m.Groups[4].Value) : 0);
+                    if (best == null || v > best) { best = v; bestName = Path.GetFileName(f); }
+                }
+        }
+        catch { }
+        if (best != null && best > current)
+            return (true, $"Newer installer found in Downloads: {bestName} " +
+                $"(v{best}), Sir. Current is v{AppInfo.Version}. " +
+                "Run it to upgrade; your data is kept. (Local file check only, no server.)");
+        return (false, $"No newer Jarvis installer in Downloads, Sir. " +
+            $"Current v{AppInfo.Version}" +
+            (bestName != null ? $", newest installer file is {bestName}." : ".") +
+            " Update check is local-file only; there is no update server.");
+    }
+}
+
+public static class HealthCheck
+{
+    static (int chats, int memories) DbCounts(string dbPath)
+    {
+        try
+        {
+            if (!File.Exists(dbPath)) return (0, 0);
+            using var c = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly");
+            c.Open();
+            int Count(string sql)
+            {
+                try
+                {
+                    using var cmd = c.CreateCommand();
+                    cmd.CommandText = sql;
+                    return Convert.ToInt32(cmd.ExecuteScalar());
+                }
+                catch { return 0; }
+            }
+            return (Count("SELECT COUNT(*) FROM messages"),
+                    Count("SELECT COUNT(*) FROM memory_facts"));
+        }
+        catch { return (0, 0); }
+    }
+
+    public static string Run(string? dataDir = null)
+    {
+        string data = dataDir ?? JarvisCore.DataDir;
+        var sb = new StringBuilder();
+        sb.AppendLine($"Health check, Sir — Jarvis New v{AppInfo.Version}");
+        var prod = ProdSettings.Load(data);
+        sb.AppendLine($"- App: v{AppInfo.Version}, first-run setup " +
+            $"{(prod.FirstRunDone ? "done" : "not done (say setup)")}, " +
+            $"safe mode {(prod.SafeMode ? "ON" : "off")}, " +
+            $"auto quality {(prod.AutoQuality ? "on" : "off")}");
+        var (chats, memories) = DbCounts(Path.Combine(data, "jarvis.db"));
+        sb.AppendLine(File.Exists(Path.Combine(data, "jarvis.db"))
+            ? $"- Database: OK, {chats} chats, {memories} memories"
+            : "- Database: WARN, jarvis.db missing (created on first chat)");
+        var brain = BrainSettings.Load(data);
+        sb.AppendLine($"- Brain: Gemini {brain.GeminiModel} " +
+            $"(key {(brain.HasKey ? "saved, encrypted" : "not saved — Ollama/local only")}), " +
+            $"Ollama backup {brain.OllamaModel}");
+        bool whisper = File.Exists(Path.Combine(data, "voice", "ggml-base.en.bin"));
+        bool piper = File.Exists(Path.Combine(data, "voice", "piper", "piper.exe"));
+        sb.AppendLine($"- Voice: Whisper {(whisper ? "ready" : "WARN model missing")}, " +
+            $"Piper {(piper ? "ready" : "WARN missing")}, " +
+            $"mic devices {NAudio.Wave.WaveInEvent.DeviceCount}");
+        sb.AppendLine($"- Tools: {(ToolSettings.Load(data).ToolsEnabled ? "enabled" : "disabled")}, " +
+            "approval for sensitive actions locked on, shell blocked");
+        sb.AppendLine($"- Hologram: {MeshLibrary.Names.Length} library objects, " +
+            $"quality {HologramSettings.Load(data).Quality}");
+        var agents = AgentSettings.Load(data);
+        sb.AppendLine($"- Agents/memory: agents {(agents.AgentsEnabled ? "on" : "off")}, " +
+            $"memory {(agents.MemoryEnabled ? "on" : "off")}");
+        sb.AppendLine($"- Theme: {prod.Theme} (say theme blue / theme orange)");
+        sb.AppendLine($"- Cyber: {(CyberSettings.Load(data).CyberEnabled ? "on (defensive only)" : "off")}");
+        sb.AppendLine("- " + Autostart.StatusText());
+        try
+        {
+            var drive = new DriveInfo(Path.GetPathRoot(data) ?? "C:\\");
+            sb.AppendLine($"- Disk: {drive.AvailableFreeSpace / 1_000_000_000.0:F1} GB free, " +
+                $"battery {HologramScene.BatteryText()}");
+        }
+        catch { sb.AppendLine("- Disk: unknown"); }
+        long logSize = File.Exists(Path.Combine(data, "jarvis.log"))
+            ? new FileInfo(Path.Combine(data, "jarvis.log")).Length : 0;
+        sb.AppendLine($"- Logs: jarvis.log {logSize / 1024} KB (rotates at 2 MB), " +
+            $"crash log {(File.Exists(CrashLog.PathFor(data)) ? "present (say crash log)" : "none")}");
+        sb.AppendLine("- " + UpdateCheck.Check().text);
+        return sb.ToString().TrimEnd();
+    }
+
+    public static string SetupStateText(string? dataDir = null)
+    {
+        string data = dataDir ?? JarvisCore.DataDir;
+        var brain = BrainSettings.Load(data);
+        bool whisper = File.Exists(Path.Combine(data, "voice", "ggml-base.en.bin"));
+        bool piper = File.Exists(Path.Combine(data, "voice", "piper", "piper.exe"));
+        return "Welcome to Jarvis New, Sir.\n" +
+            $"- Mic devices found: {NAudio.Wave.WaveInEvent.DeviceCount} " +
+            "(allow microphone in Windows Settings > Privacy if 0)\n" +
+            $"- Voice listen (Whisper local): {(whisper ? "ready" : "model missing")}\n" +
+            $"- Voice speak (Piper local): {(piper ? "ready" : "missing")}\n" +
+            $"- Brain key (Gemini, optional): {(brain.HasKey ? "saved" : "not saved — Ollama/local works without it")}\n" +
+            "- Paste a Gemini key only in Settings, never in chat.\n" +
+            "Buttons: Test voice, Open settings, Finish setup.";
+    }
+}

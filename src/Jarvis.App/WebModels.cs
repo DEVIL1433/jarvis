@@ -1,0 +1,474 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace Jarvis.App;
+
+// v2.8 web model library (the user idea): unknown hologram object ->
+// search free no-key web catalogs -> download .glb -> validate ->
+// save into models\library with metadata -> show. Next time offline.
+//
+// Sources researched 18 Dec 2026:
+// - Khronos glTF Sample Assets (GitHub raw + API index): no key.
+//   Per-model licences, mostly CC0 / CC-BY; known non-usable models
+//   are deny-listed below (Duck SCEA, DamagedHelmet NC, BrainStem
+//   Poser, Dragon* Stanford, Sponza CRYENGINE, EnvironmentTest Adobe,
+//   PlaysetLightTest NC-SA, VirtualCity testing-only).
+// - three.js example models (GitHub raw + API index): no key.
+// - Poly Pizza: API needs a free account key -> not used (no key).
+// - Poly Haven: no key, CC0, but models are .gltf + external .bin /
+//   textures, not single .glb -> not used (glb-only safety rule).
+// - Kenney / Quaternius: manual zip packs / via Poly Pizza key ->
+//   not used directly.
+// Safety: https allowlist hosts only, .glb only, max 30 MB streamed,
+// GLB magic/version/length checked, no external buffer/image refs,
+// triangle cap, SHA256 + source/licence metadata saved beside model.
+
+public sealed record WebModelEntry(string Name, string Keywords, string Url,
+                                   string Source, string License);
+
+public sealed record WebModelResult(bool Ok, string Message, string? Path,
+                                    string DisplayName, bool FromCache,
+                                    string Source, string License);
+
+public static class WebModels
+{
+    public const long MaxBytes = 30L * 1024 * 1024;
+    public const int MaxTriangles = 450_000;
+    static readonly HashSet<string> AllowedHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "raw.githubusercontent.com", "api.github.com", "github.com",
+    };
+    static readonly HashSet<string> DenyKhronos = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Duck", "DamagedHelmet", "BrainStem", "DragonAttenuation", "CesiumMan",
+        "DragonDispersion", "Sponza", "EnvironmentTest",
+        "PlaysetLightTest", "VirtualCity",
+    };
+    const string KhronosRaw =
+        "https://raw.githubusercontent.com/KhronosGroup/glTF-Sample-Assets/main/Models/";
+    const string ThreeRaw =
+        "https://raw.githubusercontent.com/mrdoob/three.js/dev/examples/models/gltf/";
+
+    static WebModelEntry Khronos(string name, string kw, string license) => new(
+        name, kw, KhronosRaw + name + "/glTF-Binary/" + name + ".glb",
+        "Khronos glTF Sample Assets (GitHub)", license);
+    static WebModelEntry Three(string name, string kw, string license,
+                               string? path = null) => new(
+        name, kw, ThreeRaw + (path ?? name + ".glb"),
+        "three.js examples (GitHub)", license);
+
+    // Curated no-key catalog (known-good names/licences).
+    public static readonly WebModelEntry[] Catalog =
+    {
+        Khronos("Fox", "fox animal wild", "CC-BY 4.0 (PixelMannen, via Khronos)"),
+        Khronos("Avocado", "avocado fruit food", "CC0 1.0 (Microsoft, via Khronos)"),
+        Khronos("BoomBox", "boombox boom box radio speaker music stereo", "CC0 1.0 (Microsoft, via Khronos)"),
+        Khronos("FlightHelmet", "flight helmet pilot", "CC0 1.0 (Microsoft, via Khronos)"),
+        Khronos("WaterBottle", "water bottle drink", "CC0 1.0 (Microsoft, via Khronos)"),
+        Khronos("AntiqueCamera", "antique camera old photo", "Per-model licence, see Khronos model README"),
+        Khronos("Lantern", "lantern lamp light", "Per-model licence, see Khronos model README"),
+        Khronos("CesiumMilkTruck", "milk truck delivery van", "CC-BY 4.0 (Cesium, via Khronos)"),
+        Khronos("ToyCar", "toy small miniature", "Per-model licence, see Khronos model README"),
+        Khronos("CarConcept", "car sports supercar concept premium detailed vehicle", "CC0 public-domain source (Unity Fan) via Khronos"),
+        Khronos("MaterialsVariantsShoe", "shoe sneaker trainer", "Per-model licence, see Khronos model README"),
+        Khronos("ChronographWatch", "chronograph watch wristwatch", "Per-model licence, see Khronos model README"),
+        Khronos("SheenChair", "armchair sheen chair furniture", "Per-model licence, see Khronos model README"),
+        Khronos("DiffuseTransmissionTeacup", "teacup tea cup", "Per-model licence, see Khronos model README"),
+        Khronos("StainedGlassLamp", "stained glass lamp", "Per-model licence, see Khronos model README"),
+        Khronos("MosquitoInAmber", "mosquito amber insect", "Per-model licence, see Khronos model README"),
+        Khronos("BarramundiFish", "fish barramundi sea", "Per-model licence, see Khronos model README"),
+        Khronos("Corset", "corset dress clothes", "Per-model licence, see Khronos model README"),
+        Three("Horse", "horse animal", "three.js example model (see three.js repo credits)"),
+        Three("Flamingo", "flamingo bird pink", "three.js example model (see three.js repo credits)"),
+        Three("Parrot", "parrot bird", "three.js example model (see three.js repo credits)"),
+        Three("Stork", "stork bird", "three.js example model (see three.js repo credits)"),
+        Three("RobotExpressive", "robot expressive dance", "CC0 1.0 (Quaternius, via three.js)",
+              "RobotExpressive/RobotExpressive.glb"),
+        Three("Soldier", "soldier army military", "three.js example model (see three.js repo credits)"),
+        Three("Michelle", "michelle dancer dance", "three.js example model (Mixamo character, see three.js repo credits)"),
+        // v3.4 normal people: Microsoft Rocketbox avatars (MIT) via
+        // avatar-studio; one GLB carries shirt/tee/trousers outfit
+        // variants, GltfLoader selects by cache filename.
+        new("NormalMan", "normal man human person shirt pant trousers casual",
+            "https://raw.githubusercontent.com/memoriesrohit/avatar-studio/main/models/arjun_smart.glb",
+            "Microsoft Rocketbox via avatar-studio (GitHub)", "MIT (Microsoft Rocketbox Avatar Library)"),
+        new("NormalWoman", "normal woman girl lady female shirt pant trousers casual",
+            "https://raw.githubusercontent.com/memoriesrohit/avatar-studio/main/models/priya_casual.glb",
+            "Microsoft Rocketbox via avatar-studio (GitHub)", "MIT (Microsoft Rocketbox Avatar Library)"),
+        new("AthleticMan", "athletic man without shirt body sports",
+            "https://raw.githubusercontent.com/memoriesrohit/avatar-studio/main/models/arjun_smart.glb",
+            "Microsoft Rocketbox via avatar-studio (GitHub)", "MIT (Microsoft Rocketbox Avatar Library)"),
+        new("AthleticWoman", "athletic woman without shirt pant sports outfit",
+            "https://raw.githubusercontent.com/memoriesrohit/avatar-studio/main/models/priya_casual.glb",
+            "Microsoft Rocketbox via avatar-studio (GitHub)", "MIT (Microsoft Rocketbox Avatar Library)"),
+        Three("Xbot", "xbot character android", "three.js example model (see three.js repo credits)"),
+    };
+
+    // v3.0 "realistic sports car" -> detailed web GLB before procedural
+    public static string? RealisticQuery(string t)
+    {
+        if (!t.Contains("realistic") && !t.Contains("professional") &&
+            !t.Contains("detailed") && !t.Contains("real model")) return null;
+        if (t.Contains("car")) return "car concept";
+        if (t.Contains("robot")) return "robot expressive";
+        if (t.Contains("fox")) return "fox";
+        if (t.Contains("camera")) return "antique camera";
+        if (t.Contains("shoe")) return "shoe";
+        if (t.Contains("watch")) return "watch";
+        if (t.Contains("chair")) return "sheen chair";
+        return null;
+    }
+
+    // v3.1 premium route (the user rejected procedural car): car /
+    // sports car / brand / robot show-commands load a REAL detailed
+    // GLB (CarConcept CC0 / RobotExpressive CC0), never procedural.
+    // three.js ferrari.glb was checked: Draco-compressed + 359k tris,
+    // our loader cannot decode Draco, so CarConcept is the premium car.
+    public static (string query, string label, bool realistic)? PremiumRoute(string raw)
+    {
+        string t = raw.ToLowerInvariant().Trim().TrimEnd('.', '!', '?');
+        string[] tok = Regex.Split(t, @"[^a-z0-9]+")
+            .Where(x => x.Length > 0).ToArray();
+        if (tok.Length == 0) return null;
+        if (tok[0] is "what" or "why" or "how" or "explain" or "who" or
+            "when" or "where" or "tell") return null;
+        bool verb = tok.Any(x => x is "show" or "create" or "make" or
+            "build" or "display" or "draw" or "hologram" or "dekhao" or
+            "dakhao" or "kholo" or "open" or "load");
+        bool realistic = tok.Any(x => x is "realistic" or "professional"
+            or "detailed" or "premium" or "real");
+        var brands = new Dictionary<string, string>
+        {
+            ["bmw"] = "BMW-style sports car",
+            ["mercedes"] = "Mercedes-style car",
+            ["lamborghini"] = "Lamborghini-style sports car",
+            ["ferrari"] = "Ferrari-style sports car",
+            ["audi"] = "Audi-style car", ["toyota"] = "Toyota-style car",
+            ["tesla"] = "Tesla-style electric car",
+            ["porsche"] = "Porsche-style sports car",
+        };
+        string? brand = tok.FirstOrDefault(x => brands.ContainsKey(x));
+        bool carWord = brand != null || tok.Any(x => x is "car" or
+            "vehicle" or "supercar" or "sports" or "care");
+        bool shortPhrase = tok.Length <= 6;
+        // v3.4 normal human (the user: normal man/woman, shirt pant;
+        // soldier/dance models rejected as default). Rocketbox
+        // normal man/woman in shirt + pant. "without shirt/pant"
+        // = modest athletic outfit only (man: bare torso + trousers;
+        // woman: sports tee + trousers), never nude.
+        bool womanWord = tok.Any(x => x is "woman" or "girl" or "lady"
+            or "female" or "women");
+        bool soldierWord = tok.Any(x => x is "soldier" or "army" or "military");
+        bool humanWord = womanWord || soldierWord || tok.Any(x => x is "human" or "man"
+            or "person" or "people" or "boy" or "michelle");
+        if (humanWord && (verb || realistic || shortPhrase || tok.Length <= 8))
+        {
+            if (soldierWord) return ("soldier", "soldier", realistic);
+            if (tok.Contains("michelle")) return ("michelle", "Michelle (dancer)", realistic);
+            bool athletic = tok.Contains("without") || tok.Contains("athletic")
+                || tok.Contains("sports") || tok.Contains("gym")
+                || tok.Contains("bodybuilder") || tok.Contains("muscular");
+            if (womanWord)
+                return athletic
+                    ? ("athletic woman", "athletic woman (sports outfit)", realistic)
+                    : ("normal woman", "normal woman (shirt + pant)", realistic);
+            return athletic
+                ? ("athletic man", "athletic man (without shirt, trousers)", realistic)
+                : ("normal man", "normal man (shirt + pant)", realistic);
+        }
+        if (carWord && (verb || realistic || shortPhrase))
+            return ("car concept",
+                brand != null ? brands[brand]
+                : tok.Contains("sports") || tok.Contains("supercar")
+                    ? "sports car" : "car",
+                realistic);
+        // robot: RobotExpressive GLB rest pose has detached arms
+        // (skinning/animation ignored) - procedural robot looks
+        // better, so robot stays procedural. Checked render v3.1.1.
+        return null;
+    }
+
+    // Brand / category fallback: exact brand models are usually not
+    // free, so show the closest library object, labelled honestly.
+    public static readonly Dictionary<string, (string obj, string label)> BrandFallback = new()
+    {
+        ["bmw"] = ("car", "BMW-style car"), ["mercedes"] = ("car", "Mercedes-style car"),
+        ["lamborghini"] = ("car", "Lamborghini-style sports car"),
+        ["ferrari"] = ("car", "Ferrari-style sports car"),
+        ["audi"] = ("car", "Audi-style car"), ["toyota"] = ("car", "Toyota-style car"),
+        ["tesla"] = ("car", "Tesla-style electric car"),
+        ["porsche"] = ("car", "Porsche-style sports car"),
+        ["iphone"] = ("phone", "iPhone-style phone"),
+        ["samsung"] = ("phone", "Samsung-style phone"),
+        ["macbook"] = ("laptop", "MacBook-style laptop"),
+        ["ipad"] = ("phone", "iPad-style tablet"),
+        ["playstation"] = ("cube", "PlayStation-style console"),
+        ["xbox"] = ("cube", "Xbox-style console"),
+        ["dragon"] = ("rocket", "dragon (no free model found, closest hologram)"),
+    };
+
+    public static string Slug(string s) =>
+        Regex.Replace(s.ToLowerInvariant().Trim(), @"[^a-z0-9]+", "-").Trim('-');
+
+    static string[] Tokens(string s) => Regex.Split(
+        Regex.Replace(s, @"(?<=[a-z])(?=[A-Z])", " ").ToLowerInvariant(),
+        @"[^a-z0-9]+").Where(t => t.Length > 1).ToArray();
+
+    public static WebModelEntry? MatchCatalog(string query,
+                                               IEnumerable<WebModelEntry>? extra = null)
+    {
+        var q = Tokens(query);
+        if (q.Length == 0) return null;
+        WebModelEntry? best = null; int bestScore = 0;
+        foreach (var e in Catalog.Concat(extra ?? Enumerable.Empty<WebModelEntry>()))
+        {
+            var words = Tokens(e.Name + " " + e.Keywords);
+            int score = 0;
+            foreach (string t in q)
+            {
+                if (words.Contains(t))
+                    score += 3 + Math.Min(3, words.Count(w => w == t));
+                else if (words.Any(w => w.StartsWith(t) || t.StartsWith(w))) score += 1;
+            }
+            if (Slug(e.Name) == Slug(query)) score += 10;
+            if (score > bestScore) { bestScore = score; best = e; }
+        }
+        // Require a real word match, not a vague prefix.
+        return bestScore >= 3 ? best : null;
+    }
+
+    public static bool HostAllowed(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var u) &&
+        u.Scheme == "https" && AllowedHosts.Contains(u.Host);
+
+    // GLB validation: magic, version, declared length, JSON chunk,
+    // asset 2.0, no external refs, triangle cap. Returns triangles.
+    public static (bool ok, string error, int triangles) ValidateGlb(byte[] data)
+    {
+        if (data.Length < 20 || data.Length > MaxBytes)
+            return (false, "size not allowed", 0);
+        if (Encoding.ASCII.GetString(data, 0, 4) != "glTF")
+            return (false, "not a GLB file", 0);
+        if (BitConverter.ToUInt32(data, 4) != 2)
+            return (false, "GLB version not 2", 0);
+        if (BitConverter.ToUInt32(data, 8) != (uint)data.Length)
+            return (false, "GLB length mismatch", 0);
+        int jsonLen = BitConverter.ToInt32(data, 12);
+        if (jsonLen <= 0 || 20 + jsonLen > data.Length ||
+            Encoding.ASCII.GetString(data, 16, 4) != "JSON")
+            return (false, "GLB JSON chunk bad", 0);
+        try
+        {
+            using var doc = JsonDocument.Parse(
+                Encoding.UTF8.GetString(data, 20, jsonLen));
+            var root = doc.RootElement;
+            string ver = root.GetProperty("asset").GetProperty("version").GetString() ?? "";
+            if (!ver.StartsWith("2")) return (false, "glTF version not 2", 0);
+            if (root.TryGetProperty("extensionsRequired", out var extReq) &&
+                extReq.EnumerateArray().Any(e =>
+                    (e.GetString() ?? "").Contains("draco")))
+                return (false, "Draco-compressed model not supported", 0);
+            if (root.TryGetProperty("buffers", out var bufs))
+                foreach (var b in bufs.EnumerateArray())
+                    if (b.TryGetProperty("uri", out var uri) &&
+                        !(uri.GetString() ?? "").StartsWith("data:"))
+                        return (false, "external buffer reference refused", 0);
+            if (root.TryGetProperty("images", out var imgs))
+                foreach (var im in imgs.EnumerateArray())
+                    if (im.TryGetProperty("uri", out var uri) &&
+                        !(uri.GetString() ?? "").StartsWith("data:"))
+                        return (false, "external image reference refused", 0);
+            long tris = 0;
+            var accessors = root.GetProperty("accessors");
+            foreach (var mesh in root.GetProperty("meshes").EnumerateArray())
+                foreach (var prim in mesh.GetProperty("primitives").EnumerateArray())
+                {
+                    int accIdx = prim.TryGetProperty("indices", out var ia)
+                        ? ia.GetInt32()
+                        : prim.GetProperty("attributes").GetProperty("POSITION").GetInt32();
+                    tris += accessors[accIdx].GetProperty("count").GetInt64() / 3;
+                    if (tris > MaxTriangles)
+                        return (false, "model too complex (triangle cap)", 0);
+                }
+            if (tris == 0) return (false, "no triangles", 0);
+            return (true, "", (int)tris);
+        }
+        catch (Exception ex) { return (false, "GLB parse failed: " + ex.Message, 0); }
+    }
+
+    static HttpClient Client() => new(new HttpClientHandler
+    { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(45) };
+
+    static async Task<byte[]?> GetBytesAsync(string url, long cap,
+                                             CancellationToken ct)
+    {
+        using var http = Client();
+        for (int hop = 0; hop < 4; hop++)
+        {
+            if (!HostAllowed(url)) return null;
+            using var req = new HttpRequestMessage(HttpMethod.Get, url);
+            req.Headers.UserAgent.ParseAdd("JarvisNew/3.4 (personal hologram library)");
+            req.Headers.Accept.ParseAdd("application/octet-stream, application/json");
+            using var resp = await http.SendAsync(req,
+                HttpCompletionOption.ResponseHeadersRead, ct);
+            if ((int)resp.StatusCode is >= 300 and < 400 &&
+                resp.Headers.Location != null)
+            { url = new Uri(new Uri(url), resp.Headers.Location).ToString(); continue; }
+            if (!resp.IsSuccessStatusCode) return null;
+            if (resp.Content.Headers.ContentLength is long len && len > cap)
+                return null;
+            using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            using var ms = new MemoryStream();
+            var buf = new byte[65536]; int n;
+            while ((n = await stream.ReadAsync(buf, ct)) > 0)
+            {
+                if (ms.Length + n > cap) return null;
+                ms.Write(buf, 0, n);
+            }
+            return ms.ToArray();
+        }
+        return null;
+    }
+
+    // Live remote indexes (GitHub API, no key): Khronos model folders +
+    // three.js gltf files. Names only; download URL is constructed on
+    // the allowlisted raw host, never taken from the response.
+    static async Task<List<WebModelEntry>> RemoteIndexAsync(CancellationToken ct)
+    {
+        var list = new List<WebModelEntry>();
+        try
+        {
+            var bytes = await GetBytesAsync(
+                "https://api.github.com/repos/KhronosGroup/glTF-Sample-Assets/contents/Models",
+                4 * 1024 * 1024, ct);
+            if (bytes != null)
+            {
+                using var doc = JsonDocument.Parse(bytes);
+                foreach (var item in doc.RootElement.EnumerateArray())
+                {
+                    string name = item.GetProperty("name").GetString() ?? "";
+                    string type = item.TryGetProperty("type", out var t)
+                        ? t.GetString() ?? "" : "";
+                    if (type == "dir" && name.Length > 0 && !DenyKhronos.Contains(name))
+                        list.Add(Khronos(name, "",
+                            "Per-model licence, see Khronos model README"));
+                }
+            }
+        }
+        catch { }
+        try
+        {
+            var bytes = await GetBytesAsync(
+                "https://api.github.com/repos/mrdoob/three.js/contents/examples/models/gltf",
+                4 * 1024 * 1024, ct);
+            if (bytes != null)
+            {
+                using var doc = JsonDocument.Parse(bytes);
+                foreach (var item in doc.RootElement.EnumerateArray())
+                {
+                    string name = item.GetProperty("name").GetString() ?? "";
+                    if (name.EndsWith(".glb", StringComparison.OrdinalIgnoreCase))
+                        list.Add(Three(Path.GetFileNameWithoutExtension(name), "",
+                            "three.js example model (see three.js repo credits)", name));
+                }
+            }
+        }
+        catch { }
+        return list;
+    }
+
+    public static string LibraryDir(ModelStore models) =>
+        Path.Combine(models.Dir, "library");
+
+    public static string? CachedPath(ModelStore models, string query)
+    {
+        string p = Path.Combine(LibraryDir(models), Slug(query) + ".glb");
+        return File.Exists(p) ? p : null;
+    }
+
+    // Save already-downloaded bytes after validation + metadata.
+    public static WebModelResult SaveValidated(ModelStore models, string query,
+        WebModelEntry entry, byte[] data)
+    {
+        var (ok, error, tris) = ValidateGlb(data);
+        if (!ok)
+            return new(false, "Downloaded model refused: " + error + ".", null,
+                       query, false, entry.Source, entry.License);
+        string dir = LibraryDir(models);
+        Directory.CreateDirectory(dir);
+        string slug = Slug(query);
+        string path = Path.Combine(dir, slug + ".glb");
+        string tmp = path + ".tmp";
+        File.WriteAllBytes(tmp, data);
+        File.Move(tmp, path, overwrite: true);
+        string sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        var meta = new
+        {
+            name = query, model = entry.Name, source = entry.Source,
+            url = entry.Url, license = entry.License, sha256 = sha,
+            bytes = data.Length, triangles = tris,
+            downloadedUtc = DateTime.UtcNow.ToString("o"),
+        };
+        File.WriteAllText(Path.Combine(dir, slug + ".json"),
+            JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true }));
+        return new(true,
+            $"Found {entry.Name} on the web, Sir. Downloaded and added to " +
+            $"your library as '{slug}' ({data.Length / 1024} KB, {tris} triangles). " +
+            $"Source: {entry.Source}. Licence: {entry.License}. " +
+            "Next time it opens offline, no download.",
+            path, slug, false, entry.Source, entry.License);
+    }
+
+    public static async Task<WebModelResult> FetchAsync(string query,
+        ModelStore models, Action<string>? progress = null,
+        CancellationToken ct = default)
+    {
+        string slug = Slug(query);
+        // v3.1 cache self-heal: old catalog matched ToyCar for
+        // 'car concept'; if metadata model != current catalog match,
+        // ignore the poisoned cache and download the right model.
+        if (CachedPath(models, query) is string stale)
+        {
+            try
+            {
+                string metaPath = Path.Combine(LibraryDir(models), slug + ".json");
+                var want = MatchCatalog(query);
+                if (want != null && File.Exists(metaPath))
+                {
+                    using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
+                    string have = doc.RootElement.TryGetProperty("model", out var mv)
+                        ? mv.GetString() ?? "" : "";
+                    if (have.Length > 0 && have != want.Name)
+                    {
+                        File.Delete(stale);
+                        File.Delete(metaPath);
+                    }
+                }
+            }
+            catch { }
+        }
+        if (CachedPath(models, query) is string cached)
+            return new(true,
+                $"Showing {slug} from your library, Sir (downloaded before, offline).",
+                cached, slug, true, "your library", "");
+        progress?.Invoke($"Searching web for {query} model, Sir…");
+        var remote = await RemoteIndexAsync(ct);
+        var entry = MatchCatalog(query, remote);
+        if (entry == null)
+            return new(false,
+                $"No free {query} model found on the web catalogs, Sir.",
+                null, slug, false, "", "");
+        progress?.Invoke($"Found {entry.Name}. Downloading, Sir…");
+        byte[]? data;
+        try { data = await GetBytesAsync(entry.Url, MaxBytes, ct); }
+        catch (OperationCanceledException) { throw; }
+        catch { data = null; }
+        if (data == null)
+            return new(false,
+                $"Found {entry.Name} but download failed, Sir. Check internet and try again.",
+                null, slug, false, entry.Source, entry.License);
+        return SaveValidated(models, query, entry, data);
+    }
+}

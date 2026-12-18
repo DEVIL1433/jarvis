@@ -1,0 +1,760 @@
+// Jarvis New Setup v3.4.0.0 — GUI installer + uninstaller (same source).
+// Clean Dark Pro style, orange accent. User-scope only, NO admin:
+// installs to %LOCALAPPDATA%\JarvisNew, Desktop + Start Menu shortcuts,
+// HKCU uninstall registry entry. Upgrade keeps all user data (database,
+// settings, Gemini key, voice, models, skills, plugins) because data
+// files are never in the payload. Fresh moves data to a backup folder
+// inside the install dir first. Unsigned: Windows SmartScreen will warn.
+//
+// Payload: zip appended to this exe + 24-byte footer
+// (Int64 payload length + 16-byte magic "JARVISNWPAYLOAD1").
+// The uninstaller in the payload is this same source compiled without
+// payload (small), named Uninstall-JarvisNew.exe.
+//
+// Test mode: /silent /testdir %LOCALAPPDATA%\JarvisNewTestInstall
+//   - shortcuts go to <testdir>\_shortcuts (real shortcuts untouched)
+//   - registry key is JarvisNewTestInstall (real entry untouched)
+//   - running live JarvisNew is never closed (different folder)
+// Compiled with .NET Framework csc (C# 7.3 compatible), WinForms.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.IO.Compression;
+using System.Reflection;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+using Microsoft.Win32;
+
+[assembly: AssemblyTitle("Jarvis New Setup")]
+[assembly: AssemblyProduct("Jarvis New")]
+[assembly: AssemblyVersion("3.4.0.0")]
+[assembly: AssemblyFileVersion("3.4.0.0")]
+
+namespace JarvisNewSetup
+{
+    static class Program
+    {
+        public const string Version = "3.4.0.0";
+        public const string Magic = "JARVISNWPAYLOAD1"; // 16 bytes
+        public static readonly Color Bg = Color.FromArgb(17, 17, 19);
+        public static readonly Color Panel = Color.FromArgb(28, 28, 32);
+        public static readonly Color Orange = Color.FromArgb(45, 175, 255);
+        public static readonly Color TextMain = Color.FromArgb(232, 244, 252);
+        public static readonly Color TextDim = Color.FromArgb(165, 190, 210);
+        public static Icon AppIcon()
+        {
+            try { return Icon.ExtractAssociatedIcon(
+                Process.GetCurrentProcess().MainModule.FileName); }
+            catch { return null; }
+        }
+
+        [STAThread]
+        static int Main(string[] args)
+        {
+            var opt = Options.Parse(args);
+            string exeName = Path.GetFileNameWithoutExtension(
+                Process.GetCurrentProcess().MainModule.FileName) ?? "";
+            bool uninstallMode = opt.Uninstall ||
+                exeName.IndexOf("Uninstall", StringComparison.OrdinalIgnoreCase) >= 0;
+            try
+            {
+                if (opt.Silent)
+                {
+                    var log = new InstallLog(opt.TargetDir);
+                    bool ok = uninstallMode
+                        ? Installer.Uninstall(opt, log, null)
+                        : Installer.Install(opt, log, null);
+                    log.Line(ok ? "RESULT: PASS" : "RESULT: FAIL");
+                    log.Save();
+                    return ok ? 0 : 1;
+                }
+                Application.EnableVisualStyles();
+                Application.SetCompatibleTextRenderingDefault(false);
+                Form form = uninstallMode
+                    ? (Form)new UninstallForm(opt)
+                    : new InstallForm(opt);
+                Application.Run(form);
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                if (!opt.Silent)
+                    MessageBox.Show("Jarvis New Setup failed:\n" + ex.Message,
+                        "Jarvis New Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 1;
+            }
+        }
+    }
+
+    sealed class Options
+    {
+        public bool Silent, Fresh, Uninstall, KeepData = true, Launch, NoShortcuts;
+        public string TestDir;
+        public string TargetDir
+        {
+            get
+            {
+                if (!string.IsNullOrEmpty(TestDir)) return Path.GetFullPath(TestDir);
+                // Uninstaller run from install dir: target is its own folder
+                // when that folder looks like a JarvisNew install.
+                string selfDir = Path.GetDirectoryName(
+                    Process.GetCurrentProcess().MainModule.FileName);
+                string exeName = Path.GetFileNameWithoutExtension(
+                    Process.GetCurrentProcess().MainModule.FileName) ?? "";
+                if (exeName.IndexOf("Uninstall", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    Installer.IsJarvisNewFolder(selfDir))
+                    return selfDir;
+                return Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "JarvisNew");
+            }
+        }
+        public bool TestMode { get { return !string.IsNullOrEmpty(TestDir); } }
+
+        public static Options Parse(string[] args)
+        {
+            var o = new Options();
+            for (int i = 0; i < args.Length; i++)
+            {
+                string a = args[i].ToLowerInvariant();
+                if (a == "/silent" || a == "-silent" || a == "/s") o.Silent = true;
+                else if (a == "/fresh") o.Fresh = true;
+                else if (a == "/upgrade") o.Fresh = false;
+                else if (a == "/uninstall") o.Uninstall = true;
+                else if (a == "/keepdata") o.KeepData = true;
+                else if (a == "/removedata" || a == "/removeall") o.KeepData = false;
+                else if (a == "/launch") o.Launch = true;
+                else if (a == "/no-shortcuts") o.NoShortcuts = true;
+                else if ((a == "/testdir" || a == "/dir") && i + 1 < args.Length)
+                    o.TestDir = args[++i];
+            }
+            return o;
+        }
+    }
+
+    sealed class InstallLog
+    {
+        readonly List<string> _lines = new List<string>();
+        readonly string _target;
+        public Action<string> OnLine;
+        public InstallLog(string target) { _target = target; }
+        public void Line(string s)
+        {
+            string line = DateTime.Now.ToString("HH:mm:ss") + " " + s;
+            _lines.Add(line);
+            if (OnLine != null) OnLine(line);
+        }
+        public string Text { get { return string.Join("\r\n", _lines.ToArray()); } }
+        public void Save()
+        {
+            try
+            {
+                Directory.CreateDirectory(_target);
+                File.AppendAllText(Path.Combine(_target, "install.log"),
+                    "=== Jarvis New Setup v" + Program.Version + " " +
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===\r\n" +
+                    Text + "\r\n");
+            }
+            catch { }
+        }
+    }
+
+    static class Installer
+    {
+        static readonly string[] DataItems =
+        {
+            "jarvis.db", "brain-settings.json", "brain-key.dpapi",
+            "voice-settings.json", "tool-settings.json", "hologram-settings.json",
+            "agent-settings.json", "cyber-settings.json", "production-settings.json",
+            "skills", "plugins", "models", "captures"
+        };
+
+        public static bool IsJarvisNewFolder(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return false;
+            string name = new DirectoryInfo(dir).Name;
+            string local = Environment.GetFolderPath(
+                Environment.SpecialFolder.LocalApplicationData);
+            // Folder must be JarvisNew* under LocalAppData. This can never
+            // match old Jarvis (%LOCALAPPDATA%\Jarvis).
+            return name.StartsWith("JarvisNew", StringComparison.OrdinalIgnoreCase) &&
+                   Path.GetFullPath(dir).StartsWith(Path.GetFullPath(local),
+                       StringComparison.OrdinalIgnoreCase);
+        }
+
+        static bool CheckSystem(string target, InstallLog log)
+        {
+            bool ok = true;
+            int build = 0;
+            try
+            {
+                using (var k = Registry.LocalMachine.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows NT\CurrentVersion"))
+                    int.TryParse(Convert.ToString(k.GetValue("CurrentBuild")), out build);
+            }
+            catch { }
+            log.Line("Windows build=" + build + " (need 10240+, Windows 10/11)");
+            if (build > 0 && build < 10240) { log.Line("FAIL: Windows too old"); ok = false; }
+            log.Line("64-bit Windows=" + Environment.Is64BitOperatingSystem);
+            if (!Environment.Is64BitOperatingSystem) { log.Line("FAIL: need 64-bit Windows"); ok = false; }
+            try
+            {
+                var drive = new DriveInfo(Path.GetPathRoot(target));
+                long freeMb = drive.AvailableFreeSpace / (1024 * 1024);
+                log.Line("Free disk=" + freeMb + " MB (need about 900 MB)");
+                if (freeMb < 900) { log.Line("FAIL: not enough free disk"); ok = false; }
+            }
+            catch (Exception ex) { log.Line("Disk check skipped: " + ex.Message); }
+            log.Line("Admin rights: not needed (user-scope install)");
+            return ok;
+        }
+
+        // Payload zip appended to this exe; returns temp zip path or null.
+        static string ExtractPayloadToTemp(InstallLog log, out long payloadBytes)
+        {
+            payloadBytes = 0;
+            string self = Process.GetCurrentProcess().MainModule.FileName;
+            using (var fs = new FileStream(self, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                if (fs.Length < 24) { log.Line("FAIL: installer file too small, no payload"); return null; }
+                fs.Seek(-24, SeekOrigin.End);
+                var footer = new byte[24];
+                fs.Read(footer, 0, 24);
+                long len = BitConverter.ToInt64(footer, 0);
+                string magic = Encoding.ASCII.GetString(footer, 8, 16);
+                if (magic != Program.Magic || len <= 0 || len > fs.Length - 24)
+                { log.Line("FAIL: no payload in this exe (magic/length check)"); return null; }
+                payloadBytes = len;
+                log.Line("Payload zip=" + (len / (1024 * 1024)) + " MB");
+                string tmp = Path.Combine(Path.GetTempPath(),
+                    "jarvisnew-payload-" + Guid.NewGuid().ToString("N") + ".zip");
+                fs.Seek(fs.Length - 24 - len, SeekOrigin.Begin);
+                using (var outFs = new FileStream(tmp, FileMode.Create, FileAccess.Write))
+                {
+                    var buf = new byte[1024 * 256];
+                    long left = len;
+                    while (left > 0)
+                    {
+                        int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, left));
+                        if (n <= 0) break;
+                        outFs.Write(buf, 0, n);
+                        left -= n;
+                    }
+                }
+                return tmp;
+            }
+        }
+
+        static void CloseRunningFrom(string target, InstallLog log)
+        {
+            foreach (var p in Process.GetProcessesByName("JarvisNew"))
+            {
+                try
+                {
+                    string path = p.MainModule.FileName;
+                    if (path != null && Path.GetFullPath(path).StartsWith(
+                            Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                    {
+                        log.Line("Closing running Jarvis New from target folder (pid " + p.Id + ")");
+                        p.Kill();
+                        p.WaitForExit(5000);
+                    }
+                    else log.Line("Jarvis New running from another folder: left alone");
+                }
+                catch { }
+            }
+        }
+
+        static void FreshBackupData(string target, InstallLog log)
+        {
+            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            string backup = Path.Combine(target, "backup-before-fresh-" + stamp);
+            bool any = false;
+            foreach (string item in DataItems)
+            {
+                string src = Path.Combine(target, item);
+                if (!File.Exists(src) && !Directory.Exists(src)) continue;
+                Directory.CreateDirectory(backup);
+                string dst = Path.Combine(backup, item);
+                if (Directory.Exists(src)) Directory.Move(src, dst);
+                else File.Move(src, dst);
+                log.Line("Fresh: moved " + item + " to backup folder");
+                any = true;
+            }
+            log.Line(any ? "Fresh backup kept at " + backup
+                         : "Fresh: no old data found, nothing to back up");
+        }
+
+        static void CreateShortcut(string lnkPath, string targetExe, string workDir)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(lnkPath));
+            Type shellType = Type.GetTypeFromProgID("WScript.Shell");
+            object shell = Activator.CreateInstance(shellType);
+            object link = shellType.InvokeMember("CreateShortcut",
+                BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+            Type linkType = link.GetType();
+            linkType.InvokeMember("TargetPath", BindingFlags.SetProperty, null, link,
+                new object[] { targetExe });
+            linkType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link,
+                new object[] { workDir });
+            linkType.InvokeMember("Description", BindingFlags.SetProperty, null, link,
+                new object[] { "Jarvis New hologram assistant v" + Program.Version });
+            string ico = Path.Combine(workDir, "Assets", "jarvis.ico");
+            linkType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, link,
+                new object[] { (File.Exists(ico) ? ico : targetExe) + ",0" });
+            linkType.InvokeMember("Save", BindingFlags.InvokeMethod, null, link, null);
+        }
+
+        static string RegistryKeyName(Options opt)
+        {
+            // Test installs get their own uninstall entry; real one untouched.
+            return opt.TestMode
+                ? new DirectoryInfo(opt.TargetDir).Name
+                : "JarvisNew";
+        }
+
+        public static bool Install(Options opt, InstallLog log, Action<int> progress)
+        {
+            string target = opt.TargetDir;
+            log.Line("Install target=" + target + (opt.TestMode ? " (TEST MODE)" : ""));
+            log.Line(opt.Fresh ? "Mode=Fresh (data backed up first)"
+                               : "Mode=Upgrade (data kept)");
+            if (!IsJarvisNewFolder(target))
+            { log.Line("FAIL: target must be a JarvisNew folder under LocalAppData"); return false; }
+            if (!CheckSystem(target, log)) return false;
+
+            long payloadBytes;
+            string payloadZip = ExtractPayloadToTemp(log, out payloadBytes);
+            if (payloadZip == null) return false;
+            try
+            {
+                CloseRunningFrom(target, log);
+                Directory.CreateDirectory(target);
+                if (opt.Fresh) FreshBackupData(target, log);
+
+                int files = 0; long bytes = 0;
+                using (var zip = ZipFile.OpenRead(payloadZip))
+                {
+                    int total = zip.Entries.Count;
+                    log.Line("Payload files=" + total);
+                    foreach (var entry in zip.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.Name)) continue;
+                        string dest = Path.GetFullPath(Path.Combine(target,
+                            entry.FullName.Replace('/', '\\')));
+                        if (!dest.StartsWith(Path.GetFullPath(target),
+                                StringComparison.OrdinalIgnoreCase))
+                        { log.Line("FAIL: unsafe payload path " + entry.FullName); return false; }
+                        Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                        entry.ExtractToFile(dest, true);
+                        files++; bytes += entry.Length;
+                        if (progress != null && total > 0)
+                            progress((int)(files * 100L / total));
+                    }
+                }
+                log.Line("Extracted files=" + files + " sizeMB=" + (bytes / (1024 * 1024)));
+
+                // Shortcuts (test mode: inside test folder only)
+                if (!opt.NoShortcuts)
+                {
+                    string exe = Path.Combine(target, "JarvisNew.exe");
+                    if (opt.TestMode)
+                    {
+                        string dir = Path.Combine(target, "_shortcuts");
+                        CreateShortcut(Path.Combine(dir, "Jarvis New.lnk"), exe, target);
+                        CreateShortcut(Path.Combine(dir, "StartMenu-Jarvis New.lnk"), exe, target);
+                        log.Line("Shortcuts (test): " + dir + " (real Desktop/Start untouched)");
+                    }
+                    else
+                    {
+                        string desktop = Environment.GetFolderPath(
+                            Environment.SpecialFolder.DesktopDirectory);
+                        string startMenu = Path.Combine(Environment.GetFolderPath(
+                            Environment.SpecialFolder.StartMenu), "Programs");
+                        CreateShortcut(Path.Combine(desktop, "Jarvis New.lnk"), exe, target);
+                        CreateShortcut(Path.Combine(startMenu, "Jarvis New.lnk"), exe, target);
+                        log.Line("Shortcuts: Desktop + Start Menu 'Jarvis New'");
+                    }
+                }
+                else log.Line("Shortcuts skipped (/no-shortcuts)");
+
+                // HKCU uninstall entry (user scope, no admin)
+                string keyName = RegistryKeyName(opt);
+                using (var k = Registry.CurrentUser.CreateSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" + keyName))
+                {
+                    k.SetValue("DisplayName", opt.TestMode
+                        ? "Jarvis New (test install)" : "Jarvis New");
+                    k.SetValue("DisplayVersion", Program.Version);
+                    k.SetValue("Publisher", "the user");
+                    k.SetValue("InstallLocation", target);
+                    k.SetValue("UninstallString", "\"" +
+                        Path.Combine(target, "Uninstall-JarvisNew.exe") + "\" /uninstall" +
+                        (opt.TestMode ? " /testdir \"" + target + "\"" : ""));
+                    k.SetValue("DisplayIcon", Path.Combine(target, "Assets", "jarvis.ico") + ",0");
+                    k.SetValue("EstimatedSize", (int)(bytes / 1024), RegistryValueKind.DWord);
+                    k.SetValue("NoModify", 1, RegistryValueKind.DWord);
+                    k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+                }
+                log.Line("Registry uninstall entry HKCU ...\\Uninstall\\" + keyName);
+
+                File.WriteAllText(Path.Combine(target, "install-info.txt"),
+                    "Jarvis New v" + Program.Version + "\r\nInstalled " +
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
+                    "User-scope install, no admin. Unsigned exe: SmartScreen may warn.\r\n" +
+                    "Upgrade keeps data. Uninstall: Uninstall-JarvisNew.exe\r\n");
+
+                // Verify
+                string exePath = Path.Combine(target, "JarvisNew.exe");
+                if (!File.Exists(exePath)) { log.Line("FAIL: JarvisNew.exe missing after extract"); return false; }
+                string fv = FileVersionInfo.GetVersionInfo(exePath).FileVersion ?? "";
+                log.Line("JarvisNew.exe FileVersion=" + fv);
+                if (fv != Program.Version) { log.Line("FAIL: version mismatch"); return false; }
+                foreach (string must in new[]
+                    { "JarvisNew.dll", "JarvisNew.pri", "resources.pri",
+                      "Uninstall-JarvisNew.exe",
+                      @"voice\ggml-base.en.bin", @"voice\piper\piper.exe" })
+                {
+                    bool exists = File.Exists(Path.Combine(target, must));
+                    log.Line("Check " + must + "=" + exists);
+                    if (!exists) { log.Line("FAIL: missing " + must); return false; }
+                }
+                log.Line("Data kept: database/settings/key/voice/models/skills/plugins " +
+                         "(payload contains no personal data)");
+                if (opt.Launch && !opt.Silent)
+                {
+                    Process.Start(new ProcessStartInfo(exePath)
+                        { WorkingDirectory = target, UseShellExecute = true });
+                    log.Line("Launched Jarvis New");
+                }
+                if (progress != null) progress(100);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                log.Line("FAIL: " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                try { if (payloadZip != null && File.Exists(payloadZip)) File.Delete(payloadZip); }
+                catch { }
+            }
+        }
+
+        public static bool Uninstall(Options opt, InstallLog log, Action<int> progress)
+        {
+            string target = opt.TargetDir;
+            log.Line("Uninstall target=" + target + (opt.TestMode ? " (TEST MODE)" : ""));
+            log.Line(opt.KeepData ? "Keep user data" : "Remove ALL data");
+            if (!IsJarvisNewFolder(target))
+            { log.Line("FAIL: refusing, target is not a JarvisNew folder under LocalAppData"); return false; }
+            if (!Directory.Exists(target))
+            { log.Line("FAIL: folder not found"); return false; }
+            try
+            {
+                CloseRunningFrom(target, log);
+                // Shortcuts
+                if (opt.TestMode)
+                {
+                    string dir = Path.Combine(target, "_shortcuts");
+                    if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                    log.Line("Removed test shortcuts");
+                }
+                else
+                {
+                    string desktop = Path.Combine(Environment.GetFolderPath(
+                        Environment.SpecialFolder.DesktopDirectory), "Jarvis New.lnk");
+                    string start = Path.Combine(Environment.GetFolderPath(
+                        Environment.SpecialFolder.StartMenu), "Programs", "Jarvis New.lnk");
+                    if (File.Exists(desktop)) File.Delete(desktop);
+                    if (File.Exists(start)) File.Delete(start);
+                    log.Line("Removed Desktop + Start Menu shortcuts");
+                }
+                // Registry: uninstall entry + autostart only if it points here
+                string keyName = RegistryKeyName(opt);
+                Registry.CurrentUser.DeleteSubKeyTree(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" + keyName, false);
+                log.Line("Removed registry uninstall entry " + keyName);
+                using (var run = Registry.CurrentUser.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true))
+                {
+                    string val = run != null ? run.GetValue("JarvisNew") as string : null;
+                    if (val != null && val.IndexOf(target,
+                            StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        run.DeleteValue("JarvisNew", false);
+                        log.Line("Removed autostart (pointed to this folder)");
+                    }
+                }
+                // Delete files (keep data items if requested; keep self for now)
+                string self = Process.GetCurrentProcess().MainModule.FileName;
+                var keep = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (opt.KeepData)
+                    foreach (string item in DataItems) keep.Add(item);
+                int deleted = 0;
+                foreach (string entry in Directory.GetFileSystemEntries(target))
+                {
+                    string name = Path.GetFileName(entry);
+                    if (keep.Contains(name)) { log.Line("Kept data: " + name); continue; }
+                    if (string.Equals(Path.GetFullPath(entry), Path.GetFullPath(self),
+                            StringComparison.OrdinalIgnoreCase)) continue;
+                    if (Directory.Exists(entry)) Directory.Delete(entry, true);
+                    else File.Delete(entry);
+                    deleted++;
+                }
+                log.Line("Deleted entries=" + deleted);
+                if (progress != null) progress(90);
+                // Self-delete via delayed batch (uninstaller cannot delete itself)
+                string batch = Path.Combine(Path.GetTempPath(),
+                    "jarvisnew-uninstall-" + Guid.NewGuid().ToString("N") + ".bat");
+                string script;
+                if (opt.KeepData)
+                    script = "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n" +
+                             "del /f /q \"" + self + "\"\r\ndel /f /q \"%~f0\"\r\n";
+                else
+                    script = "@echo off\r\nping 127.0.0.1 -n 3 >nul\r\n" +
+                             "rmdir /s /q \"" + target + "\"\r\ndel /f /q \"%~f0\"\r\n";
+                File.WriteAllText(batch, script);
+                Process.Start(new ProcessStartInfo("cmd.exe", "/c \"" + batch + "\"")
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                });
+                log.Line(opt.KeepData
+                    ? "Uninstaller will remove itself; data kept in " + target
+                    : "Folder will be removed: " + target);
+                if (progress != null) progress(100);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                log.Line("FAIL: " + ex.Message);
+                return false;
+            }
+        }
+    }
+
+    // ---------- GUI: Clean Dark Pro, orange accent ----------
+    sealed class InstallForm : Form
+    {
+        readonly Options _opt;
+        readonly RadioButton _upgrade, _fresh;
+        readonly CheckBox _shortcuts, _launch;
+        readonly ProgressBar _progress;
+        readonly TextBox _logBox;
+        readonly Label _result;
+        readonly Button _installBtn;
+
+        public InstallForm(Options opt)
+        {
+            _opt = opt;
+            Text = "Jarvis New Setup v" + Program.Version;
+            Icon = Program.AppIcon();
+            Width = 720; Height = 620;
+            BackColor = Program.Bg; ForeColor = Program.TextMain;
+            Font = new Font("Segoe UI", 10f);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+
+            var title = new Label
+            {
+                Text = "JARVIS NEW", Font = new Font("Segoe UI Semibold", 26f),
+                ForeColor = Program.Orange, Left = 28, Top = 18, Width = 500, Height = 44
+            };
+            var sub = new Label
+            {
+                Text = "Hologram assistant v" + Program.Version +
+                       "  •  user install, no admin  •  unsigned (SmartScreen may warn)",
+                ForeColor = Program.TextDim, Left = 30, Top = 64, Width = 640, Height = 22
+            };
+            var targetLabel = new Label
+            {
+                Text = "Install to: " + opt.TargetDir,
+                ForeColor = Program.TextMain, Left = 30, Top = 94, Width = 640, Height = 22
+            };
+            _upgrade = new RadioButton
+            {
+                Text = "Upgrade — keep my data (database, settings, key, voice, models, skills)",
+                Checked = !opt.Fresh, Left = 30, Top = 126, Width = 640,
+                ForeColor = Program.TextMain
+            };
+            _fresh = new RadioButton
+            {
+                Text = "Fresh — back up old data into the install folder first, then start clean",
+                Checked = opt.Fresh, Left = 30, Top = 154, Width = 640,
+                ForeColor = Program.TextMain
+            };
+            _shortcuts = new CheckBox
+            {
+                Text = "Desktop + Start Menu shortcuts", Checked = true,
+                Left = 30, Top = 188, Width = 400, ForeColor = Program.TextMain
+            };
+            _launch = new CheckBox
+            {
+                Text = "Launch Jarvis New after install", Checked = false,
+                Left = 30, Top = 214, Width = 400, ForeColor = Program.TextMain
+            };
+            _progress = new ProgressBar
+            {
+                Left = 30, Top = 248, Width = 640, Height = 18, Minimum = 0, Maximum = 100
+            };
+            _logBox = new TextBox
+            {
+                Left = 30, Top = 276, Width = 640, Height = 220, Multiline = true,
+                ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                BackColor = Program.Panel, ForeColor = Program.TextMain,
+                Font = new Font("Consolas", 9f)
+            };
+            _result = new Label
+            {
+                Text = "", Left = 30, Top = 506, Width = 400, Height = 26,
+                Font = new Font("Segoe UI Semibold", 12f), ForeColor = Program.Orange
+            };
+            _installBtn = new Button
+            {
+                Text = "Install", Left = 470, Top = 500, Width = 120, Height = 38,
+                BackColor = Program.Orange, ForeColor = Color.Black,
+                FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI Semibold", 11f)
+            };
+            _installBtn.Click += OnInstall;
+            var closeBtn = new Button
+            {
+                Text = "Close", Left = 600, Top = 500, Width = 90, Height = 38,
+                BackColor = Program.Panel, ForeColor = Program.TextMain,
+                FlatStyle = FlatStyle.Flat
+            };
+            closeBtn.Click += delegate { Close(); };
+            Controls.AddRange(new Control[]
+                { title, sub, targetLabel, _upgrade, _fresh, _shortcuts, _launch,
+                  _progress, _logBox, _result, _installBtn, closeBtn });
+        }
+
+        void OnInstall(object sender, EventArgs e)
+        {
+            _installBtn.Enabled = false;
+            _opt.Fresh = _fresh.Checked;
+            _opt.NoShortcuts = !_shortcuts.Checked;
+            _opt.Launch = _launch.Checked;
+            var log = new InstallLog(_opt.TargetDir);
+            log.OnLine = delegate(string line)
+            {
+                BeginInvoke((Action)delegate
+                {
+                    _logBox.AppendText(line + "\r\n");
+                });
+            };
+            var thread = new Thread(delegate()
+            {
+                bool ok = Installer.Install(_opt, log, delegate(int pct)
+                {
+                    BeginInvoke((Action)delegate { _progress.Value = pct; });
+                });
+                log.Line(ok ? "RESULT: PASS" : "RESULT: FAIL");
+                log.Save();
+                BeginInvoke((Action)delegate
+                {
+                    _result.Text = ok ? "PASS — Jarvis New installed, Sir."
+                                      : "FAIL — see log above.";
+                    _result.ForeColor = ok ? Color.LimeGreen : Color.Red;
+                    _installBtn.Enabled = true;
+                });
+            });
+            thread.IsBackground = true;
+            thread.Start();
+        }
+    }
+
+    sealed class UninstallForm : Form
+    {
+        readonly Options _opt;
+        readonly CheckBox _keepData;
+        readonly TextBox _logBox;
+        readonly Label _result;
+
+        public UninstallForm(Options opt)
+        {
+            _opt = opt;
+            Text = "Uninstall Jarvis New";
+            Icon = Program.AppIcon();
+            Width = 640; Height = 520;
+            BackColor = Program.Bg; ForeColor = Program.TextMain;
+            Font = new Font("Segoe UI", 10f);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.FixedSingle;
+            MaximizeBox = false;
+
+            var title = new Label
+            {
+                Text = "UNINSTALL JARVIS NEW",
+                Font = new Font("Segoe UI Semibold", 20f),
+                ForeColor = Program.Orange, Left = 28, Top = 18, Width = 520, Height = 38
+            };
+            var sub = new Label
+            {
+                Text = "Folder: " + opt.TargetDir,
+                ForeColor = Program.TextDim, Left = 30, Top = 62, Width = 560, Height = 22
+            };
+            _keepData = new CheckBox
+            {
+                Text = "Keep my data (database, settings, key, skills, plugins, models)",
+                Checked = true, Left = 30, Top = 96, Width = 560,
+                ForeColor = Program.TextMain
+            };
+            _logBox = new TextBox
+            {
+                Left = 30, Top = 132, Width = 560, Height = 220, Multiline = true,
+                ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+                BackColor = Program.Panel, ForeColor = Program.TextMain,
+                Font = new Font("Consolas", 9f)
+            };
+            _result = new Label
+            {
+                Text = "", Left = 30, Top = 362, Width = 360, Height = 26,
+                Font = new Font("Segoe UI Semibold", 12f), ForeColor = Program.Orange
+            };
+            var btn = new Button
+            {
+                Text = "Uninstall", Left = 360, Top = 356, Width = 120, Height = 38,
+                BackColor = Program.Orange, ForeColor = Color.Black,
+                FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI Semibold", 11f)
+            };
+            btn.Click += delegate
+            {
+                btn.Enabled = false;
+                _opt.KeepData = _keepData.Checked;
+                var log = new InstallLog(_opt.TargetDir);
+                log.OnLine = delegate(string line)
+                {
+                    BeginInvoke((Action)delegate { _logBox.AppendText(line + "\r\n"); });
+                };
+                var thread = new Thread(delegate()
+                {
+                    bool ok = Installer.Uninstall(_opt, log, null);
+                    log.Line(ok ? "RESULT: PASS" : "RESULT: FAIL");
+                    BeginInvoke((Action)delegate
+                    {
+                        _result.Text = ok ? "PASS — uninstalled, Sir." : "FAIL — see log.";
+                        _result.ForeColor = ok ? Color.LimeGreen : Color.Red;
+                    });
+                });
+                thread.IsBackground = true;
+                thread.Start();
+            };
+            var closeBtn = new Button
+            {
+                Text = "Close", Left = 490, Top = 356, Width = 90, Height = 38,
+                BackColor = Program.Panel, ForeColor = Program.TextMain,
+                FlatStyle = FlatStyle.Flat
+            };
+            closeBtn.Click += delegate { Close(); };
+            Controls.AddRange(new Control[]
+                { title, sub, _keepData, _logBox, _result, btn, closeBtn });
+        }
+    }
+}

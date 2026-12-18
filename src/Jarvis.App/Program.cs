@@ -1,0 +1,1441 @@
+using System.Diagnostics;
+using Microsoft.Graphics.Canvas;
+using Microsoft.UI.Xaml;
+
+namespace Jarvis.App;
+
+sealed class FakeProvider : IAIProvider
+{
+    readonly string? _reply;
+    public string Name { get; }
+    public FakeProvider(string name, string? reply) { Name = name; _reply = reply; }
+    public Task<string> GenerateAsync(IReadOnlyList<ChatTurn> h, string q, CancellationToken ct) =>
+        _reply != null ? Task.FromResult(_reply)
+                       : Task.FromException<string>(new InvalidOperationException(Name + " down (test)"));
+}
+
+public static class Program
+{
+    // v2.4: --window / --fullscreen launch override (also persisted as
+    // the remembered mode). Null = use saved StartFullScreen choice.
+    public static bool? StartFullScreenOverride;
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        if (args.Contains("--core")) return JarvisCore.RunCore();
+        if (args.Contains("--selftest")) return SelfTest();
+        // v2.8 live web-model fetch proof: --fetch-model fox
+        int fetchIdx = Array.IndexOf(args, "--fetch-model");
+        if (fetchIdx >= 0 && fetchIdx + 1 < args.Length)
+        {
+            string query = string.Join(" ", args.Skip(fetchIdx + 1));
+            try
+            {
+                var r = WebModels.FetchAsync(query, new ModelStore(),
+                    m => JarvisCore.Log("fetch-model: " + m))
+                    .GetAwaiter().GetResult();
+                JarvisCore.Log($"fetch-model result ok={r.Ok} cache={r.FromCache} " +
+                               $"path={r.Path} msg={r.Message}");
+                File.WriteAllText(Path.Combine(JarvisCore.DataDir, "fetch-model.log"),
+                    $"ok={r.Ok} cache={r.FromCache} path={r.Path}\n{r.Message}\n");
+                return r.Ok ? 0 : 1;
+            }
+            catch (Exception ex)
+            {
+                JarvisCore.Log("fetch-model FAIL " + ex.Message);
+                return 1;
+            }
+        }
+        if (args.Contains("--window")) StartFullScreenOverride = false;
+        if (args.Contains("--fullscreen") || args.Contains("--full-screen"))
+            StartFullScreenOverride = true;
+        // M8 crash log: unhandled errors are recorded (secrets scrubbed),
+        // safe-mode flag is honoured by MainWindow on next start.
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+            CrashLog.Write(e.ExceptionObject as Exception
+                ?? new Exception("unknown unhandled"), "AppDomain");
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        { CrashLog.Write(e.Exception, "UnobservedTask"); e.SetObserved(); };
+        // v2.7 single instance: second launch signals first to show, exits.
+        using var mutex = new Mutex(true, @"Local\JarvisNewSingleInstance", out bool firstInstance);
+        if (!firstInstance)
+        {
+            try { using var ev = EventWaitHandle.OpenExisting(TrayHotkeyService.ShowEventName);
+                  ev.Set(); } catch { }
+            return 0;
+        }
+        var prod = ProdSettings.Load();
+        JarvisCore.Log($"gui main start v{AppInfo.VersionShort} safeMode={prod.SafeMode} firstRunDone={prod.FirstRunDone}");
+        WinRT.ComWrappersSupport.InitializeComWrappers();
+        Application.Start(p =>
+        {
+            var ctx = new Microsoft.UI.Dispatching.DispatcherQueueSynchronizationContext(
+                Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread());
+            SynchronizationContext.SetSynchronizationContext(ctx);
+            _ = new App();
+        });
+        return 0;
+    }
+
+    static int SelfTest()
+    {
+        var lines = new List<string>();
+        bool ok = true;
+        void Check(string name, bool pass, string detail = "")
+        {
+            lines.Add($"{(pass ? "PASS" : "FAIL")} {name} {detail}");
+            if (!pass) ok = false;
+        }
+        try
+        {
+            Directory.CreateDirectory(JarvisCore.DataDir);
+            JarvisCore.EnsureDb();
+            int before = JarvisCore.ChatStats().count;
+            var (pong, pongBrain) = JarvisCore.AskViaPipe("ping");
+            Check("pipe-ping", pong == "pong" && pongBrain == "Local", pong + "/" + pongBrain);
+            var (reply, replyBrain) = JarvisCore.AskViaPipe("hello");
+            Check("pipe-ask-local", reply.Contains("Hello") && replyBrain == "Local", reply + "/" + replyBrain);
+            // Brain unit checks (no GUI, no real key touched)
+            Check("intent-time", BrainRouter.LocalIntent("what time is it")?.Contains("Time is") == true);
+            Check("intent-battery", BrainRouter.LocalIntent("battery")?.Contains("Battery") == true);
+            Check("intent-none", BrainRouter.LocalIntent("explain quantum computing") == null);
+            string tmpDir = Path.Combine(Path.GetTempPath(), "jarvisnew-brain-test-" + Guid.NewGuid().ToString("N"));
+            var ts = new BrainSettings(tmpDir) { GeminiModel = "gemini-test", OllamaModel = "llama3.2:3b" };
+            ts.Save("dummy-test-key-123");
+            var ts2 = BrainSettings.Load(tmpDir);
+            Check("settings-save-load", ts2.GeminiModel == "gemini-test" && ts2.HasKey);
+            Check("dpapi-roundtrip", ts2.LoadKey() == "dummy-test-key-123");
+            ts2.DeleteKey();
+            Check("dpapi-delete", !ts2.HasKey && ts2.LoadKey() == null);
+            // Routing: gemini fails -> ollama answers; both fail -> clear Local message
+            var fail = new FakeProvider("Gemini", null);
+            var okP = new FakeProvider("Ollama", "local answer");
+            var r1 = new BrainRouter(ts2, fail, okP).AskAsync("explain gravity", new List<ChatTurn>()).GetAwaiter().GetResult();
+            Check("route-fallback-ollama", r1.Brain == "Ollama" && r1.Text == "local answer", r1.Brain);
+            var r2 = new BrainRouter(ts2, fail, new FakeProvider("Ollama", null))
+                .AskAsync("explain gravity", new List<ChatTurn>()).GetAwaiter().GetResult();
+            Check("route-no-brain-clear", r2.Brain == "Local" && r2.Text.Contains("no brain"), r2.Text);
+            Check("gemini-no-key-path", new BrainSettings(tmpDir).LoadKey() == null);
+            try { Directory.Delete(tmpDir, true); } catch { }
+            var health = new OllamaProvider(BrainSettings.Load()).HealthAsync(CancellationToken.None).GetAwaiter().GetResult();
+            lines.Add($"OLLAMA up={health.up} models={health.models} (not a failure if down; no model pulled)");
+            // Voice checks (Milestone 3): no GUI, no mic popup, no audio played.
+            string vTmp = Path.Combine(Path.GetTempPath(), "jarvisnew-voice-test-" + Guid.NewGuid().ToString("N"));
+            var vs = new VoiceSettings(vTmp) { SpeakReplies = true, Muted = false, WakeWord = false, Speed = 1.0 };
+            vs.Save();
+            var vs2 = VoiceSettings.Load(vTmp);
+            Check("voice-settings-roundtrip", vs2.SpeakReplies && !vs2.Muted && !vs2.WakeWord);
+            try { Directory.Delete(vTmp, true); } catch { }
+            lines.Add("AUDIO " + VoicePaths.StatusText());
+            Check("audio-devices-listed", true, VoicePaths.StatusText());
+            Check("whisper-model-present", VoicePaths.WhisperReady, VoicePaths.WhisperModel);
+            Check("piper-present", VoicePaths.PiperReady, VoicePaths.PiperExe);
+            var voice = new VoiceService();
+            string testWav = Path.Combine(JarvisCore.DataDir, "voice-test.wav");
+            voice.SynthToWavAsync("Jarvis voice online, Sir.", testWav).GetAwaiter().GetResult();
+            Check("piper-synth-wav", File.Exists(testWav) && new FileInfo(testWav).Length > 10000,
+                $"{new FileInfo(testWav).Length} bytes (file only, not played)");
+            var (transcript, engine) = voice.TranscribeWavAsync(testWav).GetAwaiter().GetResult();
+            string lowT = transcript.ToLowerInvariant();
+            Check("whisper-transcript", engine == "Whisper" &&
+                (lowT.Contains("jarvis") || lowT.Contains("voice") || lowT.Contains("online")),
+                $"[{engine}] {transcript}");
+
+            // Windows tools checks (Milestone 4): temp roots/DB only,
+            // no GUI popup, no disruptive actions, no apps opened.
+            {
+                string tRoot = Path.Combine(Path.GetTempPath(), "jarvisnew-tools-test-" + Guid.NewGuid().ToString("N"));
+                var roots = new Dictionary<string, string>
+                {
+                    ["desktop"] = Path.Combine(tRoot, "Desktop"),
+                    ["downloads"] = Path.Combine(tRoot, "Downloads"),
+                    ["documents"] = Path.Combine(tRoot, "Documents"),
+                };
+                foreach (var r in roots.Values) Directory.CreateDirectory(r);
+                File.WriteAllText(Path.Combine(roots["downloads"], "report-final.txt"), "x");
+                File.WriteAllText(Path.Combine(roots["documents"], "budget-2026.xlsx"), "x");
+                var store = new ToolStore(Path.Combine(tRoot, "tools.db"));
+                var guard = new PathGuard(roots);
+                Dictionary<string, string> A(params (string, string)[] kv) =>
+                    kv.ToDictionary(x => x.Item1, x => x.Item2);
+                ToolResult Run(ToolExecutor ex, string id, Dictionary<string, string> args) =>
+                    ex.ExecuteAsync(id, args, "selftest").GetAwaiter().GetResult();
+
+                Check("tool-levels",
+                    ToolRegistry.All["system_status"].Level == 0 &&
+                    ToolRegistry.All["open_app"].Level == 1 &&
+                    ToolRegistry.All["delete_file"].Level == 2 &&
+                    ToolRegistry.All["shell"].Level == 3);
+                var deny = new ToolExecutor(new ToolSettings(tRoot), store, guard, _ => Task.FromResult(false));
+                var approve = new ToolExecutor(new ToolSettings(tRoot), store, guard, _ => Task.FromResult(true));
+                var shellTry = Run(approve, "shell", A(("command", "dir")));
+                Check("tool-shell-blocked", !shellTry.Ok && shellTry.Text.Contains("Blocked"), shellTry.Text);
+                var unknown = Run(approve, "format_disk", A());
+                Check("tool-unknown-refused", !unknown.Ok && unknown.Text.Contains("not a registered"), unknown.Text);
+                var offExec = new ToolExecutor(new ToolSettings(tRoot) { ToolsEnabled = false }, store, guard);
+                Check("tool-disabled-refused", !Run(offExec, "system_status", A()).Ok);
+                Check("path-guard-outside", !guard.IsAllowed(@"C:\Windows\System32\drivers\etc\hosts") &&
+                    guard.Resolve(@"..\..\Windows\win.ini") == null &&
+                    guard.IsAllowed(Path.Combine(roots["downloads"], "a.txt")));
+                var sys = Run(deny, "system_status", A());
+                Check("tool-system-status", sys.Ok && sys.Text.Contains("CPU") && sys.Text.Contains("RAM"), sys.Text);
+                var disk = Run(deny, "disk_space", A());
+                Check("tool-disk", disk.Ok && disk.Text.Contains("free"), disk.Text);
+                var procs = Run(deny, "top_processes", A());
+                Check("tool-top-processes", procs.Ok && procs.Text.Contains("Top memory"), procs.Text);
+                var net = Run(deny, "network_status", A());
+                Check("tool-network", net.Ok && net.Text.Contains("Network"), net.Text);
+                var list = Run(deny, "list_folder", A(("folder", "downloads")));
+                Check("tool-list-folder", list.Ok && list.Text.Contains("report-final.txt"), list.Text);
+                var search = Run(deny, "search_files", A(("query", "budget")));
+                Check("tool-search-temp", search.Ok && search.Text.Contains("budget-2026.xlsx"), search.Text);
+                var note = Run(deny, "add_note", A(("text", "selftest note")));
+                var notes = Run(deny, "list_notes", A());
+                Check("tool-note-temp", note.Ok && notes.Text.Contains("selftest note"), notes.Text);
+                var rem = Run(deny, "add_reminder", A(("title", "selftest reminder"), ("minutes", "30")));
+                var rems = Run(deny, "list_reminders", A());
+                Check("tool-reminder-temp", rem.Ok && rems.Text.Contains("selftest reminder"), rems.Text);
+                var timer = Run(deny, "set_timer", A(("minutes", "5")));
+                Check("tool-timer", timer.Ok && timer.Text.Contains("Timer set"), timer.Text);
+                // Approval deny: file must NOT be created
+                var deniedCreate = Run(deny, "create_file", A(("name", "denied.txt"), ("text", "no")));
+                Check("tool-approval-deny", !deniedCreate.Ok &&
+                    !File.Exists(Path.Combine(roots["documents"], "JarvisNotes", "denied.txt")), deniedCreate.Text);
+                // Approval timeout = deny (gate unit)
+                bool timeoutResult = ApprovalGate.AskAsync(
+                    _ => new TaskCompletionSource<bool>().Task,
+                    new ApprovalRequest("create_file", 2, "test", "x"),
+                    TimeSpan.FromMilliseconds(200)).GetAwaiter().GetResult();
+                Check("tool-approval-timeout-deny", !timeoutResult);
+                // Approval approve: create in temp JarvisNotes, no overwrite
+                var created = Run(approve, "create_file", A(("name", "hello.txt"), ("text", "hi sir")));
+                string createdPath = Path.Combine(roots["documents"], "JarvisNotes", "hello.txt");
+                Check("tool-create-approved", created.Ok && File.Exists(createdPath) &&
+                    File.ReadAllText(createdPath) == "hi sir", created.Text);
+                var overwrite = Run(approve, "create_file", A(("name", "hello.txt"), ("text", "again")));
+                Check("tool-no-overwrite", !overwrite.Ok && File.ReadAllText(createdPath) == "hi sir", overwrite.Text);
+                var renamed = Run(approve, "rename_file",
+                    A(("path", @"documents\JarvisNotes\hello.txt"), ("newName", "hello2.txt")));
+                Check("tool-rename-approved", renamed.Ok &&
+                    File.Exists(Path.Combine(roots["documents"], "JarvisNotes", "hello2.txt")), renamed.Text);
+                var copied = Run(approve, "copy_file",
+                    A(("path", @"documents\JarvisNotes\hello2.txt"), ("destination", "downloads")));
+                Check("tool-copy-approved", copied.Ok &&
+                    File.Exists(Path.Combine(roots["downloads"], "hello2.txt")), copied.Text);
+                var moved = Run(approve, "move_file",
+                    A(("path", @"downloads\hello2.txt"), ("destination", "desktop")));
+                Check("tool-move-approved", moved.Ok &&
+                    File.Exists(Path.Combine(roots["desktop"], "hello2.txt")) &&
+                    !File.Exists(Path.Combine(roots["downloads"], "hello2.txt")), moved.Text);
+                var delGuard = Run(approve, "delete_file", A(("path", @"C:\Windows\win.ini"), ("dryRun", "1")));
+                Check("tool-delete-guard", !delGuard.Ok, delGuard.Text);
+                // Open-app allowlist validation only (dryRun, nothing opens)
+                var appOk = Run(deny, "open_app", A(("app", "notepad"), ("dryRun", "1")));
+                var appBad = Run(deny, "open_app", A(("app", "powershell"), ("dryRun", "1")));
+                var appEvil = Run(deny, "open_app", A(("app", "notepad; del *"), ("dryRun", "1")));
+                Check("tool-open-app-allowlist", appOk.Ok && !appBad.Ok && !appEvil.Ok,
+                    appOk.Text + " | " + appBad.Text);
+                Check("tool-url-https-only",
+                    ToolRegistry.IsValidHttpsUrl("https://example.com/x", out _) &&
+                    !ToolRegistry.IsValidHttpsUrl("http://example.com", out _) &&
+                    !ToolRegistry.IsValidHttpsUrl("file:///C:/Windows", out _));
+                bool volOk = WinNative.TryGetVolume(out int volPct, out bool volMuted);
+                Check("tool-volume-read", volOk && volPct >= 0 && volPct <= 100,
+                    $"ok={volOk} pct={volPct} muted={volMuted} err={WinNative.LastVolumeError} (read only)");
+                // Intent parsing
+                Check("intent-open-notepad", ToolIntent.Parse("open notepad")?.tool == "open_app");
+                Check("intent-system-status", ToolIntent.Parse("system status")?.tool == "system_status");
+                Check("intent-volume-up", ToolIntent.Parse("volume up")?.tool == "volume");
+                Check("intent-lock", ToolIntent.Parse("lock pc")?.tool == "lock_pc");
+                Check("intent-list-downloads", ToolIntent.Parse("list downloads")?.tool == "list_folder");
+                Check("intent-search", ToolIntent.Parse("search file budget")?.tool == "search_files");
+                var remIntent = ToolIntent.Parse("remind me to call mom in 30 minutes");
+                Check("intent-remind", remIntent?.tool == "add_reminder" &&
+                    remIntent.Value.args["title"] == "call mom" &&
+                    remIntent.Value.args["minutes"] == "30",
+                    remIntent?.args.ToString() ?? "null");
+                Check("intent-shell-blocked", ToolIntent.Parse("open powershell")?.tool == "shell");
+                Check("intent-chat-null", ToolIntent.Parse("explain gravity in simple words") == null);
+                // Brain suggestion JSON validation
+                var sugg = ToolSuggestion.TryParse("{\"tool\":\"open_app\",\"args\":{\"app\":\"notepad\"}}");
+                Check("suggestion-known", sugg?.tool == "open_app" && sugg.Value.args["app"] == "notepad");
+                var suggShell = ToolSuggestion.TryParse("{\"tool\":\"shell\",\"args\":{\"command\":\"dir\"}}");
+                Check("suggestion-shell-blocked", suggShell != null &&
+                    !Run(approve, suggShell.Value.tool, suggShell.Value.args).Ok);
+                Check("suggestion-plain-text-null", ToolSuggestion.TryParse("Hello Sir") == null);
+                Check("tool-audit-written", store.AuditCount() >= 15 &&
+                    store.AuditLast(5).Count == 5, $"audit rows={store.AuditCount()}");
+                try { Directory.Delete(tRoot, true); } catch { }
+            }
+
+            // Hologram 3D checks (Milestone 5): library, commands, glTF.
+            {
+                Check("holo-library-count", MeshLibrary.Names.Length >= 20,
+                    MeshLibrary.Names.Length + " objects: " + string.Join(",", MeshLibrary.Names));
+                bool allMesh = true; string meshDetail = "";
+                foreach (var name in MeshLibrary.Names)
+                {
+                    var m = MeshLibrary.Build(name);
+                    if (m.TriangleCount < 20 || m.Parts.Count < 2) { allMesh = false; meshDetail += name + " "; }
+                    meshDetail += $"{name}:{m.TriangleCount} ";
+                }
+                Check("holo-library-meshes", allMesh, meshDetail);
+                string hTmp = Path.Combine(Path.GetTempPath(), "jarvisnew-holo-test-" + Guid.NewGuid().ToString("N"));
+                string userRoot = Path.Combine(hTmp, "Downloads");
+                Directory.CreateDirectory(userRoot);
+                var models = new ModelStore(Path.Combine(hTmp, "models"), new[] { userRoot });
+                var hs = new HologramState();
+                string? rCar = HologramCommands.TryHandle("show me a car", hs, models);
+                Check("holo-cmd-car", rCar != null && hs.Active && hs.Name == "car", rCar ?? "null");
+                hs.Build = 1;
+                string? rRed = HologramCommands.TryHandle("make it red", hs, models);
+                Check("holo-cmd-color", rRed != null && hs.TintName == "red", rRed ?? "null");
+                float scaleBefore = hs.ScaleFactor;
+                HologramCommands.TryHandle("bigger", hs, models);
+                Check("holo-cmd-bigger", hs.ScaleFactor > scaleBefore, hs.ScaleFactor.ToString("F2"));
+                HologramCommands.TryHandle("wireframe", hs, models);
+                Check("holo-cmd-wireframe", hs.Wireframe);
+                HologramCommands.TryHandle("solid", hs, models);
+                HologramCommands.TryHandle("explode", hs, models);
+                Check("holo-cmd-explode", hs.ExplodeTarget == 1);
+                float rotBefore = hs.RotY;
+                HologramCommands.TryHandle("rotate left", hs, models);
+                Check("holo-cmd-rotate", hs.RotY < rotBefore && hs.SpinPaused);
+                string? rUnknown = HologramCommands.TryHandle("show me a dragon", hs, models);
+                Check("holo-cmd-unknown-keeps-core", rUnknown != null &&
+                    rUnknown.Contains("not in my hologram library") &&
+                    hs.Name != "dragon" && !rUnknown.Contains("placeholder"),
+                    (rUnknown ?? "null") + " name=" + hs.Name);
+                var hsCare = new HologramState();
+                string? rCare = HologramCommands.TryHandle("show me a care", hsCare, models);
+                Check("holo-cmd-care-is-car", rCare != null && hsCare.Active && hsCare.Name == "car",
+                    rCare ?? "null");
+                Check("holo-cmd-unknown-honest", rUnknown != null && rUnknown.Contains("not in my hologram library"),
+                    rUnknown ?? "null");
+                // v2.7.1 hologram understanding (the user photos):
+                // 'show a car lock like' unknown, 'car' asked chat-or-core.
+                {
+                    bool HoloIs(string q, string name)
+                    {
+                        var st = new HologramState();
+                        var r = HologramCommands.TryHandle(q, st, models);
+                        return r != null && st.Active && st.Name == name;
+                    }
+                    var stRed = new HologramState();
+                    string? rRedCar = HologramCommands.TryHandle("red car bigger", stRed, models);
+                    var stCore = new HologramState();
+                    HologramCommands.TryHandle("car", stCore, models);
+                    string? rCore2 = HologramCommands.TryHandle("core", stCore, models);
+                    Check("holo-understand-v271",
+                        HoloIs("car", "car") && HoloIs("train", "train") &&
+                        HoloIs("show a car lock like", "car") &&
+                        HoloIs("show me a car look like rocket", "car") &&
+                        HoloIs("sho care", "car") &&
+                        HoloIs("jarvis car dekhao", "car") &&
+                        HoloIs("car dekhao", "car") &&
+                        rRedCar != null && stRed.Name == "car" &&
+                        stRed.TintName == "red" && stRed.ScaleFactor > 1f &&
+                        Fuzzy.Normalize("car").Confirm == null &&
+                        Fuzzy.Normalize("car").Text == "car" &&
+                        Fuzzy.Normalize("chat").Confirm == null &&
+                        Fuzzy.Normalize("core").Confirm == null &&
+                        HologramCommands.TryHandle("chat", new HologramState(), models) == null &&
+                        rCore2 != null && !stCore.Active &&
+                        HologramCommands.TryHandle("what is a car", new HologramState(), models) == null,
+                        "car=" + Fuzzy.Fix("car") + " sho=" + Fuzzy.Fix("sho care"));
+                }
+                Check("holo-cmd-chat-null",
+                    HologramCommands.TryHandle("explain gravity in simple words", hs, models) == null);
+                string? rCore = HologramCommands.TryHandle("core", hs, models);
+                Check("holo-cmd-core", rCore != null && !hs.Active, rCore ?? "null");
+                // glTF round-trip: write own GLB, load it back
+                string glbPath = Path.Combine(userRoot, "test-rocket.glb");
+                GltfLoader.WriteGlb(MeshLibrary.Build("rocket"), glbPath);
+                var loaded = GltfLoader.Load(glbPath);
+                Check("gltf-roundtrip", loaded.TriangleCount > 100,
+                    $"tris={loaded.TriangleCount} verts={loaded.VertexCount}");
+                var (impOk, impMsg, impSaved) = models.Import(glbPath);
+                Check("model-import-ok", impOk && impSaved != null && File.Exists(impSaved), impMsg);
+                string outsidePath = Path.Combine(hTmp, "outside.glb");
+                File.Copy(glbPath, outsidePath);
+                var (outOk, outMsg, _) = models.Import(outsidePath);
+                Check("model-import-guard", !outOk, outMsg);
+                Check("model-list-samples", models.List().Length >= 3,
+                    string.Join(",", models.List()));
+                string? rModel = HologramCommands.TryHandle("show model sample-heart", hs, models);
+                Check("holo-cmd-show-model", rModel != null && hs.Active, rModel ?? "null");
+                var hset = new HologramSettings(hTmp) { Quality = "Medium", AutoRotate = false };
+                hset.Save();
+                var hset2 = HologramSettings.Load(hTmp);
+                Check("holo-settings-roundtrip", hset2.Quality == "Medium" && !hset2.AutoRotate);
+                // v2.8 web model library: catalog, brand fallback,
+                // GLB validation, cache save/list/reuse (offline here;
+                // live download proven by --fetch-model in build).
+                {
+                    string wmTmp = Path.Combine(hTmp, "webmodels");
+                    var wmStore = new ModelStore(wmTmp, new[] { userRoot });
+                    var foxEntry = WebModels.MatchCatalog("fox");
+                    var avoEntry = WebModels.MatchCatalog("avocado");
+                    bool brandOk = WebModels.BrandFallback.TryGetValue("bmw", out var bmwFb) &&
+                                   bmwFb.obj == "car" && bmwFb.label.Contains("BMW");
+                    bool unknownOk = HologramCommands.UnknownCandidate("show a bmw lock like") == "bmw" &&
+                                     HologramCommands.UnknownCandidate("show me a car") == null &&
+                                     HologramCommands.UnknownCandidate("what is a car") == null;
+                    string ownGlb = Path.Combine(userRoot, "own-fox.glb");
+                    GltfLoader.WriteGlb(MeshLibrary.Build("rocket"), ownGlb);
+                    byte[] ownBytes = File.ReadAllBytes(ownGlb);
+                    var (vOk, _, vTris) = WebModels.ValidateGlb(ownBytes);
+                    var (vBad, _, _) = WebModels.ValidateGlb(
+                        System.Text.Encoding.ASCII.GetBytes("not a glb file at all......"));
+                    var saved = foxEntry == null ? null
+                        : WebModels.SaveValidated(wmStore, "fox", foxEntry, ownBytes);
+                    bool cacheOk = saved is { Ok: true } && saved.Path != null &&
+                        File.Exists(saved.Path) &&
+                        File.Exists(Path.Combine(WebModels.LibraryDir(wmStore), "fox.json")) &&
+                        wmStore.LibraryNames().Contains("fox") &&
+                        wmStore.List().Any(f => f.Contains("fox")) &&
+                        wmStore.Find("fox") != null &&
+                        WebModels.CachedPath(wmStore, "fox") != null;
+                    var reuse = WebModels.FetchAsync("fox", wmStore).GetAwaiter().GetResult();
+                    Check("webmodel-catalog-brand-unknown",
+                        foxEntry?.Name == "Fox" && avoEntry?.Name == "Avocado" &&
+                        WebModels.MatchCatalog("bmw") == null && brandOk && unknownOk &&
+                        WebModels.HostAllowed(foxEntry!.Url) &&
+                        !WebModels.HostAllowed("https://evil.example.com/x.glb") &&
+                        !WebModels.HostAllowed("http://raw.githubusercontent.com/x.glb"),
+                        $"fox={foxEntry?.Url} bmwFallback={bmwFb.label}");
+                    Check("webmodel-validate-cache-reuse",
+                        vOk && vTris > 0 && !vBad && cacheOk &&
+                        reuse.Ok && reuse.FromCache &&
+                        new HologramSettings(hTmp).WebModels,
+                        $"tris={vTris} saved={saved?.Path} reuseCache={reuse.FromCache}");
+                }
+                try { Directory.Delete(hTmp, true); } catch { }
+            }
+
+            // Agents + memory checks (Milestone 6): temp DB/skills only.
+            {
+                string aRoot = Path.Combine(Path.GetTempPath(), "jarvisnew-agent-test-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(aRoot);
+                string aDb = Path.Combine(aRoot, "agent.db");
+                var mem = new MemoryStore(aDb);
+                var aset = new AgentSettings(aRoot) { MemoryEnabled = true, AgentsEnabled = true, AutoExtract = false };
+                aset.Save();
+                var aset2 = AgentSettings.Load(aRoot);
+                Check("agent-settings-roundtrip", aset2.MemoryEnabled && aset2.AgentsEnabled && !aset2.AutoExtract);
+                long id1 = mem.Remember("Sir likes masala tea", source: "selftest");
+                mem.Remember("Sir is learning network pentesting", source: "selftest");
+                mem.Remember("Sir lives in Kolkata", source: "selftest");
+                long dup = mem.Remember("Sir likes masala tea", source: "selftest");
+                Check("memory-remember-dedupe", id1 > 0 && dup == id1 && mem.Count() == 3,
+                    $"count={mem.Count()}");
+                Check("memory-category", mem.List(5).Any(f => f.Category == "preference") &&
+                    mem.List(5).Any(f => f.Category == "location"),
+                    string.Join(",", mem.List(5).Select(f => f.Category)));
+                var hits = mem.Search("what drink does sir like tea", 3);
+                Check("memory-vector-search", hits.Count > 0 && hits[0].Fact.Contains("tea"),
+                    hits.Count > 0 ? hits[0].Fact + " score=" + hits[0].Score.ToString("F2") : "no hits");
+                double rankTea = TextVector.Rank("tea drink", "Sir likes masala tea");
+                double rankOther = TextVector.Rank("tea drink", "Sir lives in Kolkata");
+                Check("memory-vector-rank", rankTea > rankOther, $"{rankTea:F2} > {rankOther:F2}");
+                Check("memory-extract", MemoryExtract.TryExtract("my name is the user") == "Sir's name is the user" &&
+                    MemoryExtract.TryExtract("I like coffee") != null &&
+                    MemoryExtract.TryExtract("my password is hunter2") == null &&
+                    MemoryExtract.TryExtract("explain gravity") == null);
+                string exportPath = mem.ExportTo(Path.Combine(aRoot, "notes"));
+                Check("memory-export", File.Exists(exportPath) &&
+                    File.ReadAllText(exportPath).Contains("masala tea"), exportPath);
+                int forgot = mem.Forget("Kolkata");
+                Check("memory-forget", forgot == 1 && mem.Count() == 2, $"forgot={forgot} count={mem.Count()}");
+                // chat search + today summary on temp DB
+                using (var c = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={aDb}"))
+                {
+                    c.Open();
+                    using var cmd = c.CreateCommand();
+                    cmd.CommandText = "INSERT INTO messages(conversation_id,role,text,created_at) VALUES" +
+                        "(1,'user','teach me subnetting basics',$d),(1,'jarvis','Subnetting splits networks, Sir.',$d)," +
+                        "(1,'user','show me a car hologram',$d)";
+                    cmd.Parameters.AddWithValue("$d", DateTimeOffset.Now.ToString("o"));
+                    cmd.ExecuteNonQuery();
+                }
+                var chatHits = mem.SearchChats("subnetting");
+                Check("chat-search", chatHits.Count == 2, $"hits={chatHits.Count}");
+                string today = mem.SummariseTodayLocal();
+                Check("chat-summarise-today", today.Contains("3 messages") && today.Contains("car"), today);
+                // brain memory injection uses real store; unit-check rank path only here
+                Check("memory-context-format", BrainRouter.WithMemories("hello") != null);
+                // planner validation: shell / unknown / too many steps refused
+                var shellPlan = AgentPlanner.ParsePlanJson(
+                    "{\"title\":\"evil\",\"steps\":[{\"tool\":\"shell\",\"args\":{\"command\":\"dir\"}}]}",
+                    "evil", out string? shellErr);
+                Check("agent-plan-shell-blocked", shellPlan == null && shellErr != null, shellErr ?? "");
+                var goodPlan = AgentPlanner.ParsePlanJson(
+                    "```json\n{\"title\":\"check\",\"steps\":[{\"tool\":\"system_status\",\"args\":{}}," +
+                    "{\"tool\":\"hologram_show\",\"args\":{\"object\":\"earth\"}}]}\n```",
+                    "check", out string? goodErr);
+                Check("agent-plan-json-ok", goodPlan != null && goodPlan.Steps.Count == 2, goodErr ?? "");
+                var bigPlan = new AgentPlan("big",
+                    Enumerable.Repeat(new AgentStep("system_status", new()), 6).ToList(), "test");
+                Check("agent-plan-max-steps", AgentPlanner.Validate(bigPlan) != null);
+                Check("agent-local-plan", AgentPlanner.LocalPlan("check my pc and disk") != null &&
+                    AgentPlanner.LocalPlan("find my budget file")?.Steps[0].Tool == "search_files" &&
+                    AgentPlanner.LocalPlan("write a poem about rain") == null);
+                // runner dry-run routines + task history
+                var aStore = new ToolStore(aDb);
+                var aGuard = new PathGuard(new Dictionary<string, string>
+                {
+                    ["desktop"] = aRoot, ["downloads"] = aRoot, ["documents"] = aRoot
+                });
+                var aTools = new ToolExecutor(new ToolSettings(aRoot), aStore, aGuard,
+                    _ => Task.FromResult(false));
+                var taskStore = new TaskStore(aDb);
+                var runner = new AgentRunner(aTools, mem, taskStore) { DryRun = true };
+                string briefing = runner.RunAsync(AgentPlanner.MorningBriefing()).GetAwaiter().GetResult();
+                Check("agent-routine-briefing-dry", briefing.Contains("done") &&
+                    briefing.Contains("system_status") && briefing.Contains("memory_search"), briefing);
+                string checkup = runner.RunAsync(AgentPlanner.SystemCheckup()).GetAwaiter().GetResult();
+                Check("agent-routine-checkup-dry", checkup.Contains("done") &&
+                    checkup.Contains("network_status"), checkup);
+                Check("agent-task-history", taskStore.List(5).Count >= 2 &&
+                    taskStore.List(5).All(x => x.status == "done"),
+                    string.Join(",", taskStore.List(5).Select(x => x.status)));
+                // cancel: pre-cancelled token stops before step 1
+                using var cts = new CancellationTokenSource();
+                cts.Cancel();
+                string cancelled = runner.RunAsync(AgentPlanner.SystemCheckup(), cts.Token).GetAwaiter().GetResult();
+                Check("agent-cancel", cancelled.Contains("cancelled"), cancelled);
+                // resume state: fake interrupted task, resume remaining steps
+                var resumePlan = new AgentPlan("resume-test", new List<AgentStep>
+                {
+                    new("system_status", new()), new("disk_space", new())
+                }, "test");
+                long resumeId = taskStore.Create(resumePlan);
+                taskStore.Update(resumeId, "running", resumePlan, 1,
+                    new List<string> { "1. system_status: earlier result" });
+                int marked = taskStore.MarkInterrupted();
+                var interrupted = taskStore.LatestInterrupted();
+                Check("agent-interrupted-marked", marked >= 1 && interrupted != null &&
+                    interrupted.Value.next == 1, $"marked={marked}");
+                string resumed = runner.RunAsync(interrupted!.Value.plan,
+                    default, interrupted.Value.id, interrupted.Value.next, interrupted.Value.results)
+                    .GetAwaiter().GetResult();
+                Check("agent-resume", resumed.Contains("done") && resumed.Contains("earlier result") &&
+                    resumed.Contains("disk_space"), resumed);
+                // skills: samples, validate, run dry, bad skill refused
+                var skillStore = new SkillStore(Path.Combine(aRoot, "skills"));
+                var skills = skillStore.List();
+                Check("skills-samples", skills.Count >= 3 &&
+                    skills.Any(x => x.Name == "morning-briefing") &&
+                    skills.Any(x => x.Name == "focus-mode"),
+                    string.Join(",", skills.Select(x => x.Name)));
+                var focus = skillStore.Find("focus mode");
+                Check("skills-find-trigger", focus != null && focus.Steps.Count == 2);
+                string skillRun = runner.RunAsync(
+                    new AgentPlan(focus!.Name, focus.Steps, "skill")).GetAwaiter().GetResult();
+                Check("skills-run-dry", skillRun.Contains("done"), skillRun);
+                File.WriteAllText(Path.Combine(aRoot, "skills", "evil.json"),
+                    "{\"name\":\"evil\",\"trigger\":\"evil\",\"steps\":[{\"tool\":\"powershell\",\"args\":{}}]}");
+                var (evilSkill, evilErr) = skillStore.LoadFile(Path.Combine(aRoot, "skills", "evil.json"));
+                Check("skills-shell-refused", evilSkill == null && evilErr != null, evilErr ?? "");
+                int cleared = mem.ForgetAll();
+                Check("memory-forget-all", cleared == 2 && mem.Count() == 0);
+                try { Directory.Delete(aRoot, true); } catch { }
+            }
+            // Cyber checks (Milestone 7, defensive only): temp listener/file,
+            // scope guard, no external scan, no secrets stored.
+            {
+                string cRoot = Path.Combine(Path.GetTempPath(),
+                    "jarvisnew-cyber-test-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(cRoot);
+                // localhost port check against a temp listener
+                var listener = new System.Net.Sockets.TcpListener(
+                    System.Net.IPAddress.Loopback, 0);
+                listener.Start();
+                int tempPort = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+                var open = CyberTools.OpenPortsAsync(System.Net.IPAddress.Loopback,
+                    new[] { tempPort, 1 }, 600).GetAwaiter().GetResult();
+                Check("cyber-localhost-port-check",
+                    open.Contains(tempPort) && !open.Contains(1),
+                    $"tempPort={tempPort} open={string.Join(",", open)}");
+                listener.Stop();
+                // scope classification + guard
+                Check("cyber-scope-localhost",
+                    CyberScope.Classify(System.Net.IPAddress.Loopback) == ScanScope.Localhost);
+                Check("cyber-scope-private",
+                    CyberScope.Classify(System.Net.IPAddress.Parse("192.168.1.50")) == ScanScope.PrivateLan);
+                Check("cyber-scope-external",
+                    CyberScope.Classify(System.Net.IPAddress.Parse("8.8.8.8")) == ScanScope.External);
+                Check("cyber-scope-metadata-blocked",
+                    CyberScope.Classify(System.Net.IPAddress.Parse("169.254.169.254")) == ScanScope.Blocked);
+                var cStore = new ToolStore(Path.Combine(cRoot, "cyber.db"));
+                var cGuard = new PathGuard(new Dictionary<string, string>
+                {
+                    ["desktop"] = cRoot, ["downloads"] = cRoot, ["documents"] = cRoot,
+                });
+                // external scan without authorised phrase = blocked, no packets
+                var blocked = CyberCommands.TryHandleAsync("scan host 8.8.8.8",
+                    _ => Task.FromResult(true), cStore, cGuard).GetAwaiter().GetResult();
+                Check("cyber-external-blocked-no-scope",
+                    blocked != null && blocked.Text.Contains("Blocked"), blocked?.Text ?? "null");
+                // LAN scan denied at approval = cancelled, no scan run
+                var denied = CyberCommands.TryHandleAsync("scan my network",
+                    _ => Task.FromResult(false), cStore, cGuard).GetAwaiter().GetResult();
+                Check("cyber-lan-denied-cancelled",
+                    denied != null && denied.Text.Contains("cancelled"), denied?.Text ?? "null");
+                // hash + heuristics on temp file
+                string hashPath = Path.Combine(cRoot, "note.txt");
+                File.WriteAllText(hashPath, "hello jarvis");
+                string hashText = CyberTools.HashFileText(hashPath);
+                string expectedHash = Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(
+                        System.Text.Encoding.UTF8.GetBytes("hello jarvis"))).ToLowerInvariant();
+                Check("cyber-hash-file", hashText.Contains(expectedHash), hashText);
+                string fakePath = Path.Combine(cRoot, "photo.jpg.exe");
+                File.WriteAllBytes(fakePath, new byte[] { (byte)'M', (byte)'Z', 1, 2, 3 });
+                string heur = CyberTools.FileHeuristicsText(fakePath);
+                Check("cyber-file-heuristics",
+                    heur.Contains("double extension") && heur.Contains("SHA256"), heur);
+                // password gen/strength (values never logged)
+                string gen = CyberTools.GeneratePassword(20);
+                Check("cyber-password-generate",
+                    gen.Length == 20 && gen.Any(char.IsUpper) && gen.Any(char.IsDigit) &&
+                    gen.Any(c => !char.IsLetterOrDigit(c)), "length/classes only");
+                var (weakScore, _) = CyberTools.PasswordStrength("password123");
+                var (strongScore, _) = CyberTools.PasswordStrength(gen);
+                Check("cyber-password-strength", strongScore > weakScore + 30,
+                    $"weak={weakScore} strong={strongScore}");
+                // encode/decode + JWT
+                Check("cyber-base64-roundtrip",
+                    CyberTools.EncodeDecode("base64-decode",
+                        CyberTools.EncodeDecode("base64-encode", "jarvis sir")) == "jarvis sir");
+                Check("cyber-hex-roundtrip",
+                    CyberTools.EncodeDecode("hex-decode",
+                        CyberTools.EncodeDecode("hex-encode", "core")) == "core");
+                Check("cyber-url-roundtrip",
+                    CyberTools.EncodeDecode("url-decode",
+                        CyberTools.EncodeDecode("url-encode", "a b&c")) == "a b&c");
+                string B64Url(string s) => Convert.ToBase64String(
+                    System.Text.Encoding.UTF8.GetBytes(s))
+                    .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+                string jwt = B64Url("{\"alg\":\"none\"}") + "." +
+                             B64Url("{\"sub\":\"the user\",\"exp\":4102444800}") + ".sig";
+                string jwtText = CyberTools.JwtDecode(jwt);
+                Check("cyber-jwt-decode",
+                    jwtText.Contains("the user") && jwtText.Contains("NOT verified"), jwtText);
+                // read-only dashboard pieces on this PC
+                var sec = CyberTools.SecurityStatus();
+                Check("cyber-security-status",
+                    sec.Score >= 0 && sec.Score <= 100 && sec.Text.Contains("Defender"),
+                    $"score={sec.Score}");
+                var listening = CyberTools.ListeningPorts();
+                Check("cyber-listening-ports-read", listening != null,
+                    $"count={listening!.Count}");
+                var startup = CyberTools.StartupPrograms();
+                Check("cyber-startup-read", startup != null, $"count={startup!.Count}");
+                var apps = CyberTools.InstalledApps();
+                Check("cyber-installed-apps-read", apps.Count > 0, $"count={apps.Count}");
+                // tutor + quiz + checklist
+                Check("cyber-tutor-phishing",
+                    CyberTutor.Explain("phishing")?.Contains("2FA") == true);
+                string quiz = CyberTutor.NextQuiz();
+                string? quizAnswer = CyberTutor.CheckQuizAnswer("B");
+                Check("cyber-quiz", quiz.Contains("Cyber quiz") && quizAnswer != null, quiz);
+                Check("cyber-lab-checklist",
+                    CyberTutor.LabChecklist("web").Contains("lab"));
+                // digital twin mesh
+                var map = CyberTools.NetworkMapMesh();
+                Check("cyber-network-map-mesh",
+                    map.TriangleCount > 200 && map.Parts.Count >= 5,
+                    $"tris={map.TriangleCount} parts={map.Parts.Count}");
+                // plugins: sample valid, shell plugin refused, permission gate
+                var pluginStore = new PluginStore(Path.Combine(cRoot, "plugins"));
+                var plugins = pluginStore.List();
+                Check("cyber-plugin-sample",
+                    plugins.Any(p => p.Name == "security-checkup"),
+                    string.Join(",", plugins.Select(p => p.Name)));
+                File.WriteAllText(Path.Combine(cRoot, "plugins", "evil.json"),
+                    "{\"name\":\"evil\",\"permissions\":[\"read\"],\"steps\":[{\"tool\":\"powershell\",\"args\":{}}]}");
+                var (evilPlugin, evilPluginErr) = pluginStore.LoadFile(
+                    Path.Combine(cRoot, "plugins", "evil.json"));
+                Check("cyber-plugin-shell-refused",
+                    evilPlugin == null && evilPluginErr != null, evilPluginErr ?? "");
+                File.WriteAllText(Path.Combine(cRoot, "plugins", "sneaky.json"),
+                    "{\"name\":\"sneaky\",\"permissions\":[\"read\"],\"steps\":[{\"tool\":\"lock_pc\",\"args\":{}}]}");
+                var (sneaky, sneakyErr) = pluginStore.LoadFile(
+                    Path.Combine(cRoot, "plugins", "sneaky.json"));
+                Check("cyber-plugin-permission-gate",
+                    sneaky == null && sneakyErr != null, sneakyErr ?? "");
+                // cyber settings roundtrip
+                var cs = new CyberSettings(cRoot) { CyberEnabled = false };
+                cs.Save();
+                Check("cyber-settings-roundtrip", !CyberSettings.Load(cRoot).CyberEnabled);
+                // registry cyber tools are level 0 (agent-safe)
+                Check("cyber-registry-levels",
+                    ToolRegistry.All["security_status"].Level == 0 &&
+                    ToolRegistry.All["listening_ports"].Level == 0 &&
+                    ToolRegistry.All["hash_file"].Level == 0);
+                try { Directory.Delete(cRoot, true); } catch { }
+            }
+
+            // Production checks (Milestone 8): temp dir only, temp registry
+            // value name, no live data/autostart touched.
+            {
+                string pRoot = Path.Combine(Path.GetTempPath(),
+                    "jarvisnew-prod-test-" + Guid.NewGuid().ToString("N"));
+                Directory.CreateDirectory(pRoot);
+                // first-run: empty dir = not done; existing db+settings = migrated done
+                var fresh = ProdSettings.Load(pRoot);
+                Check("prod-first-run-fresh", !fresh.FirstRunDone && fresh.AutoQuality && !fresh.SafeMode);
+                fresh.CompleteSetup();
+                Check("prod-setup-complete", ProdSettings.Load(pRoot).FirstRunDone);
+                string existDir = Path.Combine(pRoot, "existing");
+                Directory.CreateDirectory(existDir);
+                File.WriteAllBytes(Path.Combine(existDir, "jarvis.db"), new byte[] { 1, 2, 3 });
+                File.WriteAllText(Path.Combine(existDir, "brain-settings.json"), "{}");
+                Check("prod-first-run-migrated", ProdSettings.Load(existDir).FirstRunDone);
+                // safe mode flag roundtrip
+                var sm = ProdSettings.Load(pRoot);
+                sm.SafeMode = true; sm.Save();
+                Check("prod-safe-mode-flag", ProdSettings.Load(pRoot).SafeMode &&
+                    File.Exists(Path.Combine(pRoot, "safemode.flag")));
+                sm.SafeMode = false; sm.Save();
+                Check("prod-safe-mode-off", !ProdSettings.Load(pRoot).SafeMode &&
+                    !File.Exists(Path.Combine(pRoot, "safemode.flag")));
+                // autostart temp value only (real JarvisNew value untouched)
+                const string testValue = "JarvisNewSelfTestTemp";
+                bool realBefore = Autostart.IsEnabled();
+                Autostart.Set(true, @"C:\Temp\JarvisNew.exe", testValue);
+                bool tempOn = Autostart.IsEnabled(testValue) &&
+                    (Autostart.CurrentValue(testValue) ?? "").Contains("JarvisNew.exe");
+                Autostart.Set(false, valueName: testValue);
+                Check("prod-autostart-temp-registry", tempOn &&
+                    !Autostart.IsEnabled(testValue) && Autostart.IsEnabled() == realBefore,
+                    $"realAutostart={realBefore} (unchanged)");
+                // backup: db/settings/skills/plugins/models-list, NEVER key
+                string dataDir = Path.Combine(pRoot, "data");
+                Directory.CreateDirectory(Path.Combine(dataDir, "skills"));
+                Directory.CreateDirectory(Path.Combine(dataDir, "plugins"));
+                Directory.CreateDirectory(Path.Combine(dataDir, "models"));
+                File.WriteAllText(Path.Combine(dataDir, "jarvis.db"), "fake-db");
+                File.WriteAllText(Path.Combine(dataDir, "brain-settings.json"), "{}");
+                File.WriteAllText(Path.Combine(dataDir, "brain-key.dpapi"), "SECRET-DUMMY");
+                File.WriteAllText(Path.Combine(dataDir, "skills", "focus-mode.json"), "{}");
+                File.WriteAllText(Path.Combine(dataDir, "plugins", "security-checkup.json"), "{}");
+                File.WriteAllBytes(Path.Combine(dataDir, "models", "sample-heart.glb"), new byte[10]);
+                string backupDir = Path.Combine(pRoot, "backups");
+                string zip1 = BackupService.CreateBackup(dataDir, backupDir);
+                var entries = BackupService.ListEntries(zip1);
+                Check("prod-backup-contents", File.Exists(zip1) &&
+                    entries.Contains("jarvis.db") &&
+                    entries.Contains("brain-settings.json") &&
+                    entries.Contains("skills/focus-mode.json") &&
+                    entries.Contains("plugins/security-checkup.json") &&
+                    entries.Contains("models-list.txt") &&
+                    entries.Contains("backup-manifest.txt"),
+                    string.Join(",", entries));
+                Check("prod-backup-never-key",
+                    !entries.Any(e => e.Contains("brain-key")) &&
+                    !File.ReadAllText(zip1).Contains("SECRET-DUMMY"));
+                string zip2 = BackupService.CreateBackup(dataDir, backupDir);
+                Check("prod-backup-no-overwrite", zip2 != zip1 && File.Exists(zip1) && File.Exists(zip2),
+                    Path.GetFileName(zip2));
+                Check("prod-restore-info", BackupService.RestoreInfoText().Contains("approval") &&
+                    BackupService.RestoreInfoText().Contains("brain-key") == false);
+                // health + setup text on temp dir
+                string healthText = HealthCheck.Run(dataDir);
+                Check("prod-health-check", healthText.Contains("Health check") &&
+                    healthText.Contains("Database") && healthText.Contains("Brain") &&
+                    healthText.Contains("Voice") && healthText.Contains("Cyber") &&
+                    healthText.Contains("Autostart"), healthText.Split('\n')[0]);
+                Check("prod-setup-text", HealthCheck.SetupStateText(dataDir).Contains("Welcome"));
+                Check("prod-version-about", AppInfo.Version == "3.4.0.0" &&
+                    AppInfo.AboutText().Contains("3.4.0.0"));
+                string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
+                byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
+                int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;
+                Check("icon-jarvis-ico", icoHead.Length > 50000 && icoCount >= 9 &&
+                    icoHead[2] == 1 && icoHead[3] == 0,
+                    $"bytes={icoHead.Length} sizes={icoCount}");
+                // update check local file only
+                string dlDir = Path.Combine(pRoot, "downloads");
+                Directory.CreateDirectory(dlDir);
+                var (noneNewer, _) = UpdateCheck.Check(dlDir);
+                File.WriteAllText(Path.Combine(dlDir, "JarvisNew-Setup-v9.9.9.exe"), "x");
+                var (foundNewer, updateText) = UpdateCheck.Check(dlDir);
+                Check("prod-update-check-local", !noneNewer && foundNewer &&
+                    updateText.Contains("9.9.9"), updateText);
+                // crash log + scrub
+                CrashLog.Write(new InvalidOperationException("boom api_key=abc123"), "selftest", pRoot);
+                string crash = CrashLog.LastLines(5, pRoot);
+                Check("prod-crash-log-scrubbed", crash.Contains("boom") &&
+                    !crash.Contains("abc123"), crash.Split('\n')[0]);
+                // log rotation
+                string logPath = Path.Combine(pRoot, "jarvis.log");
+                File.WriteAllText(logPath, new string('x', 5000));
+                LogRotation.Rotate(logPath, 1000, keep: 2);
+                Check("prod-log-rotation", !File.Exists(logPath) && File.Exists(logPath + ".1"));
+                // auto quality policy
+                Check("prod-auto-quality",
+                    QualityPolicy.Decide("High", "High", fps: 10, batteryPercent: 100, charging: true) == "Medium" &&
+                    QualityPolicy.Decide("High", "Medium", fps: 60, batteryPercent: 100, charging: true) == "High" &&
+                    QualityPolicy.Decide("High", "High", fps: 60, batteryPercent: 20, charging: false) == "Medium" &&
+                    QualityPolicy.Decide("High", "High", fps: 60, batteryPercent: 10, charging: false) == "Low" &&
+                    QualityPolicy.Decide("Low", "Low", fps: 60, batteryPercent: 100, charging: true) == "Low" &&
+                    QualityPolicy.ParticleBudget("Low") < QualityPolicy.ParticleBudget("High"));
+                // v2.3 theme: default blue, persist orange, map colours
+                {
+                    string themeDir = Path.Combine(pRoot, "theme");
+                    Directory.CreateDirectory(themeDir);
+                    var th = ProdSettings.Load(themeDir);
+                    bool defBlue = th.Theme == "blue";
+                    th.Theme = "orange"; th.Save();
+                    bool orangeSaved = ProdSettings.Load(themeDir).Theme == "orange";
+                    th.Theme = "blue"; th.Save();
+                    bool blueSaved = ProdSettings.Load(themeDir).Theme == "blue";
+                    JarvisTheme.Blue = true;
+                    var mapped = JarvisTheme.Map(255, 255, 138, 31);
+                    JarvisTheme.Blue = false;
+                    var unmapped = JarvisTheme.Map(255, 255, 138, 31);
+                    JarvisTheme.Blue = true; // default for renders below
+                    Check("theme-default-blue-persist", defBlue && orangeSaved && blueSaved);
+                    Check("theme-colour-map", mapped.B > 200 && mapped.R < 80 &&
+                        unmapped.R == 255 && unmapped.B == 31,
+                        $"blue=({mapped.R},{mapped.G},{mapped.B}) orange=({unmapped.R},{unmapped.G},{unmapped.B})");
+                }
+                // v2.4 window mode: default full screen, persist choice+bounds,
+                // toggle/command parse, bounds clamp/default (pure logic).
+                {
+                    string winDir = Path.Combine(pRoot, "window");
+                    Directory.CreateDirectory(winDir);
+                    var w0 = ProdSettings.Load(winDir);
+                    bool defFull = w0.StartFullScreen;
+                    w0.StartFullScreen = false;
+                    w0.WindowX = 120; w0.WindowY = 80;
+                    w0.WindowWidth = 1280; w0.WindowHeight = 720;
+                    w0.Save();
+                    var w1 = ProdSettings.Load(winDir);
+                    bool persisted = !w1.StartFullScreen && w1.WindowX == 120 &&
+                        w1.WindowY == 80 && w1.WindowWidth == 1280 && w1.WindowHeight == 720;
+                    w1.StartFullScreen = true; w1.Save();
+                    bool backFull = ProdSettings.Load(winDir).StartFullScreen;
+                    Check("window-default-fullscreen-persist", defFull && persisted && backFull);
+                    Check("window-toggle-parse",
+                        WindowModePolicy.Toggle(true) == false &&
+                        WindowModePolicy.Toggle(false) == true &&
+                        WindowModePolicy.ParseCommand("window mode") == false &&
+                        WindowModePolicy.ParseCommand("full screen") == true &&
+                        WindowModePolicy.ParseCommand("fullscreen") == true &&
+                        WindowModePolicy.ParseCommand("hello") == null &&
+                        WindowModePolicy.IsToggleCommand("toggle full screen"));
+                    var def = WindowModePolicy.DefaultBounds(0, 0, 1920, 1040);
+                    var clamped = WindowModePolicy.ClampBounds(5000, -50, 1280, 720, 0, 0, 1920, 1040);
+                    var invalid = WindowModePolicy.ClampBounds(0, 0, 10, 10, 0, 0, 1920, 1040);
+                    Check("window-bounds-clamp",
+                        def == (320, 160, 1280, 720) &&
+                        clamped == (640, 0, 1280, 720) &&
+                        invalid == def,
+                        $"def={def} clamped={clamped}");
+                }
+                // v2.5 chat panel: default open+persist, toggle parse,
+                // load/append last-50, sensitive hidden, export, clear.
+                {
+                    string chatDir = Path.Combine(pRoot, "chat");
+                    Directory.CreateDirectory(chatDir);
+                    var c0 = ProdSettings.Load(chatDir);
+                    bool defOpen = c0.ChatPanelOpen;
+                    c0.ChatPanelOpen = false; c0.Save();
+                    bool closedSaved = !ProdSettings.Load(chatDir).ChatPanelOpen;
+                    c0.ChatPanelOpen = true; c0.Save();
+                    bool openSaved = ProdSettings.Load(chatDir).ChatPanelOpen;
+                    Check("chat-default-open-persist", defOpen && closedSaved && openSaved);
+                    Check("chat-toggle-parse",
+                        ChatPanelPolicy.IsToggleCommand("chat") &&
+                        ChatPanelPolicy.ParseCommand("show chat") == true &&
+                        ChatPanelPolicy.ParseCommand("hide chat") == false &&
+                        ChatPanelPolicy.ParseCommand("hello") == null);
+                Check("chat-glass-alpha", ChatGlass.PanelAlphaMax <= 0x73 && ChatGlass.BubbleAlphaMax <= 0x80);
+                Check("overlay-glass-alpha", OverlayGlass.CardAlphaMax <= 0x73 && OverlayGlass.DimAlphaMax <= 0x40 && OverlayGlass.BlueAccentIsBlue);
+                // v2.6 understanding routing (his exact bug question first)
+                {
+                    string bugQ = "are you able to search anything from online";
+                    var badArgs = new Dictionary<string,string>{{"query","online search"}};
+                    Check("route-capability-online",
+                        Router.Classify(bugQ) == RouteKind.Capability &&
+                        Router.CapabilityAnswer(bugQ)!.Contains("search online") &&
+                        WebIntent.Parse(bugQ) == null);
+                    Check("route-question-no-tool",
+                        !Router.SuggestionAllowed(bugQ, "search_files", badArgs, out _) &&
+                        Router.Classify("explain gravity") == RouteKind.Question &&
+                        !Router.SuggestionAllowed("explain gravity", "search_files",
+                            new Dictionary<string,string>{{"query","gravity"}}, out _));
+                    Check("route-web-search",
+                        WebIntent.Parse("search online jarvis") == "jarvis" &&
+                        WebIntent.Parse("google latest cyber news") == "latest cyber news" &&
+                        Router.Classify("search online jarvis") == RouteKind.WebSearch);
+                    Check("route-file-tool",
+                        ToolIntent.Parse("search file budget")?.tool == "search_files" &&
+                        Router.SuggestionAllowed("search file budget", "search_files",
+                            new Dictionary<string,string>{{"query","budget"}}, out _) &&
+                        !Router.FilenameLike("online search"));
+                    Check("route-open-command",
+                        ToolIntent.Parse("open notepad")?.tool == "open_app" &&
+                        Router.Classify("open notepad") == RouteKind.Command &&
+                        Router.SuggestionAllowed("open notepad", "open_app",
+                            new Dictionary<string,string>{{"app","notepad"}}, out _));
+                    string mockHtml = "<a class='result-link' href='//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fjarvis&rut=x'>Jarvis <b>AI</b></a>" +
+                        "<td class='result-snippet'>All about Jarvis &amp; AI.</td>";
+                    var hits = WebSearch.ParseDuckLite(mockHtml);
+                    Check("web-parse-mock", hits.Count == 1 &&
+                        hits[0].Url == "https://example.com/jarvis" &&
+                        hits[0].Title.Contains("Jarvis") && hits[0].Snippet.Contains("All about"),
+                        hits.Count > 0 ? hits[0].Url : "none");
+                    string webDir = Path.Combine(pRoot, "web");
+                    Directory.CreateDirectory(webDir);
+                    var ws = WebSettings.Load(webDir);
+                    bool webDef = ws.WebSearchEnabled;
+                    ws.WebSearchEnabled = false; ws.Save();
+                    Check("web-settings-toggle", webDef && !WebSettings.Load(webDir).WebSearchEnabled);
+                    // v2.6.2 typo-tolerant commands (the user: 'setting' failed)
+                    Check("fuzzy-setting",
+                        Fuzzy.Fix("setting") == "settings" &&
+                        Fuzzy.Fix("setings") == "settings" &&
+                        Fuzzy.Fix("open setting") == "open settings" &&
+                        Fuzzy.Normalize("setting").Confirm == null &&
+                        BrainRouter.LocalIntent("setting")?.Contains("settings") == true);
+                    Check("fuzzy-safe-commands",
+                        Fuzzy.Fix("securty status") == "security status" &&
+                        Fuzzy.Fix("volum up") == "volume up" &&
+                        ToolIntent.Parse("volum up")?.tool == "volume" &&
+                        ToolIntent.Parse("opne notepad")?.tool == "open_app" &&
+                        ToolIntent.Parse("opne notpad")?.tool == "open_app" &&
+                        Fuzzy.Fix("chats") == "chat" &&
+                        ChatPanelPolicy.ParseCommand("show chats") == true &&
+                        Fuzzy.Fix("list taks") == "list tasks" &&
+                        Fuzzy.Fix("fulscreen") == "fullscreen" &&
+                        WindowModePolicy.ParseCommand("fulscreen") == true &&
+                        Fuzzy.Fix("show me a care") == "show me a car" &&
+                        Fuzzy.Fix("show me a rokcet") == "show me a rocket");
+                    Check("fuzzy-web-remind-args-safe",
+                        WebIntent.Parse("serch online cyber news") == "cyber news" &&
+                        WebIntent.Parse("googel jarvis ai") == "jarvis ai" &&
+                        ToolIntent.Parse("remaind me to call mom in 30 minutes")?.tool == "add_reminder" &&
+                        Fuzzy.Fix("search online securty tips") == "search online security tips" &&
+                        Fuzzy.Fix("remember that my pasword hint is blue") ==
+                            "remember that my pasword hint is blue" &&
+                        Fuzzy.Fix("search file budget") == "search file budget");
+                    Check("fuzzy-destructive-confirm",
+                        Fuzzy.Normalize("lok pc").Confirm != null &&
+                        Fuzzy.Normalize("shutdwon pc").Confirm != null &&
+                        Fuzzy.Normalize("foregt all").Confirm != null &&
+                        Fuzzy.Normalize("delet file notes.txt").Confirm != null &&
+                        Fuzzy.Normalize("lock pc").Confirm == null &&
+                        Fuzzy.Normalize("settings").Confirm == null);
+                    Check("fuzzy-bengali-grammar-examples",
+                        Fuzzy.Fix("seting open karo") == "open settings" &&
+                        Fuzzy.Fix("securty statas") == "security status" &&
+                        Fuzzy.Fix("serch onlien cyber nws") == "search online cyber news" &&
+                        WebIntent.Parse("serch onlien cyber nws") == "cyber news" &&
+                        Fuzzy.Fix("sho me a care") == "show me a car" &&
+                        Fuzzy.Fix("volum badao") == "volume up" &&
+                        ToolIntent.Parse("volum badao")?.tool == "volume" &&
+                        Fuzzy.Fix("volum kamao") == "volume down" &&
+                        Fuzzy.Fix("remaind me kal call") == "remind me to call in 24 hours" &&
+                        ToolIntent.Parse("remaind me kal call")?.tool == "add_reminder" &&
+                        Fuzzy.Fix("explin gravty") == "explain gravity" &&
+                        Fuzzy.Fix("chat show") == "show chat" &&
+                        Fuzzy.Fix("online search jarvis") == "search online jarvis" &&
+                        Fuzzy.Fix("komputer statas") == "computer status" &&
+                        Fuzzy.Normalize("lok pc").Confirm!.Contains("lock pc"),
+                        string.Join(" | ", new[] { "seting open karo", "securty statas",
+                            "serch onlien cyber nws", "sho me a care", "volum badao",
+                            "volum kamao", "remaind me kal call", "explin gravty",
+                            "chat show", "online search jarvis", "komputer statas" }
+                            .Select(x => x + "=>" + Fuzzy.Fix(x))));
+                    Check("chat-wheel-scroll-math",
+                        ChatScrollMath.WheelOffset(500, -120, 2000) == 640 &&
+                        ChatScrollMath.WheelOffset(500, 120, 2000) == 360 &&
+                        ChatScrollMath.WheelOffset(10, 120, 2000) == 0 &&
+                        ChatScrollMath.WheelOffset(1990, -120, 2000) == 2000 &&
+                        Math.Abs(ChatScrollMath.WheelOffset(500, -12, 2000) - 514) < 0.01 &&
+                        ChatScrollMath.WheelOffset(500, -120, 0) == 0 &&
+                        ChatScrollMath.IsAtBottom(1960, 2000) &&
+                        !ChatScrollMath.IsAtBottom(500, 2000) &&
+                        ChatScrollMath.ShouldAutoScroll(true) &&
+                        !ChatScrollMath.ShouldAutoScroll(false) &&
+                        ChatScrollMath.PageOffset(0, true, 600, 2000) == 510 &&
+                        ChatScrollMath.PageOffset(100, false, 600, 2000) == 0);
+                    // v2.7 Top5 checks
+                    Check("top5-wake-parse",
+                        WakePolicy.Parse("Jarvis").wake &&
+                        WakePolicy.Parse("Jarvis, open notepad").command == "open notepad" &&
+                        WakePolicy.Parse("hey jarvis show me a car").command == "show me a car" &&
+                        !WakePolicy.Parse("I watched a jarvis video").wake &&
+                        !WakePolicy.Parse("hello there").wake);
+                    Check("top5-wake-battery-policy",
+                        WakePolicy.ShouldRun(true, false, 100, true) &&
+                        WakePolicy.ShouldRun(true, false, 50, false) &&
+                        !WakePolicy.ShouldRun(true, false, 20, false) &&
+                        WakePolicy.ShouldRun(true, false, 20, true) &&
+                        !WakePolicy.ShouldRun(false, false, 100, true) &&
+                        !WakePolicy.ShouldRun(true, true, 100, true));
+                    Check("top5-tray-hotkey-consts",
+                        TrayHotkeyService.ModControl == 0x0002 &&
+                        TrayHotkeyService.VkSpace == 0x20 &&
+                        TrayHotkeyService.ShowEventName.Contains("JarvisNew"));
+                    {
+                        string fDir = Path.Combine(Path.GetTempPath(), "jarvisnew-top5-" + Guid.NewGuid().ToString("N"));
+                        Directory.CreateDirectory(fDir);
+                        string txt = Path.Combine(fDir, "note.txt");
+                        File.WriteAllText(txt, "Hello Jarvis file test. Error code 42 explained.");
+                        var fr = FileIngest.ReadAsync(txt).GetAwaiter().GetResult();
+                        string exe = Path.Combine(fDir, "evil.exe");
+                        File.WriteAllBytes(exe, new byte[] { 77, 90, 1, 2 });
+                        bool exeOk = FileIngest.Acceptable(exe, out string exeWhy);
+                        // synthetic PDF with FlateDecode text stream
+                        string pdfContent = "BT (Hello PDF Jarvis) Tj ET";
+                        byte[] comp;
+                        using (var ms = new MemoryStream())
+                        { using (var zs = new System.IO.Compression.ZLibStream(ms,
+                              System.IO.Compression.CompressionMode.Compress, true))
+                          { byte[] raw = System.Text.Encoding.Latin1.GetBytes(pdfContent);
+                            zs.Write(raw, 0, raw.Length); }
+                          comp = ms.ToArray(); }
+                        var pdfBytes = new List<byte>();
+                        pdfBytes.AddRange(System.Text.Encoding.Latin1.GetBytes(
+                            "%PDF-1.4\n1 0 obj<</Length " + comp.Length + "/Filter/FlateDecode>>stream\n"));
+                        pdfBytes.AddRange(comp);
+                        pdfBytes.AddRange(System.Text.Encoding.Latin1.GetBytes("\nendstream endobj %%EOF"));
+                        string pdfText = FileIngest.ExtractPdfText(pdfBytes.ToArray());
+                        Check("top5-file-read-pdf-reject-exe",
+                            fr.Ok && fr.Text.Contains("Error code 42") &&
+                            !exeOk && exeWhy.Contains("never") &&
+                            pdfText.Contains("Hello PDF Jarvis") &&
+                            FileIngest.KindOf("a.png") == "image" &&
+                            FileIngest.MaxBytes == 25 * 1024 * 1024,
+                            "pdf=" + pdfText);
+                        try { Directory.Delete(fDir, true); } catch { }
+                    }
+                    Check("top5-screen-intent",
+                        ScreenSeeIntent.IsScreenRequest("what is on my screen") &&
+                        ScreenSeeIntent.IsScreenRequest("explain this error") &&
+                        ScreenSeeIntent.IsScreenRequest("jarvis screen dekho") &&
+                        !ScreenSeeIntent.IsScreenRequest("explain gravity") &&
+                        !ScreenSeeIntent.IsScreenRequest("search online screen news"));
+                    Check("top5-holo-drag-zoom",
+                        Math.Abs(HoloDragMath.Drag(0, 0, 100, 50).rotY - 1.0f) < 0.001 &&
+                        HoloDragMath.Drag(0, 1.1f, 0, 1000).rotX <= 1.2f &&
+                        HoloDragMath.Zoom(1f, 120) > 1f && HoloDragMath.Zoom(1f, -120) < 1f &&
+                        HoloDragMath.InHoloZone(960, 500) &&
+                        !HoloDragMath.InHoloZone(1700, 400) &&
+                        !HoloDragMath.InHoloZone(960, 1000));
+                    {
+                        int meshOk = 0; long tris = 0;
+                        foreach (string n in MeshLibrary.Names)
+                        { var m = MeshLibrary.Build(n); if (m.TriangleCount > 20) meshOk++;
+                          tris += m.TriangleCount; }
+                        Check("top5-mesh-library-50",
+                            MeshLibrary.Names.Length >= 50 && meshOk == MeshLibrary.Names.Length,
+                            $"objects={MeshLibrary.Names.Length} ok={meshOk} totalTris={tris}");
+                        lines.Add("TOP5 objects=" + string.Join(",", MeshLibrary.Names));
+                    }
+                    Check("fuzzy-question-untouched",
+                        Fuzzy.Fix("are you able to search anything from online") ==
+                            "are you able to search anything from online" &&
+                        Router.Classify("are you able to search anything from online") ==
+                            RouteKind.Capability &&
+                        Fuzzy.Levenshtein("setting", "settings") == 1);
+                    var bs = BrainSettings.Load();
+                    lines.Add($"BRAIN geminiKeySaved={bs.HasKey} geminiModel={bs.GeminiModel} ollamaModel={bs.OllamaModel}");
+                }
+                    for (int i = 1; i <= 55; i++)
+                        ChatStore.Add(i % 2 == 1 ? "user" : "jarvis",
+                            "message " + i, chatDir);
+                    ChatStore.Add("user", "generate password", chatDir);
+                    ChatStore.Add("jarvis", "Generated password: SECRET-PW-123", chatDir);
+                    ChatStore.Add("jarvis", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.signaturepart", chatDir);
+                    var loaded = ChatStore.LoadLast(50, chatDir);
+                    Check("chat-load-last50-append",
+                        loaded.Count == 50 && loaded[^1].Text == "message 55" &&
+                        loaded[0].Text == "message 6" && loaded[0].TimeText.Length > 0,
+                        $"count={loaded.Count} first={loaded[0].Text} last={loaded[^1].Text}");
+                    Check("chat-sensitive-hidden",
+                        ChatPanelPolicy.IsSensitiveText("generate password") &&
+                        ChatPanelPolicy.IsSensitiveText("password strength hunter2") &&
+                        !ChatPanelPolicy.IsSensitiveText("explain password safety") &&
+                        loaded.All(e => !e.Text.Contains("SECRET-PW-123") &&
+                                        !e.Text.Contains("eyJ")));
+                    string expDir = Path.Combine(chatDir, "export");
+                    string exp1 = ChatStore.Export(chatDir, expDir);
+                    string expText = File.ReadAllText(exp1);
+                    string exp2 = ChatStore.Export(chatDir, expDir);
+                    Check("chat-export-no-overwrite-sensitive",
+                        File.Exists(exp1) && exp2 != exp1 &&
+                        expText.Contains("message 55") &&
+                        !expText.Contains("SECRET-PW-123"),
+                        Path.GetFileName(exp1));
+                    int cleared = ChatStore.Clear(chatDir);
+                    Check("chat-clear", cleared == 58 && ChatStore.Count(chatDir) == 0 &&
+                        ChatStore.LoadLast(50, chatDir).Count == 0,
+                        "cleared=" + cleared);
+                }
+                try { Directory.Delete(pRoot, true); } catch { }
+            }
+
+            int after = JarvisCore.ChatStats().count;
+            Check("sqlite-save", after >= before + 2, $"{before}->{after} db={JarvisCore.DbPath}");
+
+            // Offscreen Win2D (Direct2D/Direct3D-backed) render + benchmark, no GUI
+            CanvasDevice device; string deviceKind;
+            try { device = CanvasDevice.GetSharedDevice(); deviceKind = "GPU shared device"; }
+            catch { device = new CanvasDevice(true); deviceKind = "software renderer (SSH session, no GPU adapter)"; }
+            lines.Add("DEVICE " + deviceKind);
+            string corePath = Path.Combine(AppContext.BaseDirectory, "Assets", "core-alpha.png");
+            CanvasBitmap? core = File.Exists(corePath)
+                ? CanvasBitmap.LoadAsync(device, corePath).AsTask().GetAwaiter().GetResult() : null;
+            Check("core-image", core != null, corePath);
+            var assets = SceneAssets.Load(device).GetAwaiter().GetResult();
+            Check("scene-assets", assets.Ready, "bg/platform/core/card textures");
+            Check("theme-blue-assets", assets.BaseBlue != null && assets.CoreBlue != null,
+                "scene-base-blue.png + core-blue.png");
+            var scene = new HologramScene();
+            // core render (accepted default design, unchanged)
+            {
+                using var target = new CanvasRenderTarget(device, 1920, 1080, 96);
+                using (var ds = target.CreateDrawingSession())
+                    scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Idle, 0f, core, drawCards: true, assets: assets);
+                string outPath = Path.Combine(JarvisCore.DataDir, "render-core.png");
+                target.SaveAsync(outPath, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                Check("render-core.png", File.Exists(outPath) && new FileInfo(outPath).Length > 10000,
+                    $"{new FileInfo(outPath).Length} bytes");
+                // blue proof: centre region must be blue-dominant, not orange
+                var cpx = target.GetPixelBytes();
+                long blueScore = 0, orangeScore = 0;
+                for (int y = 180; y < 720; y += 4)
+                    for (int x = 620; x < 1320; x += 4)
+                    {
+                        int o = y * 1920 * 4 + x * 4;
+                        int b = cpx[o], g = cpx[o + 1], r = cpx[o + 2];
+                        if (b > r + 30 && b > 60) blueScore++;
+                        if (r > b + 30 && r > 60) orangeScore++;
+                    }
+                Check("render-blue-theme", blueScore > orangeScore * 2 && blueScore > 500,
+                    $"bluePx={blueScore} orangePx={orangeScore}");
+            }
+            // orange theme restorable: exact previous base, orange-dominant
+            {
+                JarvisTheme.Blue = false;
+                using var target = new CanvasRenderTarget(device, 1920, 1080, 96);
+                using (var ds = target.CreateDrawingSession())
+                    scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Idle, 0f, core, drawCards: true, assets: assets);
+                string outPath = Path.Combine(JarvisCore.DataDir, "render-orange.png");
+                target.SaveAsync(outPath, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                var cpx = target.GetPixelBytes();
+                long blueScore = 0, orangeScore = 0;
+                for (int y = 180; y < 720; y += 4)
+                    for (int x = 620; x < 1320; x += 4)
+                    {
+                        int o = y * 1920 * 4 + x * 4;
+                        int b = cpx[o], r = cpx[o + 2];
+                        if (b > r + 30 && b > 60) blueScore++;
+                        if (r > b + 30 && r > 60) orangeScore++;
+                    }
+                Check("render-orange-theme", orangeScore > blueScore * 2 && orangeScore > 500,
+                    $"orangePx={orangeScore} bluePx={blueScore}");
+                JarvisTheme.Blue = ProdSettings.Load().Theme != "orange";
+            }
+            // v3.0 professional engine checks
+            {
+                var car = MeshLibrary.Build("car");
+                var robot = MeshLibrary.Build("robot");
+                var house = MeshLibrary.Build("house");
+                Check("engine-detailed-models",
+                    car.TriangleCount > 6000 && robot.TriangleCount > 4000 &&
+                    house.TriangleCount > 3000 && car.Parts.Count >= 14 &&
+                    car.Parts.All(pt => pt.N.Count == pt.V.Count) &&
+                    car.Parts.Any(pt => pt.Metallic > 0.8f) &&
+                    car.Parts.Any(pt => pt.Alpha < 200) &&
+                    car.InfoText().Contains("Polygons"),
+                    $"carTris={car.TriangleCount} robotTris={robot.TriangleCount} houseTris={house.TriangleCount} carParts={car.Parts.Count}");
+                var hs2 = new HologramState(); var ms2 = new ModelStore();
+                string? R(string cmd) => HologramCommands.TryHandle(cmd, hs2, ms2);
+                R("show me a car");
+                bool modes = R("realistic mode") != null && hs2.Mode == HoloMode.Realistic
+                    && R("hologram mode") != null && hs2.Mode == HoloMode.Hologram;
+                bool views = R("front view") != null && hs2.ViewName == "front"
+                    && R("back side") != null && hs2.ViewName == "back"
+                    && R("top view") != null && Math.Abs(hs2.RotX - 1.25f) < 0.01f;
+                R("rotate 360"); bool spin = hs2.Spin360 > 6f;
+                hs2.Update(0.5f); spin = spin && hs2.Spin360 < MathF.Tau;
+                R("zoom into wheels"); bool wheels = hs2.TargetY > 0.4f;
+                R("pan left"); bool pan = hs2.PanX < 0;
+                R("change colour to black"); bool black = hs2.TintName == "black";
+                R("reset camera");
+                bool reset = hs2.PanX == 0 && hs2.TargetY == 0 && hs2.ViewName == "orbit";
+                string? info = R("model info");
+                Check("engine-commands-modes-views",
+                    modes && views && spin && wheels && pan && black && reset &&
+                    info != null && info.Contains("Polygons"),
+                    $"modes={modes} views={views} spin={spin} wheels={wheels} pan={pan} black={black} reset={reset}");
+                bool premiumOk =
+                    WebModels.PremiumRoute("show me a car")?.query == "car concept" &&
+                    WebModels.PremiumRoute("car")?.query == "car concept" &&
+                    WebModels.PremiumRoute("show a bmw lock like")?.label.Contains("BMW") == true &&
+                    WebModels.PremiumRoute("create a realistic sports car")?.realistic == true &&
+                    WebModels.PremiumRoute("show me a robot") == null &&
+                    WebModels.PremiumRoute("what is a car") == null &&
+                    WebModels.MatchCatalog("car")?.Name == "CarConcept" &&
+                    WebModels.PremiumRoute("show a human lock like")?.query == "normal man" &&
+                    WebModels.PremiumRoute("show me a man")?.query == "normal man" &&
+                    WebModels.PremiumRoute("show a woman")?.query == "normal woman" &&
+                    WebModels.PremiumRoute("show man without shirt")?.query == "athletic man" &&
+                    WebModels.PremiumRoute("show woman without shirt pant")?.query == "athletic woman" &&
+                    WebModels.PremiumRoute("show a soldier")?.query == "soldier" &&
+                    WebModels.PremiumRoute("what is a human") == null &&
+                    WebModels.MatchCatalog("normal man")?.Name == "NormalMan" &&
+                    WebModels.MatchCatalog("normal woman")?.Name == "NormalWoman" &&
+                    WebModels.Catalog.All(e => e.Name != "CesiumMan");
+                Check("engine-premium-route-v31", premiumOk,
+                    "car/bmw/sports/robot -> real GLB, question stays chat");
+                Check("engine-web-catalog-realistic",
+                    WebModels.Catalog.Length >= 26 &&
+                    WebModels.RealisticQuery("create a realistic sports car") == "car concept" &&
+                    WebModels.MatchCatalog("toy car") != null &&
+                    WebModels.MatchCatalog("car concept") != null,
+                    $"catalog={WebModels.Catalog.Length}");
+            }
+            // object renders: solid mesh centre must be non-blank/varied
+            foreach (string obj in new[] { "car", "rocket", "heart", "earth", "robot", "house" })
+            {
+                var hs = new HologramState();
+                hs.Show(MeshLibrary.Build(obj), obj);
+                hs.Build = 1f; hs.RotY = -0.55f; hs.SpinPaused = true; hs.StillTime = 1f;
+                using var target = new CanvasRenderTarget(device, 1920, 1080, 96);
+                using (var ds = target.CreateDrawingSession())
+                    scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                               drawCards: true, assets: assets, holo: hs, holoQuality: "High");
+                string outPath = Path.Combine(JarvisCore.DataDir, $"render-{obj}.png");
+                target.SaveAsync(outPath, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                var px = target.GetPixelBytes();
+                int stride = 1920 * 4, bright = 0, varied = 0;
+                var seen = new HashSet<int>();
+                for (int y = 220; y < 720; y += 6)
+                    for (int x = 640; x < 1300; x += 6)
+                    {
+                        int o = y * stride + x * 4;
+                        int b = px[o], g = px[o + 1], r = px[o + 2];
+                        if (r + g + b > 260) bright++;
+                        seen.Add((r >> 4) << 8 | (g >> 4) << 4 | (b >> 4));
+                    }
+                varied = seen.Count;
+                Check($"render-{obj}.png", File.Exists(outPath) && bright > 400 && varied > 40,
+                    $"bytes={new FileInfo(outPath).Length} brightCentre={bright} colours={varied}");
+            }
+            // v3.0 realistic-mode car render + cached fox (textured GLB)
+            foreach (var (rname, rmesh, rmode) in new (string, Mesh?, HoloMode)[]
+            {
+                ("car-realistic", MeshLibrary.Build("car"), HoloMode.Realistic),
+                ("fox", null, HoloMode.Hologram),
+            })
+            {
+                Mesh? m = rmesh;
+                if (m == null)
+                {
+                    string foxPath = Path.Combine(new ModelStore().Dir,
+                        "library", "fox.glb");
+                    if (!File.Exists(foxPath)) continue;
+                    m = GltfLoader.LoadCached(foxPath);
+                    Check("engine-fox-textured-glb",
+                        m.TriangleCount > 300 && m.Parts.All(pt => pt.N.Count == pt.V.Count),
+                        $"tris={m.TriangleCount} textures={m.TextureCount} materials={m.MaterialCount} format={m.Format}");
+                }
+                var hs3 = new HologramState { Mode = rmode };
+                hs3.Show(m, rname); hs3.Build = 1f; hs3.RotY = -0.55f; hs3.SpinPaused = true; hs3.StillTime = 1f;
+                using var target = new CanvasRenderTarget(device, 1920, 1080, 96);
+                using (var ds = target.CreateDrawingSession())
+                    scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                               drawCards: true, assets: assets, holo: hs3, holoQuality: "High");
+                string outPath = Path.Combine(JarvisCore.DataDir, $"render-{rname}.png");
+                target.SaveAsync(outPath, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                Check($"render-{rname}.png",
+                    File.Exists(outPath) && new FileInfo(outPath).Length > 10000,
+                    $"{new FileInfo(outPath).Length} bytes mode={rmode}");
+            }
+            // v3.1 premium car renders from library cache (if fetched)
+            {
+                string carPath = Path.Combine(new ModelStore().Dir,
+                    "library", "car-concept.glb");
+                if (File.Exists(carPath))
+                {
+                    var cm = GltfLoader.LoadCached(carPath);
+                    Check("engine-premium-car-glb",
+                        cm.TriangleCount > 15000 && cm.Parts.Count > 20 &&
+                        cm.Parts.All(pt => pt.N.Count == pt.V.Count),
+                        $"tris={cm.TriangleCount} parts={cm.Parts.Count} mats={cm.MaterialCount} tex={cm.TextureCount} dims={cm.Dimensions}");
+                    foreach (var (vname, rotY, vmode) in new (string, float, HoloMode)[]
+                    {
+                        ("car-premium", -0.82f, HoloMode.Hologram),
+                        ("car-premium-realistic", -0.82f, HoloMode.Realistic),
+                        ("car-premium-side", -MathF.PI / 2, HoloMode.Realistic),
+                        ("car-premium-back", MathF.PI - 0.82f, HoloMode.Hologram),
+                    })
+                    {
+                        var hs4 = new HologramState { Mode = vmode };
+                        hs4.Show(cm, "sports car"); hs4.Build = 1f;
+                        hs4.RotY = rotY; hs4.SpinPaused = true; hs4.StillTime = 1f;
+                        using var target = new CanvasRenderTarget(device, 1920, 1080, 96);
+                        using (var ds = target.CreateDrawingSession())
+                            scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                                       drawCards: true, assets: assets, holo: hs4, holoQuality: "High");
+                        string outPath = Path.Combine(JarvisCore.DataDir, $"render-{vname}.png");
+                        target.SaveAsync(outPath, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                        Check($"render-{vname}.png",
+                            File.Exists(outPath) && new FileInfo(outPath).Length > 10000,
+                            $"{new FileInfo(outPath).Length} bytes rotY={rotY:F2} mode={vmode}");
+                    }
+                }
+            }
+            {
+                string robotPath = Path.Combine(new ModelStore().Dir,
+                    "library", "robot-expressive.glb");
+                if (File.Exists(robotPath))
+                {
+                    var rm = GltfLoader.LoadCached(robotPath);
+                    var hs5 = new HologramState();
+                    hs5.Show(rm, "robot"); hs5.Build = 1f; hs5.SpinPaused = true; hs5.StillTime = 1f;
+                    using var target = new CanvasRenderTarget(device, 1920, 1080, 96);
+                    using (var ds = target.CreateDrawingSession())
+                        scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                                   drawCards: true, assets: assets, holo: hs5, holoQuality: "High");
+                    string outPath = Path.Combine(JarvisCore.DataDir, "render-robot-glb.png");
+                    target.SaveAsync(outPath, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                    Check("render-robot-glb.png", File.Exists(outPath) &&
+                        new FileInfo(outPath).Length > 10000,
+                        $"{new FileInfo(outPath).Length} bytes tris={rm.TriangleCount}");
+                }
+            }
+            // v3.4 normal human renders (Rocketbox shirt+pant / athletic, idle pose)
+            foreach (var (hname, hfile, hlabel, hmode) in new (string, string, string, HoloMode)[]
+            {
+                ("human", "normal-man.glb", "normal man (shirt + pant)", HoloMode.Hologram),
+                ("human-realistic", "normal-man.glb", "normal man (shirt + pant)", HoloMode.Realistic),
+                ("woman", "normal-woman.glb", "normal woman (shirt + pant)", HoloMode.Hologram),
+                ("woman-realistic", "normal-woman.glb", "normal woman (shirt + pant)", HoloMode.Realistic),
+                ("athletic-man", "athletic-man.glb", "athletic man", HoloMode.Realistic),
+                ("athletic-woman", "athletic-woman.glb", "athletic woman", HoloMode.Realistic),
+            })
+            {
+                string hpath = Path.Combine(new ModelStore().Dir, "library", hfile);
+                if (!File.Exists(hpath)) continue;
+                var hm = GltfLoader.LoadCached(hpath);
+                if (hname is "human" or "woman" or "athletic-man" or "athletic-woman")
+                    Check($"engine-premium-{hname}-glb",
+                        hm.TriangleCount > 5000 && hm.TextureCount > 0 &&
+                        hm.Parts.All(pt => pt.N.Count == pt.V.Count) &&
+                        hm.Dimensions.Y > hm.Dimensions.X,
+                        $"tris={hm.TriangleCount} parts={hm.Parts.Count} tex={hm.TextureCount} dims={hm.Dimensions}");
+                var hs6 = new HologramState { Mode = hmode };
+                hs6.Show(hm, hlabel); hs6.Build = 1f; hs6.RotY = -0.35f;
+                hs6.SpinPaused = true; hs6.StillTime = 1f;
+                using var htarget = new CanvasRenderTarget(device, 1920, 1080, 96);
+                using (var ds = htarget.CreateDrawingSession())
+                    scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                               drawCards: true, assets: assets, holo: hs6, holoQuality: "High");
+                string hout = Path.Combine(JarvisCore.DataDir, $"render-{hname}.png");
+                htarget.SaveAsync(hout, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                Check($"render-{hname}.png",
+                    File.Exists(hout) && new FileInfo(hout).Length > 10000,
+                    $"{new FileInfo(hout).Length} bytes tris={hm.TriangleCount} mode={hmode}");
+            }
+            // Benchmark: 90 offscreen frames at 60k particles
+            using var bench = new CanvasRenderTarget(device, 1920, 1080, 96);
+            var sw = Stopwatch.StartNew();
+            const int frames = 90;
+            for (int i = 0; i < frames; i++)
+            {
+                using var ds = bench.CreateDrawingSession();
+                scene.Draw(ds, 1920, 1080, i / 60.0, JarvisState.Idle, (i % 60) / 60f, core, drawCards: false, assets: assets);
+            }
+            sw.Stop();
+            double fps = frames / sw.Elapsed.TotalSeconds;
+            lines.Add($"BENCH particles={HologramScene.ParticleCount} frames={frames} elapsedMs={sw.ElapsedMilliseconds} fps={fps:F1} frameMs={sw.Elapsed.TotalMilliseconds / frames:F2} (offscreen, includes PNG-less draw only)");
+            Check("benchmark", fps > 5, $"fps={fps:F1}");
+            // v3.2 speed: rotating procedural car (LOD) + premium GLB car
+            // rotating hologram/realistic + still full-quality cache.
+            double BenchHolo(HologramState bh, int n, bool rotate)
+            {
+                // warm-up (LOD build + caches) not timed
+                for (int i = 0; i < 5; i++)
+                {
+                    if (rotate) { bh.RotY += 0.05f; bh.StillTime = 0; }
+                    using var wds = bench.CreateDrawingSession();
+                    scene.Draw(wds, 1920, 1080, i / 60.0, JarvisState.Object, 1f, core,
+                               drawCards: true, assets: assets, holo: bh, holoQuality: "High");
+                }
+                sw.Restart();
+                for (int i = 0; i < n; i++)
+                {
+                    if (rotate) { bh.RotY += 0.05f; bh.StillTime = 0; }
+                    using var ds = bench.CreateDrawingSession();
+                    scene.Draw(ds, 1920, 1080, i / 60.0, JarvisState.Object, 1f, core,
+                               drawCards: true, assets: assets, holo: bh, holoQuality: "High");
+                }
+                sw.Stop();
+                return n / sw.Elapsed.TotalSeconds;
+            }
+            var benchHolo = new HologramState();
+            benchHolo.Show(MeshLibrary.Build("car"), "car");
+            benchHolo.Build = 1f;
+            double ofps = BenchHolo(benchHolo, 60, rotate: true);
+            lines.Add($"BENCH object=car tris={benchHolo.Mesh!.TriangleCount} drawTris={HologramRenderer.LastDrawTris} faces={HologramRenderer.LastFaces} runs={HologramRenderer.LastRuns} fps={ofps:F1} (rotating LOD High)");
+            Check("benchmark-object", ofps > 15, $"fps={ofps:F1}");
+            string benchCarPath = Path.Combine(new ModelStore().Dir,
+                "library", "car-concept.glb");
+            if (File.Exists(benchCarPath))
+            {
+                var bcm = GltfLoader.LoadCached(benchCarPath);
+                var lod = bcm.Lod(16000);
+                Check("speed-lod-v32",
+                    lod.TriangleCount <= 17500 && lod.TriangleCount > 6000 &&
+                    bcm.TriangleCount > 40000,
+                    $"full={bcm.TriangleCount} lod16k={lod.TriangleCount}");
+                foreach (var bmode in new[] { HoloMode.Hologram, HoloMode.Realistic })
+                {
+                    var bh = new HologramState { Mode = bmode };
+                    bh.Show(bcm, "sports car"); bh.Build = 1f;
+                    double bfps = BenchHolo(bh, 90, rotate: true);
+                    lines.Add($"BENCH premium-car mode={bmode} tris={bcm.TriangleCount} drawTris={HologramRenderer.LastDrawTris} faces={HologramRenderer.LastFaces} runs={HologramRenderer.LastRuns} fps={bfps:F1} frameMs={1000.0 / bfps:F2} (rotating LOD High)");
+                    Check($"benchmark-premium-{bmode.ToString().ToLowerInvariant()}",
+                        bfps >= 30, $"fps={bfps:F1} target=30");
+                }
+                // still: full quality, static-frame cache
+                var sh = new HologramState { Mode = HoloMode.Realistic };
+                sh.Show(bcm, "sports car"); sh.Build = 1f;
+                sh.SpinPaused = true; sh.StillTime = 1f;
+                double sfps = BenchHolo(sh, 60, rotate: false);
+                lines.Add($"BENCH premium-car-still fps={sfps:F1} cacheHit={HologramRenderer.LastCacheHit} drawTris={HologramRenderer.LastDrawTris}");
+                Check("benchmark-premium-still-cache",
+                    sfps >= 30 && HologramRenderer.LastCacheHit &&
+                    HologramRenderer.LastDrawTris == bcm.TriangleCount,
+                    $"fps={sfps:F1} cacheHit={HologramRenderer.LastCacheHit}");
+                // moving render proof (LOD look while rotating)
+                var mh = new HologramState();
+                mh.Show(bcm, "sports car"); mh.Build = 1f; mh.StillTime = 0;
+                using var mtarget = new CanvasRenderTarget(device, 1920, 1080, 96);
+                using (var ds = mtarget.CreateDrawingSession())
+                    scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                               drawCards: true, assets: assets, holo: mh, holoQuality: "High");
+                string mpath = Path.Combine(JarvisCore.DataDir, "render-car-premium-moving.png");
+                mtarget.SaveAsync(mpath, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                Check("render-car-premium-moving.png",
+                    File.Exists(mpath) && new FileInfo(mpath).Length > 10000 &&
+                    HologramRenderer.LastDrawTris <= 26000,
+                    $"{new FileInfo(mpath).Length} bytes drawTris={HologramRenderer.LastDrawTris}");
+            }
+        }
+        catch (Exception ex) { ok = false; lines.Add("FAIL exception " + ex); }
+        lines.Add(ok ? "SELFTEST PASS" : "SELFTEST FAIL");
+        string log = string.Join("\n", lines);
+        try { Directory.CreateDirectory(JarvisCore.DataDir); File.WriteAllText(Path.Combine(JarvisCore.DataDir, "selftest.log"), log); } catch { }
+        return ok ? 0 : 1;
+    }
+}

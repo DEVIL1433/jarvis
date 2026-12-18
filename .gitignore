@@ -1,0 +1,41 @@
+# Build output
+bin/
+obj/
+out/
+publish/
+*.user
+*.suo
+
+# Secrets and runtime data — never commit
+*.dpapi
+brain-key*
+*.db
+*.sqlite*
+jarvis.db*
+chat*.json*
+memory*.json*
+agenda*.json*
+config*.json
+settings*.json
+*.log
+
+# Downloaded / generated binaries
+*.exe
+*.zip
+*.glb
+*.gltf
+*.onnx
+*.bin
+voice/
+models/
+captures/
+
+# Generated scene assets (see docs/ASSETS.md)
+src/Jarvis.App/Assets/*.png
+src/Jarvis.App/Assets/*.ttf
+src/Jarvis.App/Assets/*.ico
+docs/screenshot.png
+
+# Sync metadata
+*.muse-github-snapshot-sync.json
+*.muse-github-snapshot-sync.json.tmp-*

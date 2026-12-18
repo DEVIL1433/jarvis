@@ -1,0 +1,2211 @@
+using Microsoft.Graphics.Canvas;
+using Microsoft.Graphics.Canvas.UI;
+using Microsoft.Graphics.Canvas.UI.Xaml;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Windows.System;
+
+namespace Jarvis.App;
+
+public sealed partial class MainWindow : Window
+{
+    readonly HologramScene _scene = new();
+    CanvasBitmap? _core;
+    SceneAssets? _assets;
+    JarvisState _state = JarvisState.Idle;
+    float _morph, _morphTarget;
+    readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(250) };
+    CancellationTokenSource? _askCts;
+    readonly VoiceService _voice = new();
+    VoiceSettings _voiceSettings = VoiceSettings.Load();
+    bool _spaceHeld, _wakeArmed;
+    ToolExecutor? _tools;
+    readonly HologramState _holo = new();
+    HologramSettings _holoSettings = HologramSettings.Load();
+    readonly ModelStore _models = new();
+    TaskCompletionSource<bool>? _approvalTcs;
+    readonly MemoryStore _memory = new();
+    readonly TaskStore _taskStore = new();
+    readonly SkillStore _skills = new();
+    AgentSettings _agentSettings = AgentSettings.Load();
+    CancellationTokenSource? _agentCts;
+    bool _agentRunning;
+    // Milestone 8 production state
+    ProdSettings _prod = ProdSettings.Load();
+    // v2.4 window mode state
+    bool _isFullScreen = true;
+    // v2.5 chat panel state
+    volatile bool _chatOpen = true;
+    bool _chatAtBottom = true, _chatHover; // v2.6.3 wheel scroll
+    Border? _thinkingBubble;
+    TextBlock? _thinkingText;
+    int _thinkingDots;
+    bool _applyingWindowMode;
+    DateTime _lastBoundsSave = DateTime.MinValue;
+    string _effectiveQuality = "High";
+    double _fpsEma;
+    DateTime _lastQualityCheck = DateTime.MinValue;
+    ToolExecutor Tools => _tools ??= new ToolExecutor(approver: AskApprovalAsync);
+    // v2.7 Top5 state
+    readonly TrayHotkeyService _tray = new();
+    bool _reallyQuit, _hiddenToTray, _wakePausedBattery;
+    bool _draggingHolo; bool _panningHolo; Windows.Foundation.Point _dragLast; DateTime _lastTap = DateTime.MinValue;
+
+    Task<bool> AskApprovalAsync(ApprovalRequest req)
+    {
+        var tcs = new TaskCompletionSource<bool>();
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            _approvalTcs = tcs;
+            ApprovalText.Text = $"Level {req.Level} action:\n{req.Summary}\n\nTarget: {req.Target}";
+            ApprovalPanel.Visibility = Visibility.Visible;
+            _state = JarvisState.Thinking;
+        });
+        return tcs.Task;
+    }
+    void ResolveApproval(bool ok)
+    {
+        ApprovalPanel.Visibility = Visibility.Collapsed;
+        _approvalTcs?.TrySetResult(ok);
+        _approvalTcs = null;
+    }
+    void OnApprove(object sender, RoutedEventArgs e) => ResolveApproval(true);
+    void OnDeny(object sender, RoutedEventArgs e) => ResolveApproval(false);
+    DateTime _lastLevelUi = DateTime.MinValue;
+
+    public MainWindow()
+    {
+        JarvisCore.Log("mainwindow ctor start");
+        try { InitializeComponent(); JarvisCore.Log("mainwindow xaml ok"); }
+        catch (Exception ex) { JarvisCore.Log("mainwindow xaml FAIL: " + ex); throw; }
+        try { AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico")); } catch { }
+        JarvisTheme.Blue = _prod.Theme != "orange"; // v2.3 default blue
+        ApplyOverlayTheme();
+        // v2.4: full screen first time / remembered choice after that.
+        // --window / --fullscreen launch args override + persist.
+        bool startFull = Program.StartFullScreenOverride ?? _prod.StartFullScreen;
+        ApplyWindowMode(startFull, persist: true);
+        InitChatPanel();
+        InitScrollHandlers();
+        InitTop5();
+        AppWindow.Changed += OnAppWindowChanged;
+        Closed += (s, e) => SaveWindowBounds(force: true);
+        _timer.Tick += (s, e) => RefreshCards();
+        _timer.Start();
+        RefreshCards();
+        _voice.Level += OnVoiceLevel;
+        _voice.UtteranceReady += OnUtterance;
+        _voice.Error += msg => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_state == JarvisState.Listening) _state = JarvisState.Idle;
+            ReplyText.Text = "[Voice] " + msg;
+            MaybeRestartWake();
+        });
+        _voice.PlaybackFinished += () => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_state == JarvisState.Speaking) _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
+            MaybeRestartWake();
+        });
+        _effectiveQuality = _prod.SafeMode ? "Low" : _holoSettings.Quality;
+        _holo.Mode = _holoSettings.Mode == "realistic" ? HoloMode.Realistic : HoloMode.Hologram;
+        _voice.WakeSegmentEmpty += () => DispatcherQueue.TryEnqueue(MaybeRestartWake);
+        MaybeRestartWake(); // v2.7 wake default ON, battery/safe-mode guarded
+        if (_prod.SafeMode)
+            ReplyText.Text = "[Local] Safe mode ON, Sir. Wake word off, low quality. " +
+                             "Say 'safe mode off' to return to normal.";
+        // Task recovery: interrupted tasks are offered, never auto-resumed.
+        try
+        {
+            int interrupted = _taskStore.MarkInterrupted();
+            if (interrupted > 0 && _taskStore.LatestInterrupted() is { } last)
+                ReplyText.Text = $"[Agent] Interrupted task '{last.plan.Title}' found, Sir. " +
+                                 "Say 'resume task' to continue it, or 'list tasks'.";
+        }
+        catch { }
+        // First-run setup wizard (fresh installs only; existing users are
+        // migrated as done in ProdSettings.Load, so no popup on upgrade).
+        if (!_prod.FirstRunDone) OpenSetup();
+    }
+
+    // ---- v2.4 window mode / full screen ----
+    // Full screen: hologram room, no title bar. Window: normal title bar
+    // (min/max/close), resizable, scene letterboxed by Viewbox Uniform.
+    // Choice + bounds persist in production-settings.json.
+    void ApplyWindowMode(bool fullScreen, bool persist = true)
+    {
+        _applyingWindowMode = true;
+        try
+        {
+            if (!fullScreen && _isFullScreen) { /* leaving full screen */ }
+            if (fullScreen && !_isFullScreen) SaveWindowBounds(force: true);
+            _isFullScreen = fullScreen;
+            if (fullScreen)
+            {
+                ExtendsContentIntoTitleBar = true;
+                AppWindow.SetPresenter(
+                    Microsoft.UI.Windowing.AppWindowPresenterKind.FullScreen);
+            }
+            else
+            {
+                ExtendsContentIntoTitleBar = false; // normal title bar
+                AppWindow.SetPresenter(
+                    Microsoft.UI.Windowing.AppWindowPresenterKind.Overlapped);
+                if (AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter op)
+                {
+                    op.IsResizable = true;
+                    op.IsMaximizable = true;
+                    op.IsMinimizable = true;
+                    if (op.State == Microsoft.UI.Windowing.OverlappedPresenterState.Minimized)
+                        op.Restore();
+                }
+                // Restore saved bounds (clamped to work area) or centred default.
+                var work = Microsoft.UI.Windowing.DisplayArea.GetFromWindowId(
+                    AppWindow.Id, Microsoft.UI.Windowing.DisplayAreaFallback.Primary).WorkArea;
+                var b = WindowModePolicy.ClampBounds(
+                    _prod.WindowX, _prod.WindowY, _prod.WindowWidth, _prod.WindowHeight,
+                    work.X, work.Y, work.Width, work.Height);
+                AppWindow.MoveAndResize(new Windows.Graphics.RectInt32(b.x, b.y, b.w, b.h));
+                _prod.WindowX = b.x; _prod.WindowY = b.y;
+                _prod.WindowWidth = b.w; _prod.WindowHeight = b.h;
+            }
+            Title = "Jarvis New";
+            if (persist)
+            {
+                _prod.StartFullScreen = fullScreen;
+                _prod.Save();
+            }
+            JarvisCore.Log($"windowMode={(fullScreen ? "fullscreen" : "window")} " +
+                $"pos={AppWindow.Position.X},{AppWindow.Position.Y} " +
+                $"size={AppWindow.Size.Width}x{AppWindow.Size.Height}");
+        }
+        catch (Exception ex) { JarvisCore.Log("windowMode FAIL: " + ex.Message); }
+        finally { _applyingWindowMode = false; }
+    }
+    void ToggleWindowMode() => ApplyWindowMode(WindowModePolicy.Toggle(_isFullScreen));
+    void SaveWindowBounds(bool force = false)
+    {
+        try
+        {
+            if (_isFullScreen || _applyingWindowMode) return;
+            if (AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter op &&
+                op.State != Microsoft.UI.Windowing.OverlappedPresenterState.Restored)
+                return; // minimized/maximized: keep last restored bounds
+            if (!force && (DateTime.Now - _lastBoundsSave).TotalMilliseconds < 800) return;
+            _lastBoundsSave = DateTime.Now;
+            _prod.WindowX = AppWindow.Position.X;
+            _prod.WindowY = AppWindow.Position.Y;
+            _prod.WindowWidth = AppWindow.Size.Width;
+            _prod.WindowHeight = AppWindow.Size.Height;
+            _prod.StartFullScreen = false;
+            _prod.Save();
+        }
+        catch { }
+    }
+    void OnAppWindowChanged(Microsoft.UI.Windowing.AppWindow sender,
+        Microsoft.UI.Windowing.AppWindowChangedEventArgs args)
+    {
+        if (_applyingWindowMode || _isFullScreen) return;
+        if (!args.DidPositionChange && !args.DidSizeChange) return;
+        // Enforce sensible minimum size in window mode.
+        if (AppWindow.Size.Width < WindowModePolicy.MinWidth ||
+            AppWindow.Size.Height < WindowModePolicy.MinHeight)
+        {
+            _applyingWindowMode = true;
+            try
+            {
+                AppWindow.Resize(new Windows.Graphics.SizeInt32(
+                    Math.Max(AppWindow.Size.Width, WindowModePolicy.MinWidth),
+                    Math.Max(AppWindow.Size.Height, WindowModePolicy.MinHeight)));
+            }
+            catch { }
+            finally { _applyingWindowMode = false; }
+        }
+        SaveWindowBounds();
+    }
+
+    int _heartbeats;
+    // Cards/clock/battery/memory are drawn live by the scene (textured glass).
+    void RefreshCards()
+    {
+        if (++_heartbeats <= 5) JarvisCore.Log("heartbeat " + _heartbeats);
+        // reply strip show/hide + hide hologram label while reply shown
+        if (_thinkingText != null)
+            _thinkingText.Text = "Jarvis is thinking" + new string('.', 1 + (_thinkingDots++ % 3));
+        UpdateWakeIndicator();
+        // v3.0 hologram toolbar + info panel
+        bool holoUi = _holo.Active;
+        HoloToolbar.Visibility = holoUi ? Visibility.Visible : Visibility.Collapsed;
+        HoloInfoPanel.Visibility = holoUi && _holo.InfoVisible
+            ? Visibility.Visible : Visibility.Collapsed;
+        if (holoUi && _holo.Mesh != null)
+        {
+            ModeButton.Content = _holo.Mode == HoloMode.Realistic ? "Hologram" : "Realistic";
+            string info = _holo.Mesh.InfoText() +
+                $"\nMode: {_holo.Mode}   View: {_holo.ViewName}";
+            if (HoloInfoText.Text != info) HoloInfoText.Text = info;
+        }
+        bool hasReply = ReplyText.Text.Length > 0;
+        ReplyStrip.Visibility = hasReply ? Visibility.Visible : Visibility.Collapsed;
+        _holo.SuppressLabel = hasReply;
+        try
+        {
+            foreach (var (id, title) in new ToolStore().DueReminders())
+            {
+                new ToolStore().MarkNotified(id);
+                ReplyText.Text = "[Reminder] " + title + ", Sir.";
+                _state = JarvisState.Thinking;
+                SpeakReply("Reminder, Sir: " + title);
+            }
+        }
+        catch { }
+    }
+
+    void OnCreateResources(CanvasAnimatedControl sender, CanvasCreateResourcesEventArgs args)
+    {
+        JarvisCore.Log("create resources");
+        args.TrackAsyncAction(LoadCore(sender).AsAsyncAction());
+    }
+    async Task LoadCore(CanvasAnimatedControl sender)
+    {
+        try
+        {
+            JarvisCore.Log("loadcore start");
+            string path = Path.Combine(AppContext.BaseDirectory, "Assets", "core-alpha.png");
+            if (File.Exists(path)) _core = await CanvasBitmap.LoadAsync(sender, path);
+            JarvisCore.Log("core image loaded");
+            _assets = await SceneAssets.Load(sender);
+            JarvisCore.Log("scene assets loaded ready=" + _assets.Ready);
+        }
+        catch (Exception ex) { JarvisCore.Log("loadcore FAIL: " + ex); }
+    }
+
+    void OnUpdate(ICanvasAnimatedControl sender, CanvasAnimatedUpdateEventArgs args)
+    {
+        float dt = (float)args.Timing.ElapsedTime.TotalSeconds;
+        _morph += Math.Clamp(_morphTarget - _morph, -dt * 0.7f, dt * 0.7f);
+        _holo.AutoRotate = _holoSettings.AutoRotate;
+        _holo.Update(dt);
+        // M8 auto quality: FPS EMA + battery, user setting is the ceiling.
+        if (dt > 0.001f && dt < 1f)
+        {
+            double fps = 1.0 / dt;
+            _fpsEma = _fpsEma == 0 ? fps : _fpsEma * 0.95 + fps * 0.05;
+        }
+        if (_prod.AutoQuality && !_prod.SafeMode &&
+            (DateTime.Now - _lastQualityCheck).TotalSeconds > 5)
+        {
+            _lastQualityCheck = DateTime.Now;
+            int batt = -1; bool charging = true;
+            try
+            {
+                batt = Windows.System.Power.PowerManager.RemainingChargePercent;
+                charging = Windows.System.Power.PowerManager.BatteryStatus !=
+                           Windows.System.Power.BatteryStatus.Discharging;
+            }
+            catch { }
+            string next = QualityPolicy.Decide(_holoSettings.Quality,
+                _effectiveQuality, _fpsEma, batt, charging);
+            if (next != _effectiveQuality)
+            {
+                JarvisCore.Log($"auto quality {_effectiveQuality}->{next} fps={_fpsEma:F0} batt={batt} charging={charging}");
+                _effectiveQuality = next;
+            }
+        }
+    }
+
+    // Cached on UI thread: OnDraw runs on Win2D game-loop thread and must
+    // never touch XAML controls (AskBox.Text there threw COM 0x8001010E
+    // wrong-thread and crashed the exe on launch in v1.7.0.0).
+    volatile string _askTextCache = "";
+    void OnAskTextChanged(object sender, Microsoft.UI.Xaml.Controls.TextChangedEventArgs e) =>
+        _askTextCache = AskBox.Text;
+
+    int _draws;
+    void OnDraw(ICanvasAnimatedControl sender, CanvasAnimatedDrawEventArgs args)
+    {
+        try
+        {
+            if (++_draws <= 3) JarvisCore.Log($"draw {_draws} size={sender.Size.Width}x{sender.Size.Height} assets={_assets != null}");
+            var size = sender.Size;
+            _scene.Draw(args.DrawingSession, (float)size.Width, (float)size.Height,
+                args.Timing.TotalTime.TotalSeconds, _state, _morph, _core, drawCards: true, reply: "", assets: _assets, pillText: _askTextCache.Length == 0 ? "Ask Jarvis anything" : "", holo: _holo, holoQuality: _effectiveQuality, particleLimit: QualityPolicy.ParticleBudget(_effectiveQuality), hideRightCards: _chatOpen);
+            if (_draws <= 3) JarvisCore.Log("draw ok " + _draws);
+        }
+        catch (Exception ex) { if (_draws <= 3) JarvisCore.Log("draw FAIL: " + ex); }
+    }
+
+    void Send() => SendQuestion(AskBox.Text.Trim());
+
+    async void SendQuestion(string q)
+    {
+        if (q.Length == 0) return;
+        AskBox.Text = "";
+        // v2.6.2 typo-tolerant commands: safe corrections just run
+        // ('setting' -> settings); destructive/ambiguous ask first.
+        var fuzzy = Fuzzy.Normalize(q);
+        if (fuzzy.Confirm is string confirmMsg)
+        {
+            if (!ChatPanelPolicy.IsSensitiveText(q)) AppendChat("user", q);
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", confirmMsg);
+            SetReply("[Local] " + confirmMsg, confirmMsg);
+            _state = JarvisState.Speaking; SpeakReply(confirmMsg); return;
+        }
+        string originalQ = q;
+        q = fuzzy.Text;
+        _understoodNote = fuzzy.Changed &&
+            q.ToLowerInvariant() != originalQ.Trim().ToLowerInvariant()
+            ? q : null;
+        string low = q.ToLowerInvariant();
+        // v2.5: clear/export chat handled before append+save, so a clear
+        // really clears (no command rows saved back into history).
+        string lowTrim = low.Trim().TrimEnd('.', '!', '?').Trim();
+        if (lowTrim is "clear chat" or "clear chats" or "delete chats" or "delete chat history")
+        { OnClearChat(this, new RoutedEventArgs()); return; }
+        if (lowTrim is "export chat" or "export chats")
+        { OnExportChat(this, new RoutedEventArgs()); return; }
+        bool sensitiveQ = ChatPanelPolicy.IsSensitiveText(originalQ);
+        if (!sensitiveQ) AppendChat("user", originalQ);
+        ShowThinkingBubble();
+        if (low is "settings" or "open settings" or "setting") { OpenSettings(); SetReply("[Local] Settings open, Sir.", "Settings open, Sir."); return; }
+        if (ScreenSeeIntent.IsScreenRequest(q)) { await HandleScreenSeeAsync(q); return; }
+        // v2.6 understanding: capability questions answered from built-in
+        // list; web search is real. Questions NEVER run a tool.
+        if (Router.CapabilityAnswer(q) is string cap)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", cap);
+            SetReply("[Local] " + cap, cap); _state = JarvisState.Speaking; SpeakReply(cap); return;
+        }
+        if (WebIntent.Parse(q) is string webQuery)
+        {
+            await HandleWebSearchAsync(q, webQuery); return;
+        }
+        if (await TryProductionAsync(q) is { } prodReply)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", prodReply.reply);
+            SetReply($"[{prodReply.tag}] {prodReply.reply}", prodReply.reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(prodReply.reply.Length > 220 ? prodReply.reply[..220] : prodReply.reply);
+            return;
+        }
+        // Milestone 7 cyber (defensive only, scope-gated scans)
+        if (await CyberCommands.TryHandleAsync(q, AskApprovalAsync,
+                new ToolStore(), new PathGuard()) is { } cyber)
+        {
+            string cyberReply = cyber.Text;
+            if (cyber.Plan != null)
+                cyberReply = await RunPlanUiAsync(cyber.Plan);
+            if (cyber.Mesh != null)
+            {
+                _holo.Show(cyber.Mesh, cyber.MeshName);
+                _morphTarget = 1; _state = JarvisState.Object;
+            }
+            else _state = JarvisState.Speaking;
+            if (cyber.CopyText != null)
+            {
+                try
+                {
+                    var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                    pkg.SetText(cyber.CopyText);
+                    Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+                }
+                catch { /* clipboard busy; password still shown once */ }
+            }
+            // Sensitive replies (passwords/JWT) are never saved or spoken.
+            if (!cyber.Sensitive)
+            {
+                JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", cyberReply);
+                SpeakReply(cyberReply);
+            }
+            SetReply("[Cyber] " + cyberReply, cyberReply, sensitive: cyber.Sensitive);
+            return;
+        }
+        if (await TryAgentMemoryAsync(q) is { } am)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", am.reply);
+            SetReply($"[{am.tag}] {am.reply}", am.reply);
+            _state = _holo.Active ? JarvisState.Object : JarvisState.Speaking;
+            _morphTarget = _holo.Active ? 1 : _morphTarget;
+            SpeakReply(am.reply);
+            return;
+        }
+        // v3.1 premium route: car/sports/brand/robot -> REAL detailed
+        // GLB first, never procedural (the user rejected boxy car).
+        if (WebModels.PremiumRoute(q) is { } premium)
+        {
+            if (premium.realistic) _holo.Mode = HoloMode.Realistic;
+            await HandleWebModelAsync(q, premium.query, premium.label);
+            return;
+        }
+        // v2.8 web model library: unknown object -> search web ->
+        // download -> add to library -> show. Brand fallback honest.
+        // v3.0 realistic/detailed request -> detailed web GLB first
+        if (WebModels.RealisticQuery(q.ToLowerInvariant()) is string realQ)
+        {
+            _holo.Mode = HoloMode.Realistic;
+            await HandleWebModelAsync(q, realQ);
+            return;
+        }
+        if (HologramCommands.UnknownCandidate(q) is string unknownObj)
+        {
+            await HandleWebModelAsync(q, unknownObj);
+            return;
+        }
+        if (HologramCommands.TryHandle(q, _holo, _models) is string holoReply)
+        {
+            _morphTarget = _holo.Active ? 1 : 0;
+            _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", holoReply);
+            SetReply("[Hologram] " + holoReply, holoReply);
+            SpeakReply(holoReply);
+            return;
+        }
+        if (ToolIntent.Parse(q) is { } intent)
+        {
+            _state = JarvisState.Thinking; ReplyText.Text = "Working, Sir…";
+            string toolReply;
+            if (intent.tool == "__help") toolReply = ToolRegistry.HelpText();
+            else
+            {
+                var result = await Tools.ExecuteAsync(intent.tool, intent.args, "local-intent");
+                toolReply = result.Text;
+            }
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", toolReply);
+            SetReply("[Tool] " + toolReply, toolReply);
+            _state = JarvisState.Speaking;
+            SpeakReply(toolReply);
+            return;
+        }
+        _state = JarvisState.Thinking; ReplyText.Text = "Thinking… (Esc to cancel)";
+        _askCts?.Cancel(); _askCts = new CancellationTokenSource();
+        string reply, brain;
+        try { (reply, brain) = await JarvisCore.AskViaPipeAsync(q, ct: _askCts.Token); }
+        catch (OperationCanceledException) { SetReply("[Local] Cancelled, Sir.", "Cancelled, Sir."); _state = JarvisState.Idle; return; }
+        catch (Exception ex)
+        {
+            JarvisCore.Log("pipe fallback: " + ex.Message);
+            reply = JarvisCore.MockBrain(q); brain = "Local";
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
+        }
+        // Brain tool suggestion: strict JSON only, validated by registry+policy.
+        // v2.6: only for clear commands with sane args. A question can
+        // never trigger a tool (the "online search" file-search bug).
+        if (ToolSuggestion.TryParse(reply) is { } suggestion &&
+            Router.SuggestionAllowed(q, suggestion.tool, suggestion.args, out string blockReason))
+        {
+            var result = await Tools.ExecuteAsync(suggestion.tool, suggestion.args, "brain-suggestion");
+            reply = result.Text;
+            JarvisCore.SaveChat("jarvis", reply);
+            SetReply($"[Tool via {brain}] {reply}", reply);
+        }
+        else
+        {
+            if (ToolSuggestion.TryParse(reply) is { } blocked)
+            {
+                JarvisCore.Log($"tool suggestion blocked tool={blocked.tool} reason=question-or-bad-args qlen={q.Length}");
+                reply = Router.CapabilityAnswer(q) ??
+                    $"Understood as: {q}, Sir. I can answer questions, search online " +
+                    "('search online <topic>'), open apps ('open notepad'), show holograms " +
+                    "('show me a car'), and check security ('security status'). " +
+                    "Tell me which one, or ask me anything.";
+            }
+            SetReply($"[{brain}] {reply}", reply);
+        }
+        if (low.Contains("rocket")) { _holo.Show(MeshLibrary.Build("rocket"), "rocket"); _morphTarget = 1; _state = JarvisState.Object; }
+        else if (low == "core" || low.Contains("back to core")) { _holo.Clear(); _morphTarget = 0; _state = JarvisState.Idle; }
+        else _state = JarvisState.Speaking;
+        SpeakReply(reply);
+    }
+
+
+
+
+    // v3.1 colour/size words in the same sentence ('red car bigger')
+    void ApplyShowModifiers(string q)
+    {
+        string[] tok = q.ToLowerInvariant()
+            .Split(new[] { ' ', ',', '.' }, StringSplitOptions.RemoveEmptyEntries);
+        string? cname = tok.FirstOrDefault(t => HologramCommands.Colors.ContainsKey(t));
+        if (cname != null)
+        { _holo.Tint = HologramCommands.Colors[cname]; _holo.TintName = cname; }
+        if (tok.Contains("bigger") || tok.Contains("big") || tok.Contains("large"))
+            _holo.ScaleFactor = 1.25f;
+        if (tok.Contains("smaller") || tok.Contains("small"))
+            _holo.ScaleFactor = 0.8f;
+    }
+
+    // v2.8 web model library flow (progress in reply strip + chat).
+    async Task HandleWebModelAsync(string q, string candidate, string? label = null)
+    {
+        string reply;
+        if (!HologramSettings.Load().WebModels)
+        {
+            if (label != null)
+            {
+                // premium ask but web off: procedural only as fallback
+                string obj = label.Contains("robot") || label.Contains("human") || label.Contains("woman") || label.Contains("soldier") ? "robot" : "car";
+                _holo.Show(MeshLibrary.Build(obj), label);
+                _morphTarget = 1; _state = JarvisState.Object;
+                reply = $"Web models are off in Settings, Sir, so this is the " +
+                        $"basic {obj}. Turn on 'Web models' for the real detailed model.";
+            }
+            else
+                reply = $"'{candidate}' is not in my hologram library yet, Sir, " +
+                        "and web models are off in Settings. Turn on 'Web models' there.";
+        }
+        else
+        {
+            _state = JarvisState.Thinking;
+            _askCts?.Cancel(); _askCts = new CancellationTokenSource();
+            try
+            {
+                var result = await WebModels.FetchAsync(candidate, _models,
+                    msg => { ReplyText.Text = msg; }, _askCts.Token);
+                if (result.Ok && result.Path != null)
+                {
+                    var mesh = await GltfLoader.LoadAsync(result.Path, _askCts.Token);
+                    mesh.Source = result.Source; mesh.License = result.License;
+                    mesh.Status = result.FromCache ? "ready (library cache)" : "ready (downloaded)";
+                    _holo.Show(mesh, label ?? result.DisplayName);
+                    ApplyShowModifiers(q);
+                    _morphTarget = 1; _state = JarvisState.Object;
+                    reply = (label != null
+                        ? $"Showing {label} — real detailed 3D model, Sir. "
+                        : "") + result.Message;
+                }
+                else if (label != null || WebModels.BrandFallback.ContainsKey(
+                             WebModels.Slug(candidate)))
+                {
+                    // download failed (offline): procedural fallback only
+                    var fb = label == null
+                        ? WebModels.BrandFallback[WebModels.Slug(candidate)]
+                        : (obj: label.Contains("robot") || label.Contains("human") || label.Contains("woman") || label.Contains("soldier") ? "robot" : "car", label: label);
+                    string obj = fb.obj;
+                    string lbl = fb.label;
+                    _holo.Show(MeshLibrary.Build(obj), lbl);
+                    ApplyShowModifiers(q);
+                    _morphTarget = 1; _state = JarvisState.Object;
+                    reply = result.Message + $" Showing basic {lbl} for now, Sir. " +
+                            "Connect internet and ask again for the real detailed model.";
+                }
+                else
+                {
+                    reply = result.Message +
+                            " Say 'list objects', or 'import model <path to .glb>'.";
+                    _state = JarvisState.Speaking;
+                }
+            }
+            catch (OperationCanceledException)
+            { SetReply("[Local] Cancelled, Sir.", "Cancelled, Sir."); _state = JarvisState.Idle; return; }
+            catch (Exception ex)
+            {
+                JarvisCore.Log("web model fail: " + ex.GetType().Name);
+                reply = $"Sir, web model search for {candidate} failed. Check internet and try again.";
+                _state = JarvisState.Speaking;
+            }
+        }
+        JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
+        SetReply("[Hologram] " + reply.Split('.')[0] + ".", reply);
+        SpeakReply(reply.Length > 220 ? reply[..220] : reply);
+    }
+
+    // v2.6 real web search: DuckDuckGo lite / Bing RSS, no key.
+    // Brain summarises with sources when it answers; else top results.
+    async Task HandleWebSearchAsync(string q, string webQuery)
+    {
+        _state = JarvisState.Thinking; ReplyText.Text = "Searching online, Sir…";
+        string reply; string tag = "Web";
+        if (!WebSettings.Load().WebSearchEnabled)
+        {
+            reply = "Web search is off in Settings, Sir. Turn on 'Web search' there.";
+        }
+        else
+        {
+            try
+            {
+                _askCts?.Cancel(); _askCts = new CancellationTokenSource();
+                var hits = await WebSearch.SearchAsync(webQuery, _askCts.Token);
+                if (hits.Count == 0)
+                    reply = $"No online results for \"{webQuery}\", Sir. Try other words.";
+                else
+                {
+                    string formatted = WebSearch.Format(webQuery, hits);
+                    // Brain summary with sources (best effort, short timeout).
+                    try
+                    {
+                        string src = string.Join("\n", hits.Take(3).Select((h, i) =>
+                            $"{i + 1}. {h.Title} — {h.Snippet} ({h.Url})"));
+                        string prompt = "Answer in simple short English using ONLY these web results. " +
+                            "Give the main answer in 2-3 short lines, then 'Sources:' with the links. " +
+                            "Question: " + q + "\nResults:\n" + src;
+                        var (summary, brainName) = await JarvisCore.AskViaPipeAsync(
+                            prompt, timeoutMs: 45000, ct: _askCts.Token);
+                        reply = ToolSuggestion.TryParse(summary) == null &&
+                                summary.Length > 20 && !summary.Contains("no brain could answer")
+                            ? summary + "\n\n" + formatted
+                            : formatted;
+                        tag = "Web via " + brainName;
+                    }
+                    catch { reply = formatted; }
+                }
+            }
+            catch (OperationCanceledException)
+            { SetReply("[Local] Cancelled, Sir.", "Cancelled, Sir."); _state = JarvisState.Idle; return; }
+            catch (Exception ex)
+            {
+                JarvisCore.Log("web search fail: " + ex.GetType().Name);
+                reply = "Sir, I could not reach the internet. Check WiFi and try again.";
+            }
+        }
+        JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
+        SetReply($"[{tag}] " + reply.Split('\n')[0], reply);
+        _state = JarvisState.Speaking;
+        SpeakReply(reply.Split('\n')[0]);
+    }
+
+    // ---- v2.5 chat panel (Design 1: right tall glass panel) ----
+    void InitChatPanel()
+    {
+        _chatOpen = _prod.ChatPanelOpen; // default open, remembered after
+        try
+        {
+            ChatList.Children.Clear();
+            foreach (var e in ChatStore.LoadLast(50))
+                ChatList.Children.Add(MakeBubble(e.Role, e.Text, e.TimeText));
+            if (ChatList.Children.Count == 0)
+                ChatList.Children.Add(MakeBubble("jarvis",
+                    "Hello, Sir. Jarvis online. Ask me anything.", ""));
+        }
+        catch (Exception ex) { JarvisCore.Log("chat load FAIL: " + ex.Message); }
+        ChatPanel.Visibility = _chatOpen ? Visibility.Visible : Visibility.Collapsed;
+        ApplyChatTheme();
+        ScrollChatToEnd();
+        JarvisCore.Log("chatPanel open=" + _chatOpen);
+    }
+    Border MakeBubble(string role, string text, string time)
+    {
+        bool user = role == "user";
+        var stack = new StackPanel { Spacing = 2,
+            HorizontalAlignment = user ? HorizontalAlignment.Right : HorizontalAlignment.Left };
+        var border = new Border
+        {
+            MaxWidth = 300, CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(12, 8, 12, 8),
+            Background = ChatBrush(user ? "userBg" : "jarvisBg"),
+            BorderBrush = ChatBrush(user ? "userBorder" : "jarvisBorder"),
+            BorderThickness = new Thickness(1),
+            Child = new TextBlock
+            {
+                Text = text, FontSize = 16, FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe UI"),
+                Foreground = ChatBrush("text"),
+                TextWrapping = TextWrapping.Wrap,
+            },
+        };
+        stack.Children.Add(border);
+        if (time.Length > 0)
+            stack.Children.Add(new TextBlock
+            {
+                Text = time, FontSize = 11,
+                Foreground = ChatBrush("time"),
+                HorizontalAlignment = user ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            });
+        var wrap = new Border { Child = stack, Tag = role,
+            HorizontalAlignment = user ? HorizontalAlignment.Right : HorizontalAlignment.Left };
+        return wrap;
+    }
+    void AppendChat(string role, string text)
+    {
+        if (string.IsNullOrWhiteSpace(text) || ChatPanelPolicy.IsSensitiveText(text)) return;
+        try
+        {
+            bool wasBottom = _chatAtBottom;
+            ChatList.Children.Add(MakeBubble(role, text, DateTime.Now.ToString("hh:mm tt")));
+            while (ChatList.Children.Count > 80) ChatList.Children.RemoveAt(0);
+            if (ChatScrollMath.ShouldAutoScroll(wasBottom)) ScrollChatToEnd();
+            else ChatNewBtn.Visibility = Visibility.Visible; // reading old: don't yank
+        }
+        catch (Exception ex) { JarvisCore.Log("chat append FAIL: " + ex.Message); }
+    }
+    void ScrollChatToEnd() => DispatcherQueue.TryEnqueue(() =>
+    {
+        try { ChatScroll.ChangeView(null, double.MaxValue, null, true);
+              _chatAtBottom = true; ChatNewBtn.Visibility = Visibility.Collapsed; } catch { }
+    });
+    void OnChatNewMsg(object sender, RoutedEventArgs e) => ScrollChatToEnd();
+
+    // v2.6.3: mouse wheel / touchpad over chat (and Settings) must scroll.
+    // Viewbox + PlaneProjection + canvas can swallow the wheel before the
+    // ScrollViewer sees it, so handle PointerWheelChanged with
+    // handledEventsToo on panel, scrollviewer AND scene root, hit-test by
+    // pointer position in scene coords, and ChangeView ourselves.
+    void InitScrollHandlers()
+    {
+        var wheel = Microsoft.UI.Xaml.UIElement.PointerWheelChangedEvent;
+        void Hook(UIElement el, Microsoft.UI.Xaml.Input.PointerEventHandler h) =>
+            el.AddHandler(wheel, h, handledEventsToo: true);
+        Hook(ChatPanel, OnChatWheel);
+        Hook(ChatScroll, OnChatWheel);
+        Hook(SceneGrid, OnSceneWheel);
+        Hook(RootGrid, OnSceneWheel);
+        Hook(SettingsPanel, OnSettingsWheel);
+        ChatPanel.PointerEntered += (s, e) => _chatHover = true;
+        ChatPanel.PointerExited += (s, e) => _chatHover = false;
+        ChatScroll.ViewChanged += (s, e) =>
+        {
+            _chatAtBottom = ChatScrollMath.IsAtBottom(
+                ChatScroll.VerticalOffset, ChatScroll.ScrollableHeight);
+            if (_chatAtBottom) ChatNewBtn.Visibility = Visibility.Collapsed;
+        };
+        JarvisCore.Log("scroll handlers ready (chat+settings wheel)");
+    }
+    static int WheelDelta(Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e, UIElement rel) =>
+        e.GetCurrentPoint(rel).Properties.MouseWheelDelta;
+    void ScrollBy(ScrollViewer sv, int delta)
+    {
+        if (delta == 0 || sv.ScrollableHeight <= 0) return;
+        double next = ChatScrollMath.WheelOffset(
+            sv.VerticalOffset, delta, sv.ScrollableHeight);
+        sv.ChangeView(null, next, null, disableAnimation: true);
+    }
+    void OnChatWheel(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    {
+        if (!_chatOpen || SettingsPanel.Visibility == Visibility.Visible) return;
+        ScrollBy(ChatScroll, WheelDelta(e, ChatPanel));
+        e.Handled = true;
+    }
+    void OnSettingsWheel(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    {
+        if (SettingsPanel.Visibility != Visibility.Visible) return;
+        ScrollBy(SettingsScroll, WheelDelta(e, SettingsPanel));
+        e.Handled = true;
+    }
+    void OnSceneWheel(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    {
+        // Root catch-all: only act when pointer is over the chat panel
+        // (scene coords 1920x1080; panel right side x~1445-1875 y150-770,
+        // widened for tilt) or Settings overlay is open.
+        try
+        {
+            if (SettingsPanel.Visibility == Visibility.Visible)
+            { ScrollBy(SettingsScroll, WheelDelta(e, SceneGrid)); e.Handled = true; return; }
+            var pt = e.GetCurrentPoint(SceneGrid).Position;
+            // v2.7 wheel zoom over hologram (not over chat panel)
+            if (_holo.Active && HoloDragMath.InHoloZone(pt.X, pt.Y) &&
+                !(pt.X >= 1420 && _chatOpen))
+            { _holo.ScaleFactor = HoloDragMath.Zoom(_holo.ScaleFactor, WheelDelta(e, SceneGrid));
+              e.Handled = true; return; }
+            if (!_chatOpen) return;
+            if (pt.X >= 1420 && pt.X <= 1900 && pt.Y >= 130 && pt.Y <= 800)
+            { ScrollBy(ChatScroll, WheelDelta(e, SceneGrid)); e.Handled = true; }
+        }
+        catch { }
+    }
+    void ShowThinkingBubble()
+    {
+        RemoveThinkingBubble();
+        _thinkingText = new TextBlock
+        {
+            Text = "Jarvis is thinking…", FontSize = 15,
+            FontFamily = new Microsoft.UI.Xaml.Media.FontFamily("Segoe UI Semilight"),
+            Foreground = ChatBrush("header"),
+        };
+        _thinkingBubble = new Border
+        {
+            CornerRadius = new CornerRadius(14), Padding = new Thickness(12, 8, 12, 8),
+            Background = ChatBrush("jarvisBg"),
+            BorderBrush = ChatBrush("jarvisBorder"),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Child = _thinkingText,
+        };
+        ChatList.Children.Add(_thinkingBubble);
+        if (_chatAtBottom) ScrollChatToEnd();
+    }
+    void RemoveThinkingBubble()
+    {
+        if (_thinkingBubble != null) ChatList.Children.Remove(_thinkingBubble);
+        _thinkingBubble = null; _thinkingText = null;
+    }
+    // Reply strip + chat bubble together. Sensitive replies: strip only.
+    string? _understoodNote;
+    void SetReply(string tagged, string bubble, bool sensitive = false)
+    {
+        // Typo correction is shown, never hidden: 'Understood as: ...'
+        if (_understoodNote is string note && !sensitive)
+        {
+            bubble = $"Understood as: {note}. " + bubble;
+            tagged = tagged + $"  (understood as: {note})";
+            _understoodNote = null;
+        }
+        ReplyText.Text = tagged;
+        RemoveThinkingBubble();
+        if (!sensitive) AppendChat("jarvis", bubble);
+    }
+    // Chat colours set directly per theme (overlay mapper cannot map
+    // dark browns: r<40 stays brown, which looked orange in blue theme).
+    static Microsoft.UI.Xaml.Media.SolidColorBrush ChatBrush(string kind)
+    {
+        bool b = JarvisTheme.Blue;
+        var c = kind switch
+        {
+            "panelBg" => b ? Windows.UI.Color.FromArgb(0x59, 0x06, 0x14, 0x24)
+                           : Windows.UI.Color.FromArgb(0x59, 0x1A, 0x0E, 0x06),
+            "panelBorder" => b ? Windows.UI.Color.FromArgb(0xFF, 0x2D, 0xAF, 0xFF)
+                               : Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x9A, 0x3C),
+            "header" => b ? Windows.UI.Color.FromArgb(0xFF, 0x8A, 0xD8, 0xFF)
+                          : Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xC9, 0x8A),
+            "userBg" => b ? Windows.UI.Color.FromArgb(0x73, 0x08, 0x3A, 0x7A)
+                          : Windows.UI.Color.FromArgb(0x73, 0x7A, 0x3A, 0x08),
+            "userBorder" => b ? Windows.UI.Color.FromArgb(0xFF, 0x3C, 0xB4, 0xFF)
+                              : Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x9A, 0x3C),
+            "jarvisBg" => b ? Windows.UI.Color.FromArgb(0x59, 0x2A, 0x36, 0x42)
+                            : Windows.UI.Color.FromArgb(0x59, 0x42, 0x36, 0x2A),
+            "jarvisBorder" => b ? Windows.UI.Color.FromArgb(0xAA, 0x9A, 0xC8, 0xE8)
+                                : Windows.UI.Color.FromArgb(0xAA, 0xE8, 0xC8, 0x9A),
+            "time" => b ? Windows.UI.Color.FromArgb(0xFF, 0x6B, 0xB3, 0xFF)
+                        : Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xB3, 0x6B),
+            _ => b ? Windows.UI.Color.FromArgb(0xFF, 0xE2, 0xF3, 0xFF)
+                   : Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xF3, 0xE2),
+        };
+        return new Microsoft.UI.Xaml.Media.SolidColorBrush(c);
+    }
+    void ApplyChatTheme()
+    {
+        try
+        {
+            // v2.5.2 true glass: translucent gradient, scene shows through
+            bool bl = JarvisTheme.Blue;
+            var grad = new Microsoft.UI.Xaml.Media.LinearGradientBrush
+            { StartPoint = new Windows.Foundation.Point(0, 0),
+              EndPoint = new Windows.Foundation.Point(1, 1) };
+            grad.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop
+            { Offset = 0, Color = bl ? Windows.UI.Color.FromArgb(0x4D,0x1A,0x3A,0x5A)
+                                     : Windows.UI.Color.FromArgb(0x4D,0x5A,0x3A,0x1A) });
+            grad.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop
+            { Offset = 0.45, Color = bl ? Windows.UI.Color.FromArgb(0x40,0x06,0x14,0x24)
+                                        : Windows.UI.Color.FromArgb(0x40,0x24,0x14,0x06) });
+            grad.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop
+            { Offset = 1, Color = bl ? Windows.UI.Color.FromArgb(0x66,0x08,0x20,0x3A)
+                                     : Windows.UI.Color.FromArgb(0x66,0x3A,0x20,0x08) });
+            ChatPanel.Background = grad;
+            foreach (var btn in new[] { ChatExportBtn, ChatClearBtn, ChatCloseBtn })
+            {
+                btn.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                    Windows.UI.Color.FromArgb(0x2E,0xFF,0xFF,0xFF));
+                btn.BorderBrush = ChatBrush("userBorder");
+                btn.Foreground = ChatBrush("text");
+            }
+            // v2.6 reply strip follows theme (was brown in blue theme)
+            ReplyStrip.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                bl ? Windows.UI.Color.FromArgb(0xB3,0x06,0x1A,0x30)
+                   : Windows.UI.Color.FromArgb(0xB3,0x26,0x16,0x06));
+            ReplyStrip.BorderBrush = ChatBrush("userBorder");
+            ReplyText.Foreground = ChatBrush("text");
+            ChatPanel.BorderBrush = ChatBrush("panelBorder");
+            ChatHeader.Foreground = ChatBrush("header");
+            AttachButton.Background = ChatBrush("jarvisBg");
+            AttachButton.BorderBrush = ChatBrush("userBorder");
+            AttachButton.Foreground = ChatBrush("header");
+            ChatButton.Background = ChatBrush("jarvisBg");
+            ChatButton.BorderBrush = ChatBrush("userBorder");
+            ChatButton.Foreground = ChatBrush("header");
+            foreach (var child in ChatList.Children)
+            {
+                if (child is Border wrap && wrap.Child is StackPanel stack &&
+                    stack.Children.Count > 0 && stack.Children[0] is Border bubble)
+                {
+                    bool user = (wrap.Tag as string) == "user";
+                    bubble.Background = ChatBrush(user ? "userBg" : "jarvisBg");
+                    bubble.BorderBrush = ChatBrush(user ? "userBorder" : "jarvisBorder");
+                    if (bubble.Child is TextBlock bt) bt.Foreground = ChatBrush("text");
+                    if (stack.Children.Count > 1 && stack.Children[1] is TextBlock tt)
+                        tt.Foreground = ChatBrush("time");
+                }
+            }
+            if (_thinkingBubble != null)
+            {
+                _thinkingBubble.Background = ChatBrush("jarvisBg");
+                _thinkingBubble.BorderBrush = ChatBrush("jarvisBorder");
+                if (_thinkingText != null) _thinkingText.Foreground = ChatBrush("header");
+            }
+        }
+        catch (Exception ex) { JarvisCore.Log("chat theme FAIL: " + ex.Message); }
+    }
+    void SetChatOpen(bool open)
+    {
+        _chatOpen = open;
+        _prod.ChatPanelOpen = open;
+        _prod.Save();
+        ChatPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        if (open) ScrollChatToEnd();
+        JarvisCore.Log("chatPanel open=" + open);
+    }
+    void OnToggleChat(object sender, RoutedEventArgs e) => SetChatOpen(!_chatOpen);
+    void OnCloseChat(object sender, RoutedEventArgs e) => SetChatOpen(false);
+    async void OnExportChat(object sender, RoutedEventArgs e)
+    {
+        string folder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JarvisNotes");
+        if (!await ConfirmAsync("chat_export",
+                "Export visible chats to a text file (sensitive replies never exported)", folder))
+        { ReplyText.Text = "[Local] Chat export cancelled, Sir."; return; }
+        try { SetReply("[Local] Chat exported, Sir: " + ChatStore.Export(),
+                       "Chat exported, Sir."); }
+        catch (Exception ex) { ReplyText.Text = "[Local] Chat export failed: " + ex.Message; }
+    }
+    async void OnClearChat(object sender, RoutedEventArgs e)
+    {
+        if (!await ConfirmAsync("chat_clear",
+                $"Delete ALL {ChatStore.Count()} saved chats permanently", "JarvisNew chats"))
+        { ReplyText.Text = "[Local] Clear chats cancelled, Sir."; return; }
+        int n = ChatStore.Clear();
+        ChatList.Children.Clear();
+        SetReply($"[Local] Cleared {n} chats, Sir.", $"Cleared {n} chats, Sir.");
+    }
+
+    // ---- Milestone 8: production commands ----
+    void OpenSetup()
+    {
+        SetupText.Text = HealthCheck.SetupStateText();
+        SetupStatus.Text = "";
+        SetupPanel.Visibility = Visibility.Visible;
+    }
+    void OnOpenSetup(object sender, RoutedEventArgs e)
+    {
+        SettingsPanel.Visibility = Visibility.Collapsed;
+        OpenSetup();
+    }
+    void OnFinishSetup(object sender, RoutedEventArgs e)
+    {
+        _prod.CompleteSetup();
+        SetupPanel.Visibility = Visibility.Collapsed;
+        ReplyText.Text = "[Local] Setup done, Sir. Say 'health check' any time.";
+    }
+    void OnSetupOpenSettings(object sender, RoutedEventArgs e)
+    {
+        SetupPanel.Visibility = Visibility.Collapsed;
+        OpenSettings();
+    }
+    async void OnSetupTestVoice(object sender, RoutedEventArgs e)
+    {
+        SetupStatus.Text = "Testing voice (Piper)…";
+        try
+        {
+            await _voice.SpeakAsync("Jarvis voice online, Sir.", _voiceSettings.Speed);
+            SetupStatus.Text = "Voice test playing, Sir. " + VoicePaths.StatusText();
+        }
+        catch (Exception ex) { SetupStatus.Text = "Voice test failed: " + ex.Message; }
+    }
+    async void OnBackupNow(object sender, RoutedEventArgs e)
+    {
+        string folder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JarvisNotes");
+        if (!await ConfirmAsync("backup_jarvis",
+                "Create backup zip (database/settings/skills/plugins/models list; Gemini key NOT included)",
+                folder))
+        { SettingsStatus.Text = "Backup cancelled, Sir."; return; }
+        try { SettingsStatus.Text = "Backup saved, Sir: " + BackupService.CreateBackup(); }
+        catch (Exception ex) { SettingsStatus.Text = "Backup failed: " + ex.Message; }
+    }
+    void OnHealthCheck(object sender, RoutedEventArgs e) =>
+        SettingsStatus.Text = HealthCheck.Run();
+
+    async Task<(string reply, string tag)?> TryProductionAsync(string q)
+    {
+        q = Fuzzy.Fix(q);
+        string t = q.Trim().ToLowerInvariant().TrimEnd('.', '!', '?').Trim();
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"^(jarvis[,\s]+|please\s+)", "");
+        if (ChatPanelPolicy.IsToggleCommand(t))
+        {
+            SetChatOpen(!_chatOpen);
+            return (_chatOpen ? "Chat panel open, Sir. Ctrl+H hides it."
+                              : "Chat panel hidden, Sir. Ctrl+H shows it.", "Local");
+        }
+        if (ChatPanelPolicy.ParseCommand(t) is bool wantChat)
+        {
+            SetChatOpen(wantChat);
+            return (wantChat ? "Chat panel open, Sir." : "Chat panel hidden, Sir.", "Local");
+        }
+        if (t is "theme" or "theme status" or "what theme")
+            return ($"Theme is {JarvisTheme.Name}, Sir. Say 'theme blue' or 'theme orange'.", "Local");
+        if (t is "theme blue" or "blue theme" or "theme cyan")
+        { SetTheme(true); return ("Blue theme on, Sir. Blue core centre.", "Local"); }
+        if (t is "theme orange" or "orange theme")
+        { SetTheme(false); return ("Orange theme back, Sir. Exact previous design.", "Local"); }
+        if (WindowModePolicy.IsToggleCommand(t))
+        {
+            ToggleWindowMode();
+            return (_isFullScreen
+                ? "Full screen, Sir. F11 or Esc for window mode."
+                : "Window mode, Sir. F11 or Alt+Enter for full screen.", "Local");
+        }
+        if (WindowModePolicy.ParseCommand(t) is bool wantFull)
+        {
+            ApplyWindowMode(wantFull);
+            return (wantFull
+                ? "Full screen, Sir. F11 or Esc for window mode."
+                : "Window mode, Sir. Drag edges to resize; F11 for full screen.", "Local");
+        }
+        if (t is "window status" or "screen mode" or "display mode")
+            return ($"Jarvis is in {(_isFullScreen ? "full screen" : "window")} mode, Sir. " +
+                    "F11 or Alt+Enter toggles; choice is remembered.", "Local");
+        if (t is "setup" or "setup wizard" or "first run" or "first run setup" or "open setup")
+        { OpenSetup(); return ("Setup wizard open, Sir.", "Local"); }
+        if (t is "version" or "about" or "about jarvis" or "what version" or
+            "jarvis version" or "your version")
+            return (AppInfo.AboutText(), "Local");
+        if (t is "health check" or "jarvis health" or "health" or "check health")
+            return (HealthCheck.Run(), "Local");
+        if (t is "backup jarvis" or "backup now" or "create backup" or "backup")
+        {
+            string folder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JarvisNotes");
+            if (!await ConfirmAsync("backup_jarvis",
+                    "Create backup zip (database/settings/skills/plugins/models list; Gemini key NOT included)",
+                    folder))
+                return ("Backup cancelled, Sir.", "Local");
+            try { return ("Backup saved, Sir: " + BackupService.CreateBackup(), "Local"); }
+            catch (Exception ex) { return ("Backup failed, Sir: " + ex.Message, "Local"); }
+        }
+        if (t is "restore" or "restore jarvis" or "restore info" or "restore backup")
+        {
+            if (!await ConfirmAsync("restore_info",
+                    "Show manual restore steps (nothing is overwritten automatically)",
+                    JarvisCore.DataDir))
+                return ("Restore cancelled, Sir. Nothing changed.", "Local");
+            return (BackupService.RestoreInfoText(), "Local");
+        }
+        if (t is "update check" or "check update" or "check for update" or
+            "check for updates" or "any update")
+            return (UpdateCheck.Check().text, "Local");
+        if (t is "autostart" or "autostart status" or "start with windows status")
+            return (Autostart.StatusText() + ", Sir. Say 'autostart on' or 'autostart off'.", "Local");
+        if (t is "autostart on" or "start with windows on" or "enable autostart")
+        {
+            if (!await ConfirmAsync("autostart_on",
+                    "Start Jarvis New automatically when you sign in to Windows (HKCU Run, this user only, no admin)",
+                    Autostart.ExePath))
+                return ("Autostart unchanged, Sir.", "Local");
+            Autostart.Set(true);
+            return ("Autostart ON, Sir. Jarvis New will start when you sign in.", "Local");
+        }
+        if (t is "autostart off" or "start with windows off" or "disable autostart")
+        {
+            if (!await ConfirmAsync("autostart_off",
+                    "Stop Jarvis New starting automatically with Windows", "HKCU Run / JarvisNew"))
+                return ("Autostart unchanged, Sir.", "Local");
+            Autostart.Set(false);
+            return ("Autostart OFF, Sir.", "Local");
+        }
+        if (t is "safe mode" or "safe mode status")
+            return ($"Safe mode is {(_prod.SafeMode ? "ON" : "OFF")}, Sir. " +
+                    "Say 'safe mode on' or 'safe mode off' (applies next start for wake word).", "Local");
+        if (t is "safe mode on" or "enable safe mode")
+        {
+            if (!await ConfirmAsync("safe_mode_on",
+                    "Turn safe mode ON (no wake word, low quality)", "Jarvis New"))
+                return ("Safe mode unchanged, Sir.", "Local");
+            _prod.SafeMode = true; _prod.Save(); _effectiveQuality = "Low";
+            return ("Safe mode ON, Sir. Restart Jarvis New for full effect.", "Local");
+        }
+        if (t is "safe mode off" or "disable safe mode")
+        {
+            if (!await ConfirmAsync("safe_mode_off",
+                    "Turn safe mode OFF (normal wake word and quality)", "Jarvis New"))
+                return ("Safe mode unchanged, Sir.", "Local");
+            _prod.SafeMode = false; _prod.Save();
+            _effectiveQuality = _holoSettings.Quality;
+            return ("Safe mode OFF, Sir. Restart Jarvis New for full effect.", "Local");
+        }
+        if (t is "auto quality" or "auto quality status")
+            return ($"Auto quality is {(_prod.AutoQuality ? "ON" : "OFF")}, Sir. " +
+                    $"Current quality {_effectiveQuality}, FPS about {_fpsEma:F0}.", "Local");
+        if (t is "crash log" or "show crash log" or "last crash")
+            return (CrashLog.LastLines(), "Local");
+        if (t is "minimize" or "minimise" or "minimize jarvis")
+        {
+            try
+            {
+                if (_isFullScreen) ApplyWindowMode(false);
+                (AppWindow.Presenter as Microsoft.UI.Windowing.OverlappedPresenter)?.Minimize();
+                return ("Minimized, Sir. Click Jarvis New in the taskbar to return.", "Local");
+            }
+            catch (Exception ex) { return ("Could not minimize, Sir: " + ex.Message, "Local"); }
+        }
+        if (t is "quit" or "exit" or "close jarvis" or "quit jarvis")
+        { _reallyQuit = true; Close(); return ("Closing, Sir.", "Local"); }
+        return null;
+    }
+
+    // ---- Milestone 6: memory + agents + skills ----
+    void OnCancelTask(object sender, RoutedEventArgs e) => _agentCts?.Cancel();
+
+    async Task<bool> ConfirmAsync(string tool, string summary, string target) =>
+        await ApprovalGate.AskAsync(AskApprovalAsync,
+            new ApprovalRequest(tool, 2, summary, target), TimeSpan.FromSeconds(60));
+
+    async void OnExportMemory(object sender, RoutedEventArgs e)
+    {
+        string folder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JarvisNotes");
+        if (!await ConfirmAsync("memory_export", "Export all memories to a text file", folder))
+        { SettingsStatus.Text = "Export cancelled, Sir."; return; }
+        try { SettingsStatus.Text = "Memory exported, Sir: " + _memory.ExportTo(folder); }
+        catch (Exception ex) { SettingsStatus.Text = "Export failed: " + ex.Message; }
+    }
+
+    async void OnClearMemory(object sender, RoutedEventArgs e)
+    {
+        if (!await ConfirmAsync("memory_clear",
+                $"Delete ALL {_memory.Count()} saved memories permanently", "JarvisNew memory"))
+        { SettingsStatus.Text = "Clear cancelled, Sir."; return; }
+        int n = _memory.ForgetAll();
+        MemoryState.Text = "Memories saved: 0";
+        SettingsStatus.Text = $"Cleared {n} memories, Sir.";
+    }
+
+    async Task<string> RunPlanUiAsync(AgentPlan plan, long resumeId = -1, int startAt = 0,
+        List<string>? prior = null)
+    {
+        if (!_agentSettings.AgentsEnabled)
+            return "Agents are off in Settings, Sir.";
+        _agentCts?.Cancel();
+        _agentCts = new CancellationTokenSource();
+        _agentRunning = true;
+        _state = JarvisState.Thinking;
+        TaskText.Text = $"Task: {plan.Title} ({plan.Steps.Count} steps, plan: {plan.Source})";
+        TaskPanel.Visibility = Visibility.Visible;
+        var runner = new AgentRunner(Tools, _memory, _taskStore, _holo)
+        {
+            Progress = msg => DispatcherQueue.TryEnqueue(() =>
+            {
+                TaskText.Text = $"Task: {plan.Title}\n{msg}";
+                ReplyText.Text = "[Agent] " + msg;
+            })
+        };
+        try
+        {
+            return await runner.RunAsync(plan, _agentCts.Token, resumeId, startAt, prior);
+        }
+        finally
+        {
+            _agentRunning = false;
+            TaskPanel.Visibility = Visibility.Collapsed;
+            if (_holo.Active) { _morphTarget = 1; _state = JarvisState.Object; }
+        }
+    }
+
+    // Returns (reply, tag) when q is a memory/agent/skill command, else null.
+    async Task<(string reply, string tag)?> TryAgentMemoryAsync(string q)
+    {
+        q = Fuzzy.Fix(q);
+        string raw = q.Trim();
+        string t = raw.ToLowerInvariant().TrimEnd('.', '!', '?').Trim();
+        t = System.Text.RegularExpressions.Regex.Replace(t, @"^(jarvis[,\s]+|please\s+)", "");
+        bool memOn = _agentSettings.MemoryEnabled;
+
+        // ---- Memory commands ----
+        var remember = System.Text.RegularExpressions.Regex.Match(raw,
+            @"^remember(?:\s+that|\s+this)?[:\s]+(.+)$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (remember.Success && !t.StartsWith("remember me"))
+        {
+            if (!memOn) return ("Memory is off in Settings, Sir.", "Memory");
+            string fact = remember.Groups[1].Value.Trim();
+            // "remember that I like tea" -> store as Sir-fact when possible.
+            string stored = MemoryExtract.TryExtract(fact) ?? fact;
+            _memory.Remember(stored, source: "user");
+            return ($"Remembered, Sir: {stored}. Memories saved: {_memory.Count()}.", "Memory");
+        }
+        if (t is "what do you remember" or "list memories" or "show memories" or "my memories" or
+            "list memory" or "show memory" or "memory list")
+        {
+            var facts = _memory.List(10);
+            return (facts.Count == 0
+                ? "No memories saved yet, Sir. Say 'remember that I like tea'."
+                : $"I remember {_memory.Count()} facts, Sir:\n" +
+                  string.Join("\n", facts.Select(f => $"- [{f.Category}] {f.Fact}")), "Memory");
+        }
+        var searchMem = System.Text.RegularExpressions.Regex.Match(raw,
+            @"^(?:search memory(?:\s+for)?|what do you know about|do you remember)\s+(.+)$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (searchMem.Success)
+        {
+            string query = searchMem.Groups[1].Value.Trim().TrimEnd('?');
+            var hits = _memory.Search(query, 5);
+            return (hits.Count == 0
+                ? $"No memory about '{query}', Sir."
+                : "From memory, Sir:\n" + string.Join("\n", hits.Select(h => "- " + h.Fact)), "Memory");
+        }
+        if (t is "forget all" or "forget everything" or "clear memory" or "clear all memory" or
+            "delete all memories" or "forget all memories")
+        {
+            if (!await ConfirmAsync("memory_clear",
+                    $"Delete ALL {_memory.Count()} saved memories permanently", "JarvisNew memory"))
+                return ("Cancelled, Sir. Memories kept.", "Memory");
+            int n = _memory.ForgetAll();
+            return ($"Forgot all {n} memories, Sir.", "Memory");
+        }
+        var forget = System.Text.RegularExpressions.Regex.Match(raw,
+            @"^forget\s+(.+)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (forget.Success)
+        {
+            string match = forget.Groups[1].Value.Trim();
+            int n = _memory.Forget(match);
+            return (n == 0 ? $"No memory matching '{match}', Sir."
+                           : $"Forgot {n} memor{(n == 1 ? "y" : "ies")} matching '{match}', Sir.", "Memory");
+        }
+        if (t is "export memory" or "export memories" or "save memory to file")
+        {
+            string folder = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JarvisNotes");
+            if (!await ConfirmAsync("memory_export", "Export all memories to a text file", folder))
+                return ("Export cancelled, Sir.", "Memory");
+            try { return ("Memory exported, Sir: " + _memory.ExportTo(folder), "Memory"); }
+            catch (Exception ex) { return ("Export failed, Sir: " + ex.Message, "Memory"); }
+        }
+
+        // ---- Chat search / today summary ----
+        var searchChats = System.Text.RegularExpressions.Regex.Match(raw,
+            @"^search chats?(?:\s+for)?\s+(.+)$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (searchChats.Success)
+        {
+            string query = searchChats.Groups[1].Value.Trim();
+            var hits = _memory.SearchChats(query, 6);
+            return (hits.Count == 0 ? $"No chats about '{query}', Sir."
+                : $"Chats about '{query}', Sir:\n" + string.Join("\n", hits.Select(h =>
+                    $"- {h.role}: {(h.text.Length > 110 ? h.text[..110] + "…" : h.text)}")), "Memory");
+        }
+        if (t is "summarise today" or "summarize today" or "summary of today" or
+            "what did we talk about today" or "today summary")
+        {
+            string local = _memory.SummariseTodayLocal();
+            var chats = _memory.TodayChats();
+            if (chats.Count >= 4)
+            {
+                try
+                {
+                    string transcript = string.Join("\n", chats.TakeLast(30)
+                        .Select(c => c.role + ": " + (c.text.Length > 160 ? c.text[..160] : c.text)));
+                    var brain = await new BrainRouter().AskAsync(
+                        "Summarise today's chat in 3 short simple lines:\n" + transcript,
+                        new List<ChatTurn>());
+                    if (brain.Brain != "Local") return (brain.Text, brain.Brain);
+                }
+                catch { /* local summary below */ }
+            }
+            return (local, "Local");
+        }
+        var talked = System.Text.RegularExpressions.Regex.Match(raw,
+            @"^what did we talk about\s+(.+)$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (talked.Success)
+        {
+            string query = talked.Groups[1].Value.Trim().TrimEnd('?');
+            var hits = _memory.SearchChats(query, 6);
+            var facts = _memory.Search(query, 3);
+            if (hits.Count == 0 && facts.Count == 0)
+                return ($"We have not talked about '{query}' in saved chats, Sir.", "Memory");
+            string reply = $"About '{query}', Sir:";
+            if (facts.Count > 0) reply += "\nMemory: " + string.Join("; ", facts.Select(f => f.Fact));
+            if (hits.Count > 0) reply += "\nChats:\n" + string.Join("\n", hits.Select(h =>
+                $"- {h.role}: {(h.text.Length > 110 ? h.text[..110] + "…" : h.text)}"));
+            return (reply, "Memory");
+        }
+
+        // ---- Agents / routines / skills / tasks ----
+        if (t is "list tasks" or "task history" or "show tasks" or "my tasks")
+        {
+            var tasks = _taskStore.List(10);
+            return (tasks.Count == 0 ? "No agent tasks yet, Sir."
+                : "Agent tasks, Sir:\n" + string.Join("\n", tasks.Select(x =>
+                    $"- #{x.id} [{x.status}] {x.title}")), "Agent");
+        }
+        if (t is "cancel task" or "stop task" or "cancel agent")
+        {
+            if (_agentRunning) { _agentCts?.Cancel(); return ("Cancelling task, Sir.", "Agent"); }
+            return ("No task is running, Sir.", "Agent");
+        }
+        if (t is "resume task" or "continue task" or "resume interrupted task")
+        {
+            if (_taskStore.LatestInterrupted() is not { } last)
+                return ("No interrupted task to resume, Sir.", "Agent");
+            string resumed = await RunPlanUiAsync(last.plan, last.id, last.next, last.results);
+            return (resumed, "Agent");
+        }
+        if (t is "list skills" or "skills" or "show skills")
+        {
+            var skills = _skills.List();
+            return ("Skills, Sir:\n" + string.Join("\n", skills.Select(s =>
+                $"- {s.Name} (say '{s.Trigger}'): {s.Description} [{s.Steps.Count} steps]")) +
+                "\nSay 'run skill <name>'. Skill files: " + _skills.Dir, "Agent");
+        }
+        var runSkill = System.Text.RegularExpressions.Regex.Match(raw,
+            @"^(?:run\s+)?skill\s+(.+)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (runSkill.Success)
+        {
+            var skill = _skills.Find(runSkill.Groups[1].Value);
+            if (skill == null) return ($"No skill '{runSkill.Groups[1].Value}', Sir. Say 'list skills'.", "Agent");
+            return (await RunPlanUiAsync(new AgentPlan(skill.Name, skill.Steps, "skill")), "Agent");
+        }
+        if (t is "morning briefing" or "briefing" or "good morning jarvis" or "good morning")
+        {
+            string head = $"Good morning, Sir. {DateTime.Now:dddd h:mm tt}, battery {HologramScene.BatteryText()}.\n";
+            return (head + await RunPlanUiAsync(AgentPlanner.MorningBriefing()), "Agent");
+        }
+        if (t is "system checkup" or "checkup" or "pc checkup" or "health check")
+            return (await RunPlanUiAsync(AgentPlanner.SystemCheckup()), "Agent");
+        if (t is "study helper" or "quiz me" or "study quiz" or "help me study")
+        {
+            string result = await RunPlanUiAsync(AgentPlanner.StudyHelper());
+            var facts = _memory.Search("learning study exam course", 3);
+            string quiz = facts.Count > 0
+                ? $"\nQuiz, Sir: explain in your words — {facts[0].Fact}. Then tell me one example."
+                : "\nQuiz, Sir: tell me what topic you are studying, and say 'remember that I am learning <topic>'.";
+            return (result + quiz, "Agent");
+        }
+        // Skill trigger phrase (e.g. "focus mode")
+        if (_skills.Find(t) is { } byTrigger && byTrigger.Trigger.ToLowerInvariant() == t)
+            return (await RunPlanUiAsync(new AgentPlan(byTrigger.Name, byTrigger.Steps, "skill")), "Agent");
+
+        var agentCmd = System.Text.RegularExpressions.Regex.Match(raw,
+            @"^(?:agent[:\s]+|do task[:\s]+|task[:\s]+)(.+)$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (agentCmd.Success)
+        {
+            string task = agentCmd.Groups[1].Value.Trim();
+            if (!_agentSettings.AgentsEnabled) return ("Agents are off in Settings, Sir.", "Agent");
+            _state = JarvisState.Thinking; ReplyText.Text = "[Agent] Planning, Sir…";
+            var plan = AgentPlanner.LocalPlan(task);
+            if (plan == null)
+            {
+                try { plan = await new BrainRouter().PlanAsync(task); }
+                catch (OperationCanceledException) { return ("Planning cancelled, Sir.", "Agent"); }
+            }
+            if (plan == null)
+                return ($"I could not make a safe plan for '{task}', Sir. Try: agent: system checkup, " +
+                        "agent: find my budget file, agent: open notepad and show earth. " +
+                        "Shell/admin plans are always refused.", "Agent");
+            return (await RunPlanUiAsync(plan), "Agent");
+        }
+
+        // ---- Auto-extract clear personal facts ----
+        if (memOn && _agentSettings.AutoExtract && MemoryExtract.TryExtract(raw) is string extractedFact)
+        {
+            _memory.Remember(extractedFact, source: "auto");
+            return ($"Noted and remembered, Sir: {extractedFact}.", "Memory");
+        }
+        return null;
+    }
+
+    async void SpeakReply(string reply)
+    {
+        if (!_voiceSettings.SpeakReplies || _voiceSettings.Muted) { MaybeRestartWake(); return; }
+        try
+        {
+            _state = JarvisState.Speaking;
+            await _voice.SpeakAsync(reply.Length > 400 ? reply[..400] : reply, _voiceSettings.Speed);
+        }
+        catch (Exception ex)
+        {
+            JarvisCore.Log("voice speak failed: " + ex.Message);
+            ReplyText.Text += "\n[Voice] Piper could not speak: " + ex.Message;
+            if (_state == JarvisState.Speaking) _state = JarvisState.Idle;
+            MaybeRestartWake();
+        }
+    }
+
+    // ---- Voice: mic push-to-talk / toggle, barge-in, wake prototype ----
+    void StartListeningUi(string label)
+    {
+        _wakeArmed = false;
+        _state = JarvisState.Listening;
+        ReplyText.Text = label;
+        _voice.StartListening();
+        if (!_voice.IsListening && _state == JarvisState.Listening) _state = JarvisState.Idle;
+    }
+
+    void OnMic(object sender, RoutedEventArgs e)
+    {
+        if (_voice.IsListening) { _voice.StopListening(send: true); return; }
+        if (_voice.IsSpeaking) _voice.StopSpeaking(); // barge-in
+        StartListeningUi("Listening… click mic again to send, Esc to cancel.");
+    }
+
+    void OnVoiceLevel(float level)
+    {
+        if ((DateTime.Now - _lastLevelUi).TotalMilliseconds < 150) return;
+        _lastLevelUi = DateTime.Now;
+        int bars = (int)Math.Round(level * 10);
+        string meter = new string('█', bars) + new string('░', 10 - bars);
+        DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_state == JarvisState.Listening)
+                ReplyText.Text = $"Listening… {meter}  (click mic / release Space to send, Esc cancel)";
+        });
+    }
+
+    async void OnUtterance(float[] samples)
+    {
+        // v2.7 wake word: "Jarvis" alone -> listen; "Jarvis, open
+        // notepad" -> command in same sentence. Wake word must start
+        // the sentence (false-wake guard).
+        if (_wakeArmed)
+        {
+            _wakeArmed = false;
+            try
+            {
+                var (heard, _) = await _voice.TranscribeAsync(samples);
+                var (wake, command) = WakePolicy.Parse(heard);
+                if (wake && command.Length > 0)
+                {
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        ShowFromTray();
+                        ReplyText.Text = "[Wake] Jarvis, " + command;
+                        SendQuestion(command);
+                    });
+                    return;
+                }
+                if (wake)
+                {
+                    DispatcherQueue.TryEnqueue(() =>
+                    { ShowFromTray(); StartListeningUi("Yes, Sir? Listening…"); });
+                    return;
+                }
+                JarvisCore.Log("wake ignored (no wake word at start)");
+            }
+            catch { /* not wake word; keep waiting */ }
+            MaybeRestartWake();
+            return;
+        }
+        DispatcherQueue.TryEnqueue(async () =>
+        {
+            _state = JarvisState.Thinking;
+            ReplyText.Text = "Heard you, Sir. Transcribing (Whisper, local)…";
+            try
+            {
+                var (text, engine) = await _voice.TranscribeAsync(samples);
+                string q = text.Trim().Trim('"');
+                if (q.Length == 0) { ReplyText.Text = "[Voice] I heard no words, Sir."; _state = JarvisState.Idle; MaybeRestartWake(); return; }
+                AskBox.Text = q;
+                ReplyText.Text = $"[{engine}] {q}";
+                SendQuestion(q);
+            }
+            catch (Exception ex)
+            {
+                ReplyText.Text = "[Voice] Could not transcribe: " + ex.Message;
+                _state = JarvisState.Idle;
+                MaybeRestartWake();
+            }
+        });
+    }
+
+    void StartWake()
+    {
+        if (_voice.IsListening || _voice.IsSpeaking || _state == JarvisState.Thinking) return;
+        _wakeArmed = true;
+        _voice.StartListening(wakeMode: true);
+        if (!_voice.IsListening) _wakeArmed = false;
+    }
+
+    (int batt, bool charging) BatteryNow()
+    {
+        try
+        {
+            return (Windows.System.Power.PowerManager.RemainingChargePercent,
+                Windows.System.Power.PowerManager.BatteryStatus !=
+                    Windows.System.Power.BatteryStatus.Discharging);
+        }
+        catch { return (-1, true); }
+    }
+    void MaybeRestartWake()
+    {
+        var (batt, charging) = BatteryNow();
+        _wakePausedBattery = _voiceSettings.WakeWord && !charging && batt >= 0 && batt < 30;
+        if (WakePolicy.ShouldRun(_voiceSettings.WakeWord, _prod.SafeMode, batt, charging)
+            && !_voice.IsListening && !_voice.IsSpeaking
+            && _state != JarvisState.Thinking && SettingsPanel.Visibility != Visibility.Visible)
+            StartWake();
+    }
+    void UpdateWakeIndicator()
+    {
+        try
+        {
+            var (batt, charging) = BatteryNow();
+            bool should = WakePolicy.ShouldRun(_voiceSettings.WakeWord, _prod.SafeMode, batt, charging);
+            if (should && !_wakeArmed && !_voice.IsListening && !_voice.IsSpeaking
+                && _state != JarvisState.Thinking) MaybeRestartWake();
+            bool listening = _wakeArmed && _voice.IsWakeListening;
+            WakeDot.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(
+                listening ? Windows.UI.Color.FromArgb(255, 53, 224, 101)
+                : _wakePausedBattery ? Windows.UI.Color.FromArgb(255, 255, 176, 32)
+                : Windows.UI.Color.FromArgb(160, 120, 130, 140));
+            WakeLabel.Text = listening ? "Jarvis listening — say 'Jarvis'"
+                : _wakePausedBattery ? "Wake paused (battery under 30%)"
+                : _voiceSettings.WakeWord ? "Wake word on" : "Wake word off";
+            WakeLabel.Foreground = ChatBrush("header");
+        }
+        catch { }
+    }
+
+    void OpenSettings()
+    {
+        _voice.CancelListening(); _wakeArmed = false;
+        var s = BrainSettings.Load();
+        GeminiModelBox.Text = s.GeminiModel;
+        OllamaModelBox.Text = s.OllamaModel;
+        OllamaUrlBox.Text = s.OllamaUrl;
+        KeyBox.Password = "";
+        KeyState.Text = s.HasKey ? "Gemini key: saved •••• (encrypted)" : "Gemini key: not saved yet";
+        _voiceSettings = VoiceSettings.Load();
+        SpeakToggle.IsOn = _voiceSettings.SpeakReplies;
+        MuteToggle.IsOn = _voiceSettings.Muted;
+        WakeToggle.IsOn = _voiceSettings.WakeWord;
+        VoiceState.Text = VoicePaths.StatusText();
+        ToolsToggle.IsOn = ToolSettings.Load().ToolsEnabled;
+        _holoSettings = HologramSettings.Load();
+        AutoRotateToggle.IsOn = _holoSettings.AutoRotate;
+        WebModelsToggle.IsOn = _holoSettings.WebModels;
+        RealisticModeToggle.IsOn = _holoSettings.Mode == "realistic";
+        QualityBox.SelectedIndex = _holoSettings.Quality switch { "Low" => 0, "Medium" => 1, _ => 2 };
+        HoloListText.Text = "Objects: " + string.Join(", ", MeshLibrary.Names) +
+            "\nModels: " + string.Join(", ", _models.List());
+        ApprovalToggle.IsOn = true;
+        _agentSettings = AgentSettings.Load();
+        MemoryToggle.IsOn = _agentSettings.MemoryEnabled;
+        AgentsToggle.IsOn = _agentSettings.AgentsEnabled;
+        AutoExtractToggle.IsOn = _agentSettings.AutoExtract;
+        MemoryState.Text = $"Memories saved: {_memory.Count()}  ·  Skills: " +
+            string.Join(", ", _skills.List().Select(x => x.Name)) +
+            "\nSay: remember that…, what do you remember, morning briefing, agent: <task>";
+        CyberToggle.IsOn = CyberSettings.Load().CyberEnabled;
+        CyberState.Text = "Say: security status, listening ports, scan my pc ports, " +
+            "network map, list plugins. LAN/external scans ask scope approval first; " +
+            "every scope decision is in the audit log below.";
+        AuditText.Text = string.Join("\n", new ToolStore().AuditLast(20));
+        _prod = ProdSettings.Load();
+        BlueThemeToggle.IsOn = JarvisTheme.Blue;
+        FullScreenToggle.IsOn = _isFullScreen;
+        ChatToggle.IsOn = _chatOpen;
+        TrayToggle.IsOn = _prod.MinimizeToTray;
+        WebToggle.IsOn = WebSettings.Load().WebSearchEnabled;
+        AutostartToggle.IsOn = Autostart.IsEnabled();
+        AutoQualityToggle.IsOn = _prod.AutoQuality;
+        SafeModeToggle.IsOn = _prod.SafeMode;
+        ProdState.Text = $"Jarvis New v{AppInfo.Version}. {Autostart.StatusText()}. " +
+            $"Setup {( _prod.FirstRunDone ? "done" : "not done")}. " +
+            "Backup never includes your Gemini key.";
+        SettingsStatus.Text = "";
+        SettingsPanel.Visibility = Visibility.Visible;
+        KeyBox.Focus(FocusState.Programmatic);
+    }
+    void OnCloseSettings(object sender, RoutedEventArgs e)
+    {
+        SettingsPanel.Visibility = Visibility.Collapsed;
+        MaybeRestartWake();
+    }
+    async void OnSaveSettings(object sender, RoutedEventArgs e)
+    {
+        var s = BrainSettings.Load();
+        s.GeminiModel = GeminiModelBox.Text.Trim();
+        s.OllamaModel = OllamaModelBox.Text.Trim();
+        s.OllamaUrl = OllamaUrlBox.Text.Trim().TrimEnd('/');
+        s.Save(KeyBox.Password);
+        KeyBox.Password = "";
+        KeyState.Text = s.HasKey ? "Gemini key: saved •••• (encrypted)" : "Gemini key: not saved yet";
+        _voiceSettings.SpeakReplies = SpeakToggle.IsOn;
+        _voiceSettings.Muted = MuteToggle.IsOn;
+        _voiceSettings.WakeWord = WakeToggle.IsOn;
+        _voiceSettings.Save();
+        var toolSettings = ToolSettings.Load();
+        toolSettings.ToolsEnabled = ToolsToggle.IsOn;
+        toolSettings.Save();
+        _tools = null; // reload settings on next tool call
+        _holoSettings.AutoRotate = AutoRotateToggle.IsOn;
+        _holoSettings.WebModels = WebModelsToggle.IsOn;
+        _holoSettings.Mode = RealisticModeToggle.IsOn ? "realistic" : "hologram";
+        _holo.Mode = RealisticModeToggle.IsOn ? HoloMode.Realistic : HoloMode.Hologram;
+        _holoSettings.Quality = QualityBox.SelectedIndex switch { 0 => "Low", 1 => "Medium", _ => "High" };
+        _holoSettings.Save();
+        _agentSettings.MemoryEnabled = MemoryToggle.IsOn;
+        _agentSettings.AgentsEnabled = AgentsToggle.IsOn;
+        _agentSettings.AutoExtract = AutoExtractToggle.IsOn;
+        _agentSettings.Save();
+        var cyberSettings = CyberSettings.Load();
+        cyberSettings.CyberEnabled = CyberToggle.IsOn;
+        cyberSettings.Save();
+        // M8 production: autostart change needs approval (HKCU Run).
+        if (AutostartToggle.IsOn != Autostart.IsEnabled())
+        {
+            bool want = AutostartToggle.IsOn;
+            if (await ConfirmAsync(want ? "autostart_on" : "autostart_off",
+                    want ? "Start Jarvis New automatically when you sign in to Windows (HKCU Run, this user only, no admin)"
+                         : "Stop Jarvis New starting automatically with Windows",
+                    want ? Autostart.ExePath : "HKCU Run / JarvisNew"))
+                Autostart.Set(want);
+            else
+                AutostartToggle.IsOn = Autostart.IsEnabled(); // denied: revert
+        }
+        SetTheme(BlueThemeToggle.IsOn);
+        if (FullScreenToggle.IsOn != _isFullScreen)
+            ApplyWindowMode(FullScreenToggle.IsOn);
+        if (ChatToggle.IsOn != _chatOpen) SetChatOpen(ChatToggle.IsOn);
+        var webSettings = WebSettings.Load();
+        webSettings.WebSearchEnabled = WebToggle.IsOn; webSettings.Save();
+        _prod.MinimizeToTray = TrayToggle.IsOn;
+        _prod.AutoQuality = AutoQualityToggle.IsOn;
+        _prod.SafeMode = SafeModeToggle.IsOn;
+        _prod.Save();
+        _effectiveQuality = _prod.SafeMode ? "Low" : _holoSettings.Quality;
+        ProdState.Text = $"Jarvis New v{AppInfo.Version}. {Autostart.StatusText()}.";
+        MemoryState.Text = $"Memories saved: {_memory.Count()}";
+        AuditText.Text = string.Join("\n", new ToolStore().AuditLast(20));
+        VoiceState.Text = VoicePaths.StatusText();
+        SettingsStatus.Text = "Saved, Sir.";
+        if (!_voiceSettings.WakeWord) { _voice.CancelListening(); _wakeArmed = false; }
+        else MaybeRestartWake();
+    }
+    async void OnTestBrain(object sender, RoutedEventArgs e)
+    {
+        OnSaveSettings(sender, e);
+        SettingsStatus.Text = "Testing brain…";
+        try
+        {
+            var r = await new BrainRouter().AskAsync("Say only: brain ok", JarvisCore.RecentHistory());
+            SettingsStatus.Text = $"[{r.Brain}] {r.Text}";
+        }
+        catch (Exception ex) { SettingsStatus.Text = "Test failed: " + ex.Message; }
+    }
+    async void OnTestVoice(object sender, RoutedEventArgs e)
+    {
+        OnSaveSettings(sender, e);
+        SettingsStatus.Text = "Testing voice (Piper)…";
+        try
+        {
+            await _voice.SpeakAsync("Jarvis voice online, Sir.", _voiceSettings.Speed);
+            SettingsStatus.Text = "Voice test playing, Sir. " + VoicePaths.StatusText();
+        }
+        catch (Exception ex) { SettingsStatus.Text = "Voice test failed: " + ex.Message; }
+    }
+
+    void OnSend(object sender, RoutedEventArgs e) => Send();
+    void OnAskKey(object sender, KeyRoutedEventArgs e)
+    {
+        bool alt = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
+                    & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+        if (e.Key == VirtualKey.Enter && !alt) Send(); // Alt+Enter = window toggle (grid handler)
+    }
+
+    void OnKeyUp(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key == VirtualKey.Space && _spaceHeld)
+        {
+            _spaceHeld = false;
+            if (_voice.IsListening && !_wakeArmed) _voice.StopListening(send: true);
+            e.Handled = true;
+        }
+    }
+
+    void OnKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        bool ctrl = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
+                     & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+        bool alt = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Menu)
+                    & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+        // v2.4: F11 / Alt+Enter toggles full screen <-> window, anywhere.
+        if (e.Key == VirtualKey.F11 || (alt && e.Key == VirtualKey.Enter))
+        { ToggleWindowMode(); e.Handled = true; return; }
+        if (ctrl && e.Key == VirtualKey.H) { SetChatOpen(!_chatOpen); e.Handled = true; return; }
+        if (e.Key == VirtualKey.F2 || (ctrl && e.Key == VirtualKey.O)) { OpenSettings(); return; }
+        if (ApprovalPanel.Visibility == Visibility.Visible)
+        {
+            if (e.Key == VirtualKey.Escape) { ResolveApproval(false); e.Handled = true; }
+            return;
+        }
+        if (SetupPanel.Visibility == Visibility.Visible)
+        {
+            if (e.Key == VirtualKey.Escape) SetupPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (SettingsPanel.Visibility == Visibility.Visible)
+        {
+            if (e.Key == VirtualKey.Escape) OnCloseSettings(sender, e);
+            else if (e.Key is VirtualKey.PageDown or VirtualKey.PageUp)
+            { ScrollBy(SettingsScroll, e.Key == VirtualKey.PageDown ? -360 : 360); e.Handled = true; }
+            return;
+        }
+        if (_chatOpen && _chatHover && e.Key is VirtualKey.PageDown or VirtualKey.PageUp
+            or VirtualKey.Home or VirtualKey.End)
+        {
+            if (e.Key == VirtualKey.End) ScrollChatToEnd();
+            else if (e.Key == VirtualKey.Home)
+                ChatScroll.ChangeView(null, 0, null, true);
+            else
+                ChatScroll.ChangeView(null, ChatScrollMath.PageOffset(
+                    ChatScroll.VerticalOffset, e.Key == VirtualKey.PageDown,
+                    ChatScroll.ViewportHeight, ChatScroll.ScrollableHeight), null, true);
+            e.Handled = true; return;
+        }
+        // Space hold = push-to-talk (only when not typing a question).
+        if (e.Key == VirtualKey.Space && AskBox.Text.Length == 0 && !_spaceHeld)
+        {
+            _spaceHeld = true;
+            if (_voice.IsSpeaking) _voice.StopSpeaking(); // barge-in
+            if (!_voice.IsListening) StartListeningUi("Listening… release Space to send, Esc to cancel.");
+            e.Handled = true;
+            return;
+        }
+        if (e.Key == VirtualKey.Escape)
+        {
+            if (_voice.IsListening) { _voice.CancelListening(); _wakeArmed = false; _state = JarvisState.Idle; ReplyText.Text = "[Voice] Listening cancelled, Sir."; MaybeRestartWake(); }
+            else if (_voice.IsSpeaking) { _voice.StopSpeaking(); _state = JarvisState.Idle; MaybeRestartWake(); }
+            else if (_agentRunning) { _agentCts?.Cancel(); }
+            else if (_state == JarvisState.Thinking) { _askCts?.Cancel(); _state = JarvisState.Idle; }
+            else if (_isFullScreen)
+            {
+                ApplyWindowMode(false); // Esc 1: exit full screen
+                ReplyText.Text = "[Local] Window mode, Sir. Esc again to close, F11 for full screen.";
+            }
+            else if (_prod.MinimizeToTray) HideToTray(); // Esc hides to tray
+            else { _reallyQuit = true; Close(); }
+            e.Handled = true;
+            return;
+        }
+        if (AskBox.FocusState != FocusState.Unfocused) return;
+        switch (e.Key)
+        {
+            case VirtualKey.Number1: _holo.Clear(); _state = JarvisState.Idle; _morphTarget = 0; break;
+            case VirtualKey.Number2: _state = JarvisState.Listening; break;
+            case VirtualKey.Number3: _state = JarvisState.Thinking; break;
+            case VirtualKey.Number4: _state = JarvisState.Speaking; break;
+            case VirtualKey.Number5: case VirtualKey.R: _holo.Show(MeshLibrary.Build("rocket"), "rocket"); _state = JarvisState.Object; _morphTarget = 1; break;
+            case VirtualKey.C: _holo.Clear(); _state = JarvisState.Idle; _morphTarget = 0; break;
+        }
+        RefreshCards();
+    }
+
+
+    // ---- v2.7 Top5: tray/hotkey, drop file, screen see, holo drag ----
+    void InitTop5()
+    {
+        try
+        {
+            _tray.ToggleRequested += () => DispatcherQueue.TryEnqueue(ToggleShowHide);
+            _tray.ShowRequested += () => DispatcherQueue.TryEnqueue(ShowFromTray);
+            _tray.VoiceRequested += () => DispatcherQueue.TryEnqueue(() =>
+            { ShowFromTray(); OnMic(this, new RoutedEventArgs()); });
+            _tray.QuitRequested += () => DispatcherQueue.TryEnqueue(() =>
+            { _reallyQuit = true; Close(); });
+            _tray.Start();
+            AppWindow.Closing += (sender, args) =>
+            {
+                if (_reallyQuit || !_prod.MinimizeToTray) { _tray.Dispose(); return; }
+                args.Cancel = true; // close X -> tray, Ctrl+Space brings back
+                HideToTray();
+            };
+            // Hologram drag rotate / double-tap reset (centre zone only)
+            SceneGrid.PointerPressed += OnHoloPointerPressed;
+            SceneGrid.PointerMoved += OnHoloPointerMoved;
+            SceneGrid.PointerReleased += (s2, e2) => { _draggingHolo = false; _panningHolo = false; _holo.Dragging = false; };
+            JarvisCore.Log($"top5 init tray={_tray.TrayOk} hotkey={_tray.HotkeyOk}");
+        }
+        catch (Exception ex) { JarvisCore.Log("top5 init FAIL: " + ex.Message); }
+    }
+    void HideToTray()
+    {
+        try { SaveWindowBounds(force: true); AppWindow.Hide(); _hiddenToTray = true;
+              JarvisCore.Log("hidden to tray"); } catch { }
+    }
+    void ShowFromTray()
+    {
+        try
+        {
+            AppWindow.Show(); Activate(); _hiddenToTray = false;
+            AskBox.Focus(FocusState.Programmatic);
+        }
+        catch { }
+    }
+    void ToggleShowHide()
+    {
+        bool minimized = AppWindow.Presenter is Microsoft.UI.Windowing.OverlappedPresenter op
+            && op.State == Microsoft.UI.Windowing.OverlappedPresenterState.Minimized;
+        if (_hiddenToTray || minimized) ShowFromTray();
+        else HideToTray();
+    }
+    // v3.0 toolbar buttons (same actions as voice commands)
+    void OnHoloMode(object sender, RoutedEventArgs e)
+    {
+        _holo.Mode = _holo.Mode == HoloMode.Realistic ? HoloMode.Hologram : HoloMode.Realistic;
+        _holoSettings.Mode = _holo.Mode == HoloMode.Realistic ? "realistic" : "hologram";
+        _holoSettings.Save();
+        ReplyText.Text = $"[Hologram] {_holo.Mode} mode, Sir.";
+        RefreshCards();
+    }
+    void OnHoloView(object sender, RoutedEventArgs e)
+    {
+        if (sender is Button b && b.Tag is string view)
+        { _holo.SetView(view); ReplyText.Text = $"[Hologram] {view} view, Sir."; RefreshCards(); }
+    }
+    void OnHoloWire(object sender, RoutedEventArgs e)
+    { _holo.Wireframe = !_holo.Wireframe;
+      ReplyText.Text = _holo.Wireframe ? "[Hologram] Wireframe, Sir." : "[Hologram] Solid, Sir."; }
+    void OnHoloReset(object sender, RoutedEventArgs e)
+    { _holo.ResetCamera(); ReplyText.Text = "[Hologram] Camera reset, Sir."; RefreshCards(); }
+    void OnHoloInfo(object sender, RoutedEventArgs e)
+    { _holo.InfoVisible = !_holo.InfoVisible; RefreshCards(); }
+    void OnHoloPointerPressed(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    {
+        if (!_holo.Active || SettingsPanel.Visibility == Visibility.Visible) return;
+        var pt = e.GetCurrentPoint(SceneGrid).Position;
+        if (!HoloDragMath.InHoloZone(pt.X, pt.Y)) return;
+        if ((DateTime.Now - _lastTap).TotalMilliseconds < 350)
+        { // double-click reset view
+            _holo.ResetCamera();
+            _draggingHolo = false;
+            ReplyText.Text = "[Hologram] View reset, Sir. Drag to rotate, wheel to zoom.";
+            return;
+        }
+        _lastTap = DateTime.Now;
+        _draggingHolo = true; _dragLast = pt; _holo.SpinPaused = true; _holo.Dragging = true; // v3.2 LOD while dragging
+        // v3.0 right-drag = pan camera
+        _panningHolo = e.GetCurrentPoint(SceneGrid).Properties.IsRightButtonPressed;
+    }
+    void OnHoloPointerMoved(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    {
+        if (!_draggingHolo || !_holo.Active) return;
+        var pt = e.GetCurrentPoint(SceneGrid).Position;
+        if (_panningHolo)
+        {
+            _holo.PanX = Math.Clamp(_holo.PanX + (float)(pt.X - _dragLast.X), -420, 420);
+            _holo.PanY = Math.Clamp(_holo.PanY + (float)(pt.Y - _dragLast.Y), -300, 300);
+        }
+        else
+            (_holo.RotY, _holo.RotX) = HoloDragMath.Drag(
+                _holo.RotY, _holo.RotX, pt.X - _dragLast.X, pt.Y - _dragLast.Y);
+        _dragLast = pt;
+    }
+
+    // Drop / attach: read txt/code/PDF/photo, summarise. Never execute.
+    void OnDragOver(object sender, Microsoft.UI.Xaml.DragEventArgs e)
+    {
+        if (e.DataView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems))
+        { e.AcceptedOperation = Windows.ApplicationModel.DataTransfer.DataPackageOperation.Copy;
+          e.DragUIOverride.Caption = "Jarvis will read this file (never run it)"; }
+    }
+    async void OnDrop(object sender, Microsoft.UI.Xaml.DragEventArgs e)
+    {
+        try
+        {
+            if (!e.DataView.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.StorageItems)) return;
+            var items = await e.DataView.GetStorageItemsAsync();
+            var paths = items.OfType<Windows.Storage.StorageFile>().Select(f => f.Path).Take(3).ToList();
+            if (paths.Count == 0) { SetReply("[Local] Drop a file, Sir, not a folder.", "Drop a file, Sir."); return; }
+            foreach (string path in paths) await HandleFileAsync(path);
+        }
+        catch (Exception ex) { SetReply("[Local] Drop failed, Sir: " + ex.Message, "Drop failed, Sir."); }
+    }
+    async void OnAttach(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var picker = new Windows.Storage.Pickers.FileOpenPicker
+            { SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary };
+            foreach (string ext in new[] { ".txt",".md",".pdf",".png",".jpg",".jpeg",".webp",
+                    ".cs",".py",".js",".json",".csv",".log",".html",".xml" })
+                picker.FileTypeFilter.Add(ext);
+            WinRT.Interop.InitializeWithWindow.Initialize(picker,
+                WinRT.Interop.WindowNative.GetWindowHandle(this));
+            var files = await picker.PickMultipleFilesAsync();
+            foreach (var f in files.Take(3)) await HandleFileAsync(f.Path);
+        }
+        catch (Exception ex) { SetReply("[Local] Attach failed, Sir: " + ex.Message, "Attach failed, Sir."); }
+    }
+    async Task HandleFileAsync(string path)
+    {
+        string name = Path.GetFileName(path);
+        long size = 0; try { size = new FileInfo(path).Length; } catch { }
+        AppendChat("user", $"📎 {name} ({size / 1024} KB)");
+        ShowThinkingBubble();
+        _state = JarvisState.Thinking; ReplyText.Text = $"Reading {name}, Sir…";
+        var read = await FileIngest.ReadAsync(path);
+        string reply;
+        if (!read.Ok)
+        {
+            reply = $"Sir, I could not read {name}: {read.Note}. " +
+                    "Drop txt, code, PDF or photo (max 25 MB). I never run dropped files.";
+        }
+        else if (read.Kind == "image")
+        {
+            string? vision = null;
+            try
+            {
+                byte[] bytes = await File.ReadAllBytesAsync(path);
+                string mime = Path.GetExtension(path).ToLowerInvariant() switch
+                { ".jpg" or ".jpeg" => "image/jpeg", ".webp" => "image/webp",
+                  ".bmp" => "image/bmp", ".gif" => "image/gif", _ => "image/png" };
+                vision = await GeminiVision.DescribeAsync(bytes, mime,
+                    "Describe this image in simple short English. If there is an error " +
+                    "message, explain the error and the fix in simple words.");
+            }
+            catch (Exception ex) { JarvisCore.Log("gemini vision file: " + ex.Message); }
+            if (vision != null) reply = vision;
+            else if (read.Text.Trim().Length > 0)
+            {
+                var (brainReply, _) = await BrainSummariseAsync(
+                    "Explain this text from a photo in simple short English. " +
+                    "If it is an error, explain error + fix:\n" + read.Text);
+                reply = brainReply + "\n\n[OCR text] " + TrimForChat(read.Text, 600);
+            }
+            else reply = "Sir, no text found in this photo by local OCR. " +
+                "Add Gemini key in Settings for full photo understanding.";
+        }
+        else
+        {
+            var (brainReply, _) = await BrainSummariseAsync(
+                $"Summarise this {read.Kind} file '{name}' in simple short English. " +
+                "Main points first. If it contains an error, explain error + fix:\n" + read.Text);
+            reply = brainReply;
+        }
+        JarvisCore.SaveChat("user", "📎 " + name);
+        JarvisCore.SaveChat("jarvis", reply);
+        SetReply("[File] " + reply.Split('\n')[0], reply);
+        _state = JarvisState.Speaking;
+        SpeakReply(reply.Split('\n')[0]);
+    }
+    static string TrimForChat(string s, int n) => s.Length > n ? s[..n] + "…" : s;
+    async Task<(string, string)> BrainSummariseAsync(string prompt)
+    {
+        try
+        {
+            _askCts?.Cancel(); _askCts = new CancellationTokenSource();
+            var (reply, brain) = await JarvisCore.AskViaPipeAsync(
+                prompt, timeoutMs: 60000, ct: _askCts.Token);
+            if (ToolSuggestion.TryParse(reply) == null && reply.Length > 10 &&
+                !reply.Contains("no brain could answer"))
+                return (reply, brain);
+        }
+        catch (Exception ex) { JarvisCore.Log("file brain: " + ex.Message); }
+        // Honest local fallback: first lines of the file itself.
+        string body = prompt.Contains('\n') ? prompt[(prompt.IndexOf('\n') + 1)..] : prompt;
+        return ("Brain could not summarise, Sir. File starts with:\n" +
+                TrimForChat(body.Trim(), 900), "Local");
+    }
+
+    // Screen see: approval EVERY time, hide Jarvis, capture in memory
+    // only, OCR + Gemini vision if key, temp never saved/shared.
+    async Task HandleScreenSeeAsync(string q)
+    {
+        if (!await ConfirmAsync("screen_see",
+                "Take ONE screenshot of your screen now and read it " +
+                "(Jarvis hides first; image stays in memory, never saved or shared" +
+                (BrainSettings.Load().HasKey ? "; sent to Gemini vision" : "; local OCR only") + ")",
+                "Primary screen"))
+        {
+            SetReply("[Local] Screen look cancelled, Sir.", "Screen look cancelled, Sir.");
+            _state = JarvisState.Idle; return;
+        }
+        _state = JarvisState.Thinking; ReplyText.Text = "Looking at your screen, Sir…";
+        bool wasHidden = _hiddenToTray;
+        try
+        {
+            AppWindow.Hide(); _hiddenToTray = true;
+            await Task.Delay(650); // let Jarvis leave the screen
+            using var bmp = ScreenCapture.CaptureBitmap();
+            byte[] png = await FileIngest.EncodePngAsync(bmp);
+            string ocr = await FileIngest.OcrBitmapAsync(bmp);
+            if (!wasHidden) ShowFromTray();
+            string? vision = null;
+            try
+            {
+                vision = await GeminiVision.DescribeAsync(png, "image/png",
+                    "This is the user's PC screen. Answer in simple short English: " +
+                    "what is on the screen? If there is an error message, explain " +
+                    "the error and the fix step by step in simple words. Question: " + q);
+            }
+            catch (Exception ex) { JarvisCore.Log("gemini vision screen: " + ex.Message); }
+            string reply;
+            if (vision != null) reply = vision;
+            else if (ocr.Trim().Length > 0)
+            {
+                var (brainReply, _) = await BrainSummariseAsync(
+                    "Explain this screen text in simple short English. If it is " +
+                    "an error, explain error + fix:\n" + ocr);
+                reply = brainReply + "\n\n[Screen OCR] " + TrimForChat(ocr, 700);
+            }
+            else reply = "Sir, I saw the screen but found no readable text by local OCR. " +
+                "Add Gemini key in Settings for full screen understanding.";
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
+            SetReply("[Screen] " + reply.Split('\n')[0], reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(reply.Split('\n')[0]);
+        }
+        catch (Exception ex)
+        {
+            if (!wasHidden) ShowFromTray();
+            SetReply("[Local] Screen look failed, Sir: " + ex.Message,
+                     "Screen look failed, Sir.");
+            _state = JarvisState.Idle;
+        }
+    }
+
+    // v2.3 theme switch: persist + recolour overlays immediately.
+    void SetTheme(bool blue)
+    {
+        JarvisTheme.Blue = blue;
+        _prod.Theme = blue ? "blue" : "orange";
+        _prod.Save();
+        ApplyOverlayTheme();
+        ApplyChatTheme();
+        JarvisCore.Log("theme=" + JarvisTheme.Name);
+    }
+
+    // v2.6.1 glass overlays (Design 1): Settings/setup/task/approval are
+    // translucent glass like chat panel. Direct per-theme colours (mapper
+    // left dark browns brown + collapsed panels are not in visual tree,
+    // so walk LOGICAL tree). Blue: cyan glass, no brown. Orange: orange glass.
+    void ApplyOverlayTheme()
+    {
+        try
+        {
+            bool bl = JarvisTheme.Blue;
+            Windows.UI.Color C(byte a, byte r, byte g, byte b) => Windows.UI.Color.FromArgb(a, r, g, b);
+            var accent = bl ? C(0xFF,0x2D,0xAF,0xFF) : C(0xFF,0xFF,0x9A,0x3C);
+            var head   = bl ? C(0xFF,0x8A,0xD8,0xFF) : C(0xFF,0xFF,0xC9,0x8A);
+            var text   = bl ? C(0xFF,0xF2,0xFA,0xFF) : C(0xFF,0xFF,0xF6,0xEA);
+            var muted  = bl ? C(0xFF,0xA8,0xD4,0xF2) : C(0xFF,0xF2,0xC8,0xA8);
+            Microsoft.UI.Xaml.Media.SolidColorBrush B(Windows.UI.Color c) =>
+                new Microsoft.UI.Xaml.Media.SolidColorBrush(c);
+            Microsoft.UI.Xaml.Media.LinearGradientBrush GlassGrad()
+            {
+                var g = new Microsoft.UI.Xaml.Media.LinearGradientBrush
+                { StartPoint = new Windows.Foundation.Point(0,0),
+                  EndPoint = new Windows.Foundation.Point(1,1) };
+                g.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop{Offset=0,
+                    Color = bl ? C(0x59,0x1A,0x3E,0x66) : C(0x59,0x66,0x3E,0x1A)});
+                g.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop{Offset=0.45,
+                    Color = bl ? C(0x4D,0x06,0x1A,0x30) : C(0x4D,0x30,0x1A,0x06)});
+                g.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop{Offset=1,
+                    Color = bl ? C(0x73,0x08,0x24,0x42) : C(0x73,0x42,0x24,0x08)});
+                return g;
+            }
+            var inputBg = B(bl ? C(0x40,0x0A,0x2C,0x52) : C(0x40,0x52,0x2C,0x0A));
+            var inputBgHover = B(bl ? C(0x59,0x0E,0x38,0x66) : C(0x59,0x66,0x38,0x0E));
+            var borderSoft = B(bl ? C(0x99,0x2D,0xAF,0xFF) : C(0x99,0xFF,0x9A,0x3C));
+            void Res(FrameworkElement el, params (string, Microsoft.UI.Xaml.Media.Brush)[] items)
+            { foreach (var (k,v) in items) el.Resources[k] = v; }
+
+            IEnumerable<DependencyObject> Kids(DependencyObject el)
+            {
+                switch (el)
+                {
+                    case Panel p: foreach (var c in p.Children) yield return c; break;
+                    case Border b when b.Child != null: yield return b.Child; break;
+                    case ScrollViewer sv when sv.Content is DependencyObject sc: yield return sc; break;
+                    case ContentControl cc when cc.Content is DependencyObject co: yield return co; break;
+                }
+            }
+            void Style(DependencyObject el)
+            {
+                switch (el)
+                {
+                    case TextBlock tb:
+                        tb.Foreground = B(tb.FontSize >= 20 ? head : tb.FontSize >= 16 ? text : muted);
+                        break;
+                    case PasswordBox pb:
+                        pb.Background = inputBg; pb.BorderBrush = borderSoft;
+                        pb.Foreground = B(text);
+                        pb.CornerRadius = new CornerRadius(10);
+                        Res(pb, ("TextControlBackground",inputBg),("TextControlBackgroundPointerOver",inputBgHover),
+                            ("TextControlBackgroundFocused",inputBgHover),("TextControlBorderBrush",borderSoft),
+                            ("TextControlBorderBrushPointerOver",B(accent)),("TextControlBorderBrushFocused",B(accent)),
+                            ("TextControlForeground",B(text)),("TextControlPlaceholderForeground",B(muted)),
+                            ("TextControlHeaderForeground",B(head)));
+                        break;
+                    case TextBox tx:
+                        tx.Background = inputBg; tx.BorderBrush = borderSoft;
+                        tx.Foreground = B(text); tx.PlaceholderForeground = B(muted);
+                        tx.CornerRadius = new CornerRadius(10);
+                        Res(tx, ("TextControlBackground",inputBg),("TextControlBackgroundPointerOver",inputBgHover),
+                            ("TextControlBackgroundFocused",inputBgHover),("TextControlBorderBrush",borderSoft),
+                            ("TextControlBorderBrushPointerOver",B(accent)),("TextControlBorderBrushFocused",B(accent)),
+                            ("TextControlForeground",B(text)),("TextControlPlaceholderForeground",B(muted)),
+                            ("TextControlHeaderForeground",B(head)));
+                        break;
+                    case ToggleSwitch ts:
+                        ts.Foreground = B(text);
+                        Res(ts, ("ToggleSwitchFillOn",B(accent)),("ToggleSwitchFillOnPointerOver",B(accent)),
+                            ("ToggleSwitchFillOnPressed",B(accent)),("ToggleSwitchStrokeOn",B(accent)),
+                            ("ToggleSwitchKnobFillOn",B(C(0xFF,0xFF,0xFF,0xFF))),
+                            ("ToggleSwitchHeaderForeground",B(text)),
+                            ("ToggleSwitchForeground",B(text)));
+                        break;
+                    case ComboBox cb:
+                        cb.Background = inputBg; cb.BorderBrush = borderSoft; cb.Foreground = B(text);
+                        cb.CornerRadius = new CornerRadius(10);
+                        Res(cb, ("ComboBoxBackground",inputBg),("ComboBoxBackgroundPointerOver",inputBgHover),
+                            ("ComboBoxBackgroundFocused",inputBgHover),("ComboBoxBorderBrush",borderSoft),
+                            ("ComboBoxBorderBrushPointerOver",B(accent)),("ComboBoxForeground",B(text)),
+                            ("ComboBoxHeaderForeground",B(head)));
+                        break;
+                    case Button btn:
+                    {
+                        string label = btn.Content as string ?? "";
+                        bool primary = label is "Save" or "Approve" or "Finish setup";
+                        var bg = primary ? B(bl ? C(0x99,0x0E,0x4A,0x8A) : C(0x99,0x8A,0x4A,0x0E))
+                                         : B(C(0x2E,0xFF,0xFF,0xFF));
+                        btn.Background = bg; btn.BorderBrush = B(accent); btn.Foreground = B(text);
+                        btn.CornerRadius = new CornerRadius(10);
+                        Res(btn, ("ButtonBackground",bg),("ButtonBackgroundPointerOver",inputBgHover),
+                            ("ButtonBackgroundPressed",bg),("ButtonBorderBrush",B(accent)),
+                            ("ButtonBorderBrushPointerOver",B(accent)),("ButtonForeground",B(text)),
+                            ("ButtonForegroundPointerOver",B(text)));
+                        break;
+                    }
+                    case ScrollViewer sv:
+                        Res(sv, ("ScrollBarThumbFill",borderSoft),
+                            ("ScrollBarThumbFillPointerOver",B(accent)),
+                            ("ScrollBarTrackFill",B(C(0x14,0xFF,0xFF,0xFF))));
+                        break;
+                }
+                foreach (var k in Kids(el)) Style(k);
+            }
+
+            foreach (var panel in new Grid[]{ SettingsPanel, SetupPanel, TaskPanel, ApprovalPanel })
+            {
+                panel.Background = B(bl ? C(0x40,0x02,0x0A,0x18) : C(0x40,0x18,0x0A,0x02));
+                if (panel.Children.Count > 0 && panel.Children[0] is Border card)
+                {
+                    card.Background = GlassGrad();
+                    card.BorderBrush = B(accent);
+                    card.BorderThickness = new Thickness(1.5);
+                    card.CornerRadius = new CornerRadius(22);
+                    // diagonal shine streak behind content (once)
+                    if (card.Child is not Grid)
+                    {
+                        var content = card.Child; card.Child = null;
+                        var wrap = new Grid();
+                        var streak = new Border { CornerRadius = new CornerRadius(22),
+                            Margin = new Thickness(-36), IsHitTestVisible = false,
+                            BorderBrush = B(C(0x55,0xFF,0xFF,0xFF)), BorderThickness = new Thickness(1) };
+                        var sg = new Microsoft.UI.Xaml.Media.LinearGradientBrush
+                        { StartPoint = new Windows.Foundation.Point(0,0),
+                          EndPoint = new Windows.Foundation.Point(1,1) };
+                        sg.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop{Offset=0,Color=C(0x33,0xFF,0xFF,0xFF)});
+                        sg.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop{Offset=0.35,Color=C(0x10,0xFF,0xFF,0xFF)});
+                        sg.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop{Offset=0.6,Color=C(0x00,0xFF,0xFF,0xFF)});
+                        sg.GradientStops.Add(new Microsoft.UI.Xaml.Media.GradientStop{Offset=1,Color=C(0x14,0xFF,0xFF,0xFF)});
+                        streak.Background = sg;
+                        wrap.Children.Add(streak);
+                        if (content != null) wrap.Children.Add(content);
+                        card.Child = wrap;
+                    }
+                }
+                Style(panel);
+            }
+            JarvisCore.Log("glass overlays theme=" + JarvisTheme.Name);
+        }
+        catch (Exception ex) { JarvisCore.Log("glass overlays FAIL: " + ex.Message); }
+    }
+}

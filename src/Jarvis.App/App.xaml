@@ -1,0 +1,14 @@
+<Application x:Class="Jarvis.App.App" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:controls="using:Microsoft.UI.Xaml.Controls">
+  <Application.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.MergedDictionaries>
+        <!-- Required WinUI control theme resources. Without this, controls
+             like ToggleSwitch/PasswordBox fail XAML parsing at launch
+             (XamlParseException in MainWindow, exe never opens). -->
+        <controls:XamlControlsResources/>
+      </ResourceDictionary.MergedDictionaries>
+      <SolidColorBrush x:Key="JarvisOrange" Color="#FF8A1F"/>
+      <SolidColorBrush x:Key="JarvisAmber" Color="#FFB44D"/>
+    </ResourceDictionary>
+  </Application.Resources>
+</Application>

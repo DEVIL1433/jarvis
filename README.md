@@ -1,65 +1,119 @@
-# Jarvis Hologram
+<div align="center">
 
-A native Windows holographic AI assistant built with **C# / .NET 10 / WinUI 3**.
+# 🔵 JARVIS
 
-Jarvis runs as a floating-glass hologram interface with a blue energy core,
-live agenda / memory / system cards, a glass chat panel, voice control and a
-3D hologram stage. It is a personal desktop assistant, not a web app: no
-browser, Electron, Tauri or WebView.
+### A native Windows holographic AI assistant
+
+Voice · 3D holograms · memory · agents · defensive cyber tools
+
+[![Release](https://img.shields.io/github/v/release/DEVIL1433/jarvis?color=00b7ff&label=release)](https://github.com/DEVIL1433/jarvis/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/DEVIL1433/jarvis/total?color=00b7ff)](https://github.com/DEVIL1433/jarvis/releases)
+[![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-0078d4)](#install)
+[![.NET](https://img.shields.io/badge/.NET-10-512bd4)](#build-from-source)
+[![UI](https://img.shields.io/badge/UI-WinUI%203-00b7ff)](#architecture)
+[![License](https://img.shields.io/badge/license-all%20rights%20reserved-lightgrey)](LICENSE)
+
+### [⬇️ Download Jarvis for Windows](https://github.com/DEVIL1433/jarvis/releases/latest)
+
+*User-scope installer, no admin needed. The installer is unsigned, so Windows SmartScreen may show a warning — choose “More info → Run anyway” only if you downloaded it from this repository.*
 
 ![Jarvis hologram interface](docs/screenshot.png)
 
-> Screenshot placeholder: add `docs/screenshot.png` from a local run. Binary
-> scene assets are not committed to this repository (see
-> [docs/ASSETS.md](docs/ASSETS.md)).
+</div>
 
-## Features
+Jarvis is a **native Windows desktop assistant** — not a web app. There is no
+browser, Electron, Tauri or WebView. It runs as a floating-glass hologram
+interface with a blue energy core, live agenda / memory / system cards, a
+glass chat panel, voice control and an interactive 3D hologram stage.
 
-- **Hologram UI** — blue (default) and orange glass themes, floating
-  Agenda / Memory / System / Clock cards, glass chat panel with bubbles,
-  timestamps and mouse-wheel scroll, window mode with `F11` fullscreen toggle,
-  tray icon and `Ctrl+Space` show/hide from any app.
-- **Brain** — Gemini main with local Ollama (`llama3.2:3b`) backup, local
-  intents first, last-12-turn chat history in SQLite. The Gemini key is
-  pasted by the user in Settings only and stored DPAPI-encrypted on the PC.
-  Questions never run tools; real web search via `search online ...`.
-- **Understanding** — typo-tolerant commands, broken grammar and roman
-  Bengali/Hindi mix (`seting open karo`, `sho me a care`), showing
-  "Understood as: ..." while keeping arguments such as remembered facts and
-  passwords verbatim.
-- **Voice** — wake word ("Jarvis, ..."), push-to-talk, local Whisper speech
-  recognition, Piper text-to-speech replies with barge-in.
-- **3D holograms** — 50 built-in procedural objects plus a web model library:
-  an unknown object is searched on curated free glTF sources, downloaded as a
-  validated `.glb`, shown, and cached in the local library for instant
-  offline use. Premium GLB models for car and normal man/woman, Hologram and
-  Realistic modes, drag rotate / wheel zoom / right-drag pan, front/back/
-  left/right/top/bottom views, wireframe, colour and size commands, model
-  info panel, adaptive LOD for smooth rotation on integrated GPUs.
-- **Windows tools with policy** — app/folder opening, system status, volume,
-  reminders, notes, file search; risky actions need Approve/Deny, shell is
-  blocked, every tool call is audit-logged.
-- **Agents and memory** — `remember that ...`, memory search, chat search,
-  multi-step agents with per-step approval, routines and JSON skills.
-- **Defensive cyber mode** — security status, listening ports, startup
-  programs, WiFi info, scope-gated localhost/LAN checks with approval,
-  hash/password/encode/JWT tools, tutor and quiz. Defensive and authorised
-  use only; no exploit, brute-force or credential-capture features.
-- **Production** — first-run setup, health check, backup export (never
-  including the brain key), autostart toggle (off by default), safe mode,
-  user-scope no-admin installer with uninstaller.
+Say **“Jarvis, show me a car”** and a detailed 3D model builds itself from
+particles above the platform. Ask for something Jarvis does not have, and it
+searches curated free 3D libraries, downloads a validated model, shows it,
+and keeps it in its own library for instant offline use next time.
 
-## Quick commands
+| Sports car — Realistic mode | Normal man — shirt + pant |
+| --- | --- |
+| ![Sports car hologram](docs/car.png) | ![Human hologram](docs/human.png) |
+
+## ✨ Features
+
+| Area | What Jarvis does |
+| --- | --- |
+| **Hologram UI** | Blue (default) and orange glass themes, floating Agenda / Memory / System / Clock cards, glass chat panel with bubbles, timestamps and scroll, window mode with `F11` fullscreen toggle, tray icon, `Ctrl+Space` show/hide from any app |
+| **Brain** | Gemini main with local Ollama (`llama3.2:3b`) backup, local intents first, last-12-turn history in SQLite. Questions never run tools; real web search via `search online …` |
+| **Understanding** | Typo-tolerant commands, broken grammar and roman Bengali/Hindi mix (`seting open karo`, `sho me a care`), showing “Understood as: …” while keeping remembered facts and passwords verbatim |
+| **Voice** | Wake word (“Jarvis, …”), push-to-talk, local Whisper speech recognition, Piper text-to-speech replies with barge-in |
+| **3D holograms** | 50 built-in objects + web model library (unknown object → search → validated `.glb` → show → cache offline). Premium GLB car and normal man/woman, Hologram and Realistic modes, drag rotate / wheel zoom / right-drag pan, front/back/left/right/top/bottom views, wireframe, colour and size commands, model info panel, adaptive LOD for smooth rotation on integrated GPUs |
+| **Windows tools** | App/folder opening, system status, volume, reminders, notes, file search — with an approval policy: risky actions need Approve/Deny, shell is blocked, every tool call is audit-logged |
+| **Agents & memory** | `remember that …`, memory search, chat search, multi-step agents with per-step approval, routines and JSON skills |
+| **Defensive cyber mode** | Security status, listening ports, startup programs, WiFi info, scope-gated localhost/LAN checks with approval, hash/password/encode/JWT tools, tutor and quiz. Defensive and authorised use only |
+| **Files & screen** | Drop a file/photo/PDF to have it explained; “what is on my screen” asks approval every time and never saves the capture |
+| **Production** | First-run setup, health check, backup export (never including the brain key), autostart toggle (off by default), safe mode, user-scope no-admin installer with uninstaller |
+
+## 🚀 Install
+
+1. Download **`JarvisNew-Setup-v3.4.0.exe`** from the
+   [latest release](https://github.com/DEVIL1433/jarvis/releases/latest).
+2. Run it — it installs for your user only, no admin password needed.
+3. Open **Jarvis New** from the Desktop shortcut.
+4. Optional: open `settings` in Jarvis and paste your own free Gemini API
+   key for the smartest brain. Without a key, the local Ollama model answers
+   if Ollama is installed. **Never paste API keys anywhere except the
+   Jarvis Settings screen.**
+
+Requirements: Windows 10/11 x64. Voice models are bundled in the installer,
+so speech works offline after install.
+
+## 🗣️ Quick commands
 
 ```text
-show me a car            realistic mode        rotate 360
-show a human look like   show a woman          front view
-search online cyber news remember that ...     morning briefing
-security status          list objects          model info
-settings                 theme orange          core
+Jarvis, show me a car        realistic mode        rotate 360
+show a human look like       show a woman          front view
+search online cyber news     remember that ...     morning briefing
+security status              list objects          model info
+settings                     theme orange          core
 ```
 
-## Build
+Spelling mistakes are fine — Jarvis works out what you meant.
+
+## 🏗️ Architecture
+
+```text
+Voice / text ──► Understanding (fuzzy, roman Bengali, intent routing)
+                      │
+        ┌─────────────┼──────────────────┐
+        ▼             ▼                  ▼
+   Brain          Tool policy        3D engine
+   Gemini main    L0 read            procedural meshes
+   Ollama backup  L1 safe            web GLB library (validated, cached)
+   local intents  L2 approve/deny    PBR-style shading, adaptive LOD
+                  L3 blocked         Hologram / Realistic modes
+        │             │                  │
+        └─────────────┴──────────────────┘
+                      ▼
+        WinUI 3 glass UI · SQLite memory · audit log
+```
+
+- **Language / UI:** C# / .NET 10 / WinUI 3 + XAML
+- **Rendering:** Win2D GPU canvas with a custom 3D pipeline (smooth normals,
+  metallic/roughness-style shading, embedded glTF textures, skinning)
+- **Models:** GLB / glTF, downloaded only from an https allowlist, size and
+  triangle capped, external references refused, licence recorded
+- **Voice:** local Whisper (speech-to-text) + Piper (text-to-speech)
+- **Storage:** SQLite for chats, memory, reminders, tasks and audit log
+- **IPC:** Named Pipes between the UI and the core process — no local web server
+
+Source layout:
+
+```text
+src/Jarvis.App/     the application (UI, brain, voice, tools, 3D, cyber)
+src/Jarvis.Core/    shared contracts
+installer/          user-scope GUI installer source
+scripts/            build, voice setup and asset-generation scripts
+docs/               screenshots and asset notes
+```
+
+## 🔨 Build from source
 
 Requirements: Windows 10/11 x64 and the **.NET 10 SDK**.
 
@@ -69,39 +123,54 @@ dotnet publish src\Jarvis.App\Jarvis.App.csproj -c Release -r win-x64 --self-con
 
 Notes:
 
-- Scene/icon binary assets (`src/Jarvis.App/Assets/*.png`, `*.ttf`,
-  `jarvis.ico`) are generated locally and are not in this repo; see
-  [docs/ASSETS.md](docs/ASSETS.md) and the scripts in `scripts/`.
-- Voice models (Whisper `ggml-base.en`, Piper voice) are downloaded by
-  `scripts/setup-voice.ps1`, not committed.
+- Binary scene/icon assets are generated locally and are not committed;
+  see [docs/ASSETS.md](docs/ASSETS.md) and the scripts in `scripts/`.
+- Voice models are downloaded by `scripts/setup-voice.ps1`, not committed.
 - Downloaded 3D models are cached at runtime under
   `%LOCALAPPDATA%\JarvisNew\models\library` with source/licence metadata.
 - `scripts/build.ps1` is the maintainer's full build + installer script;
   review its paths before running it on another machine.
-- The installer source is in `installer/JarvisNewSetup.cs` (user-scope, no
-  admin, unsigned — SmartScreen warning expected).
 
-## Privacy and safety
+## 🔒 Privacy and safety
 
 - No API keys, chat history, memory, agenda or personal data are in this
   repository. Runtime data stays in `%LOCALAPPDATA%\JarvisNew` on the PC.
-- The Gemini key is entered in the app Settings only, never in chat or code.
+- The Gemini key is entered in the app Settings only and stored
+  DPAPI-encrypted on the PC — never in chat, code or backups.
 - File/screen reading asks approval, dropped files are never executed, and
   sensitive replies (passwords, JWTs) are never saved, spoken or exported.
 - Cyber features are defensive/authorised only, with explicit scope
-  approval for any network check beyond localhost.
+  approval for any network check beyond localhost. There are no exploit,
+  brute-force or credential-capture features.
+- See [SECURITY.md](SECURITY.md) for reporting security issues.
 
-## Third-party components and licences
+## 🗺️ Roadmap
 
-- Microsoft Windows App SDK, Win2D, Microsoft.Data.Sqlite — Microsoft licences.
-- NAudio, Whisper.net, SixLabors.ImageSharp — see their project licences.
-- Whisper model: OpenAI Whisper (MIT), via whisper.cpp ggml conversion.
-- Piper voice: rhasspy/piper, `en_GB-northern_english_male-medium`.
-- 3D models downloaded at runtime keep their own licences (for example
-  Khronos glTF Sample Assets CC0/CC-BY, three.js examples); the licence and
-  source are stored next to each cached model and shown in the app.
-- Orbitron and Rajdhani fonts are SIL Open Font License fonts, generated
-  into the local Assets folder, not committed here.
+- [ ] Weather / news / calendar morning briefing with real data
+- [ ] Bengali voice replies
+- [ ] Phone control
+- [ ] Code helper with copy/run-safe actions
+- [ ] Study mode (networking lessons + quiz)
+- [ ] More premium 3D models in the library
+- [ ] Signed installer
 
-This project's own code is published for viewing and personal use; no
-open-source licence is granted yet unless a `LICENSE` file is added.
+## 🤝 Contributing
+
+Bug reports and ideas are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+Please never include API keys, chat history or personal data in an issue.
+
+## 📄 License
+
+All rights reserved — published for viewing and personal use. See
+[LICENSE](LICENSE). Third-party components keep their own licences
+(Microsoft Windows App SDK / Win2D / Microsoft.Data.Sqlite, NAudio,
+Whisper.net, SixLabors.ImageSharp, OpenAI Whisper MIT, rhasspy/piper, and
+runtime-downloaded 3D models such as Khronos glTF Sample Assets CC0/CC-BY
+and three.js examples, whose source and licence are stored next to each
+cached model).
+
+<div align="center">
+
+Made with 💙 by [DEVIL1433](https://github.com/DEVIL1433)
+
+</div>

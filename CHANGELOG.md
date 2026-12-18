@@ -1,0 +1,97 @@
+# Changelog
+
+All notable changes to Jarvis are documented here.
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [3.4.0] - 2026-12-18
+
+### Added
+- Normal man / woman hologram models (shirt + pant) with athletic variants.
+- Professional application icon on Desktop, taskbar, tray and installer.
+
+### Changed
+- Human commands no longer show the old low-quality placeholder model.
+
+## [3.2.0] - 2026-12-18
+
+### Changed
+- Adaptive level-of-detail rendering: the premium car rotates at 60+ FPS
+  on integrated GPUs and refines to full quality when still.
+
+## [3.1.2] - 2026-12-18
+
+### Changed
+- `car` and brand commands now load a real detailed GLB sports car instead
+  of the procedural model.
+
+## [3.0.0] - 2026-12-18
+
+### Added
+- Professional 3D engine upgrade: detailed models, PBR-style materials,
+  embedded glTF textures, Hologram / Realistic modes, camera views,
+  pan/zoom/reset, voice scene commands and a model info panel.
+
+## [2.8.0] - 2026-12-18
+
+### Added
+- Web model library: unknown objects are searched on curated free glTF
+  sources, downloaded as validated `.glb` files, shown as holograms and
+  cached in the local library for instant offline use.
+
+## [2.7.1] - 2026-12-18
+
+### Fixed
+- Hologram commands understand the object anywhere in the sentence
+  (`show a car lock like`, a single word like `car`).
+
+## [2.7.0] - 2026-12-18
+
+### Added
+- Wake word, tray icon + `Ctrl+Space`, drop file/photo/PDF reading,
+  screen-see with approval, hologram library grown to 50 objects with
+  drag rotate and scroll zoom.
+
+## [2.6.3] - 2026-12-18
+
+### Fixed
+- Chat panel mouse-wheel / touchpad scrolling.
+
+## [2.6.2] - 2026-12-17
+
+### Added
+- Typo-tolerant understanding for every command, including roman
+  Bengali/Hindi mix, with “Understood as: …” replies.
+
+## [2.6.1] - 2026-12-17
+
+### Changed
+- Settings and all overlays redesigned as blue glass panels.
+
+## [2.6.0] - 2026-12-17
+
+### Added
+- Real web search (`search online …`); questions never run tools.
+
+## [2.5.2] - 2026-12-17
+
+### Added
+- Glass chat panel with bubbles, timestamps and scroll.
+
+## [2.4.0] - 2026-12-17
+
+### Added
+- Window mode with `F11` fullscreen toggle; remembers mode and size.
+
+## [2.3.2] - 2026-12-17
+
+### Changed
+- Full blue theme with the blue energy core as the default design
+  (`theme orange` switches back).
+
+## [2.2.0] - 2026-12-17
+
+### Added
+- Production release: first-run setup, health check, backup export,
+  autostart toggle, safe mode and the user-scope installer.
+- All 8 milestones complete: foundation, brain, voice, Windows tools,
+  hologram 3D, agents/memory, defensive cyber mode, production.

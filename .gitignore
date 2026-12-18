@@ -34,7 +34,6 @@ captures/
 src/Jarvis.App/Assets/*.png
 src/Jarvis.App/Assets/*.ttf
 src/Jarvis.App/Assets/*.ico
-docs/screenshot.png
 
 # Sync metadata
 *.muse-github-snapshot-sync.json

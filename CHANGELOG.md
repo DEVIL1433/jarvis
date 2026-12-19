@@ -3,6 +3,13 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.4.0] - 2026-12-19
+
+### Added
+- First-time brain setup wizard: paste Gemini key, or local brain auto setup, or offline only. Existing ready brain skips it.
+- Local auto setup: detects Ollama, downloads official Ollama installer after approval, silent per-user install (no admin), starts it, pulls `llama3.2:3b` (or `llama3.2:1b` on low RAM) with progress %, verifies a real answer.
+- Settings Brain setup button + live brain status; `brain setup` command.
+
 ## [4.3.0] - 2026-12-19
 
 ### Added

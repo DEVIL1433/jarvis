@@ -1049,11 +1049,56 @@ public sealed partial class MainWindow : Window
     }
 
     // ---- Milestone 8: production commands ----
-    void OpenSetup()
+    async void OpenSetup()
     {
         SetupText.Text = HealthCheck.SetupStateText();
-        SetupStatus.Text = "";
+        SetupStatus.Text = "Checking brain…";
+        SetupProgress.Visibility = Visibility.Collapsed;
         SetupPanel.Visibility = Visibility.Visible;
+        try {
+            var st = await BrainSetup.StatusAsync();
+            SetupStatus.Text = st.Text + (st.Ready
+                ? " You can finish setup." :
+                " Gemini = smart cloud. Local = private, downloads Ollama + model once.");
+        } catch { SetupStatus.Text = "Brain check failed; offline answers still work."; }
+    }
+    void OnBrainSetup(object sender, RoutedEventArgs e)
+    { SettingsPanel.Visibility = Visibility.Collapsed; OpenSetup(); }
+    async void OnSetupGemini(object sender, RoutedEventArgs e)
+    {
+        if (SetupKeyBox.Password.Trim().Length < 10)
+        { SetupStatus.Text = "Paste Gemini key first, Sir."; return; }
+        var s = BrainSettings.Load(); s.Save(SetupKeyBox.Password);
+        SetupKeyBox.Password = "";
+        BrainSetupState.Load().Save("gemini", s.GeminiModel);
+        SetupStatus.Text = "Testing Gemini…";
+        try {
+            var r = await new BrainRouter().AskAsync("Say only: brain ok", JarvisCore.RecentHistory());
+            SetupStatus.Text = $"[{r.Brain}] {r.Text} — brain ready, Finish setup.";
+        } catch (Exception ex) { SetupStatus.Text = "Key saved, test failed: " + ex.Message; }
+    }
+    async void OnSetupLocalBrain(object sender, RoutedEventArgs e)
+    {
+        var st = await BrainSetup.StatusAsync();
+        if (!await ConfirmAsync("brain_local_setup",
+            $"Download official Ollama if missing, install for this user (no admin), download local model {st.Model} (about 1-2 GB), start and verify",
+            "ollama.com + local model")) { SetupStatus.Text = "Local setup cancelled, Sir."; return; }
+        SetupProgress.Visibility = Visibility.Visible; SetupProgress.Value = 0;
+        try {
+            string msg = await BrainSetup.SetupLocalAsync(pr => {
+                DispatcherQueue.TryEnqueue(() => {
+                    SetupProgress.Value = pr.Percent;
+                    SetupStatus.Text = $"{pr.Percent}% {pr.Text}"; });
+            });
+            SetupStatus.Text = msg + " Finish setup, Sir.";
+        } catch (Exception ex) {
+            SetupStatus.Text = "Local setup stopped: " + ex.Message;
+        }
+    }
+    void OnSetupOffline(object sender, RoutedEventArgs e)
+    {
+        BrainSetupState.Load().Save("offline", "");
+        SetupStatus.Text = "Offline only, Sir. Built-in answers work; Brain setup anytime in Settings.";
     }
     void OnOpenSetup(object sender, RoutedEventArgs e)
     {
@@ -1134,7 +1179,7 @@ public sealed partial class MainWindow : Window
         if (t is "window status" or "screen mode" or "display mode")
             return ($"Jarvis is in {(_isFullScreen ? "full screen" : "window")} mode, Sir. " +
                     "F11 or Alt+Enter toggles; choice is remembered.", "Local");
-        if (t is "setup" or "setup wizard" or "first run" or "first run setup" or "open setup")
+        if (t is "setup" or "setup wizard" or "first run" or "first run setup" or "open setup" or "brain setup" or "setup brain" or "local brain setup")
         { OpenSetup(); return ("Setup wizard open, Sir.", "Local"); }
         if (t is "version" or "about" or "about jarvis" or "what version" or
             "jarvis version" or "your version")
@@ -1695,6 +1740,9 @@ public sealed partial class MainWindow : Window
         OllamaUrlBox.Text = s.OllamaUrl;
         KeyBox.Password = "";
         KeyState.Text = s.HasKey ? "Gemini key: saved •••• (encrypted)" : "Gemini key: not saved yet";
+        BrainSetupStateText.Text = "Brain setup: checking…";
+        _ = BrainSetup.StatusAsync().ContinueWith(task => DispatcherQueue.TryEnqueue(() =>
+            BrainSetupStateText.Text = "Brain setup: " + (task.IsCompletedSuccessfully ? task.Result.Text : "check failed")));
         _voiceSettings = VoiceSettings.Load();
         SpeakToggle.IsOn = _voiceSettings.SpeakReplies;
         MuteToggle.IsOn = _voiceSettings.Muted;

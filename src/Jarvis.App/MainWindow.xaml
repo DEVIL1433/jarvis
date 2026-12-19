@@ -172,6 +172,8 @@
             <TextBox x:Name="GeminiModelBox" Header="Gemini model"/>
             <TextBox x:Name="OllamaModelBox" Header="Ollama model (backup)"/>
             <TextBox x:Name="OllamaUrlBox" Header="Ollama URL"/>
+            <TextBlock x:Name="BrainSetupStateText" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <Button Content="Brain setup (Gemini key or local Ollama auto)" Click="OnBrainSetup"/>
             <TextBlock Text="🎙 VOICE" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <TextBlock x:Name="VoiceState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
             <ToggleSwitch x:Name="SpeakToggle" Header="Speak replies (Piper, local)"/>
@@ -262,6 +264,14 @@
           <StackPanel Spacing="14">
             <TextBlock Text="⚙ JARVIS NEW SETUP" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <TextBlock x:Name="SetupText" FontSize="17" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <TextBlock Text="🧠 Choose your brain" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <PasswordBox x:Name="SetupKeyBox" Header="Option 1: paste Gemini API key (smart cloud brain, stored encrypted)"/>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+              <Button Content="Use Gemini key" Click="OnSetupGemini"/>
+              <Button Content="Local brain auto setup" Click="OnSetupLocalBrain"/>
+              <Button Content="Offline only" Click="OnSetupOffline"/>
+            </StackPanel>
+            <ProgressBar x:Name="SetupProgress" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed"/>
             <StackPanel Orientation="Horizontal" Spacing="10">
               <Button Content="Test voice" Click="OnSetupTestVoice"/>
               <Button Content="Open settings" Click="OnSetupOpenSettings"/>

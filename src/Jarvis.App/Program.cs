@@ -906,8 +906,10 @@ public static class Program
                 Check("assistant9-v42", a9fails.Count == 0, string.Join(",", a9fails));
                 var rfails = Reasoning.SelfTest();
                 Check("reasoning-v43", rfails.Count == 0, string.Join(",", rfails));
-                Check("prod-version-about", AppInfo.Version == "4.3.0.0" &&
-                    AppInfo.AboutText().Contains("4.3.0.0"));
+                var bfails = BrainSetup.SelfTest();
+                Check("brainsetup-v44", bfails.Count == 0, string.Join(",", bfails));
+                Check("prod-version-about", AppInfo.Version == "4.4.0.0" &&
+                    AppInfo.AboutText().Contains("4.4.0.0"));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;

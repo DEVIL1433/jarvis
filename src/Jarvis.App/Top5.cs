@@ -9,8 +9,8 @@ namespace Jarvis.App;
 
 // v2.7 Top 5: wake-word policy, tray + Ctrl+Space hotkey + single
 // instance, drop file/photo/PDF reading, screen-see (approval + OCR /
-// Gemini vision), hologram drag math. Everything local except optional
-// Gemini vision when dynamo saved a key. Dropped files are READ ONLY,
+// AI provider vision), hologram drag math. Everything local except
+// optional provider vision when dynamo saved a key. Dropped files are READ ONLY,
 // never executed.
 
 public static class WakePolicy
@@ -242,49 +242,15 @@ public static class FileIngest
     }
 }
 
-// Gemini vision (only if dynamo saved a key in Settings; image goes to
-// Google then — caller must have approval for screen shots).
+// Vision via selected AI provider (v4.5 AiVision): only when dynamo
+// saved a key for a vision-capable provider/model; image goes to that
+// provider then — caller must have approval for screen shots. Returns
+// null when unsupported/no key (caller uses OCR + honest note).
 public static class GeminiVision
 {
-    static readonly HttpClient Http = new();
-    public static async Task<string?> DescribeAsync(byte[] imageBytes, string mime,
-        string prompt, CancellationToken ct = default)
-    {
-        var s = BrainSettings.Load();
-        string? key = s.LoadKey();
-        if (key == null) return null;
-        var body = new
-        {
-            contents = new[]
-            {
-                new { parts = new object[]
-                {
-                    new { text = prompt },
-                    new { inline_data = new { mime_type = mime,
-                        data = Convert.ToBase64String(imageBytes) } }
-                } }
-            },
-            generationConfig = new { maxOutputTokens = 700, temperature = 0.4 }
-        };
-        using var req = new HttpRequestMessage(HttpMethod.Post,
-            $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(s.GeminiModel)}:generateContent");
-        req.Headers.Add("x-goog-api-key", key);
-        req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(45));
-        using var resp = await Http.SendAsync(req, timeout.Token);
-        string json = await resp.Content.ReadAsStringAsync(timeout.Token);
-        if (!resp.IsSuccessStatusCode) throw new InvalidOperationException($"Gemini vision HTTP {(int)resp.StatusCode}");
-        using var doc = JsonDocument.Parse(json);
-        var sb = new StringBuilder();
-        if (doc.RootElement.TryGetProperty("candidates", out var c) && c.GetArrayLength() > 0 &&
-            c[0].TryGetProperty("content", out var content) &&
-            content.TryGetProperty("parts", out var parts))
-            foreach (var p in parts.EnumerateArray())
-                if (p.TryGetProperty("text", out var t)) sb.Append(t.GetString());
-        string text = sb.ToString().Trim();
-        return text.Length == 0 ? null : text;
-    }
+    public static Task<string?> DescribeAsync(byte[] imageBytes, string mime,
+        string prompt, CancellationToken ct = default) =>
+        AiVision.DescribeAsync(imageBytes, mime, prompt, null, null, ct);
 }
 
 // Screen capture in-memory only (never saved/shared by screen-see).

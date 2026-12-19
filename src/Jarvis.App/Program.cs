@@ -141,7 +141,7 @@ public static class Program
                 .AskAsync("what is xss attack ?", new List<ChatTurn>()).GetAwaiter().GetResult();
             Check("offline-xss-no-brain-needed",
                 rXss.Brain == "Offline" && rXss.Text.Contains("cross-site scripting") &&
-                rXss.Text.Contains("Defence") && rXss.Text.Contains("Gemini key in Settings") &&
+                rXss.Text.Contains("Defence") && rXss.Text.Contains("AI key in Settings") &&
                 ensureCalls == 0 && webCalls == 0, rXss.Text);
             string[] offlineTopics =
             {
@@ -191,7 +191,7 @@ public static class Program
                 rWeb.Brain == "Web" && rWeb.Text.Contains("searched online") &&
                 rWeb.Text.Contains("Monsoon rain brings") &&
                 rWeb.Text.Contains("https://example.com/monsoon") &&
-                rWeb.Text.Contains("Gemini key in Settings") &&
+                rWeb.Text.Contains("AI key in Settings") &&
                 !rWeb.Text.Contains("down (test)"), rWeb.Text);
             // Everything down -> short fix-it guide, never raw error/dead end.
             var r2 = new BrainRouter(ts2, fail, new FakeProvider("Ollama", null), ensureDown, webEmpty)
@@ -871,6 +871,8 @@ public static class Program
                 File.WriteAllText(Path.Combine(dataDir, "jarvis.db"), "fake-db");
                 File.WriteAllText(Path.Combine(dataDir, "brain-settings.json"), "{}");
                 File.WriteAllText(Path.Combine(dataDir, "brain-key.dpapi"), "SECRET-DUMMY");
+                File.WriteAllText(Path.Combine(dataDir, "brain-key-openai.dpapi"), "SECRET-DUMMY-2");
+                File.WriteAllText(Path.Combine(dataDir, "brain-key-claude.dpapi"), "SECRET-DUMMY-3");
                 File.WriteAllText(Path.Combine(dataDir, "skills", "focus-mode.json"), "{}");
                 File.WriteAllText(Path.Combine(dataDir, "plugins", "security-checkup.json"), "{}");
                 File.WriteAllBytes(Path.Combine(dataDir, "models", "sample-heart.glb"), new byte[10]);
@@ -908,8 +910,10 @@ public static class Program
                 Check("reasoning-v43", rfails.Count == 0, string.Join(",", rfails));
                 var bfails = BrainSetup.SelfTest();
                 Check("brainsetup-v44", bfails.Count == 0, string.Join(",", bfails));
-                Check("prod-version-about", AppInfo.Version == "4.4.0.0" &&
-                    AppInfo.AboutText().Contains("4.4.0.0"));
+                var pfails = ProvidersSelfTest.Run();
+                Check("providers-v45-all-keys", pfails.Count == 0, string.Join(",", pfails));
+                Check("prod-version-about", AppInfo.Version == "4.5.0.0" &&
+                    AppInfo.AboutText().Contains("4.5.0.0"));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;
@@ -1205,7 +1209,7 @@ public static class Program
                             RouteKind.Capability &&
                         Fuzzy.Levenshtein("setting", "settings") == 1);
                     var bs = BrainSettings.Load();
-                    lines.Add($"BRAIN geminiKeySaved={bs.HasKey} geminiModel={bs.GeminiModel} ollamaModel={bs.OllamaModel}");
+                    lines.Add($"BRAIN provider={bs.Provider} keySaved={bs.HasKey} keysSaved={string.Join(",", bs.SavedProviderIds())} model={bs.ModelFor(bs.Provider)} ollamaModel={bs.OllamaModel}");
                 }
                     for (int i = 1; i <= 55; i++)
                         ChatStore.Add(i % 2 == 1 ? "user" : "jarvis",

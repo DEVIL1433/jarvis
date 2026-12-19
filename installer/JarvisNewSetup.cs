@@ -1,8 +1,8 @@
-// Jarvis New Setup v4.4.0.0 — GUI installer + uninstaller (same source).
+// Jarvis New Setup v4.5.0.0 — GUI installer + uninstaller (same source).
 // Clean Dark Pro style, orange accent. User-scope only, NO admin:
 // installs to %LOCALAPPDATA%\JarvisNew, Desktop + Start Menu shortcuts,
 // HKCU uninstall registry entry. Upgrade keeps all user data (database,
-// settings, Gemini key, voice, models, skills, plugins) because data
+// settings, AI provider keys, voice, models, skills, plugins) because data
 // files are never in the payload. Fresh moves data to a backup folder
 // inside the install dir first. Unsigned: Windows SmartScreen will warn.
 //
@@ -30,14 +30,14 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Jarvis New Setup")]
 [assembly: AssemblyProduct("Jarvis New")]
-[assembly: AssemblyVersion("4.4.0.0")]
-[assembly: AssemblyFileVersion("4.4.0.0")]
+[assembly: AssemblyVersion("4.5.0.0")]
+[assembly: AssemblyFileVersion("4.5.0.0")]
 
 namespace JarvisNewSetup
 {
     static class Program
     {
-        public const string Version = "4.4.0.0";
+        public const string Version = "4.5.0.0";
         public const string Magic = "JARVISNWPAYLOAD1"; // 16 bytes
         public static readonly Color Bg = Color.FromArgb(17, 17, 19);
         public static readonly Color Panel = Color.FromArgb(28, 28, 32);
@@ -167,6 +167,10 @@ namespace JarvisNewSetup
         static readonly string[] DataItems =
         {
             "jarvis.db", "brain-settings.json", "brain-key.dpapi",
+            "brain-key-openai.dpapi", "brain-key-claude.dpapi",
+            "brain-key-groq.dpapi", "brain-key-openrouter.dpapi",
+            "brain-key-deepseek.dpapi", "brain-key-mistral.dpapi",
+            "brain-key-custom.dpapi", "brain-setup.json",
             "voice-settings.json", "tool-settings.json", "hologram-settings.json",
             "agent-settings.json", "cyber-settings.json", "production-settings.json",
             "skills", "plugins", "models", "captures"

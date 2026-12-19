@@ -23,7 +23,7 @@ public sealed class V42Settings
     public bool McpEnabled { get; set; } = true;
     public bool SelfLearning { get; set; } = false; // opt-in only
     public bool DictationEnabled { get; set; } = true;
-    public string BrainMode { get; set; } = "Auto"; // Auto|Gemini|Ollama|Offline
+    public string BrainMode { get; set; } = "Auto"; // Auto|Cloud|Ollama|Offline (legacy Gemini=Cloud)
     public bool AnswerCache { get; set; } = true;
     public bool Streaming { get; set; } = true;
     public string ReasoningMode { get; set; } = "Auto"; // Auto|Hard|Fast
@@ -1138,15 +1138,16 @@ public static class BrainSpeed
             Regex.IsMatch(t, @"\b(compare|analyse|analyze|research|design|architecture|debug|optimise|optimize|plan|strategy|explain in detail|write code|fix code|essay|report)\b") ||
             t.Count(c => c == '?') > 1;
     }
-    public static string Route(string q, V42Settings settings, bool hasGeminiKey)
+    // Returns "Gemini" as the legacy name for the selected cloud provider.
+    public static string Route(string q, V42Settings settings, bool hasCloudKey)
     {
         string mode = settings.BrainMode.Trim().ToLowerInvariant();
         if (mode == "offline") return "Offline";
         if (mode == "ollama") return "Ollama";
-        if (mode == "gemini") return hasGeminiKey ? "Gemini" : "Ollama";
+        if (mode is "gemini" or "cloud") return hasCloudKey ? "Gemini" : "Ollama";
         // Auto: simple -> local Ollama/offline first (fast, private),
-        // complex -> Gemini when a key exists.
-        if (IsComplex(q) && hasGeminiKey) return "Gemini";
+        // complex -> selected cloud provider when a key exists.
+        if (IsComplex(q) && hasCloudKey) return "Gemini";
         return "Ollama";
     }
     static string CachePath(string? dir) =>
@@ -1325,14 +1326,16 @@ public static class Assistant9
             var brain = BrainSettings.Load();
             string route = BrainSpeed.Route("explain in detail", settings, brain.HasKey);
             return ("Brain",
-                $"Brain mode: {settings.BrainMode}, Sir. Gemini model: {brain.GeminiModel} " +
-                $"({(brain.HasKey ? "key saved" : "no key")}). Ollama model: {brain.OllamaModel}. " +
-                $"Complex questions route to {route}; simple questions stay local/offline first. " +
+                $"Brain mode: {settings.BrainMode}, Sir. Provider: {brain.Selected.Display}, " +
+                $"model {brain.ModelFor(brain.Provider)} ({(brain.HasKey ? "key saved" : "no key")}). " +
+                $"Keys saved: {(brain.SavedProviderIds().Count == 0 ? "none" : string.Join(", ", brain.SavedProviderIds()))}. " +
+                $"Ollama model: {brain.OllamaModel}. {AiVision.CapabilityText(brain)}. " +
+                $"Complex questions route to {(route == "Gemini" ? brain.Selected.Display : route)}; simple stay local/offline first. " +
                 $"Answer cache {(settings.AnswerCache ? "ON" : "OFF")}, streaming {(settings.Streaming ? "ON" : "OFF")}. " +
-                "Say 'brain mode auto/gemini/ollama/offline', 'set ollama model llama3.1:8b', " +
-                "'set gemini model gemini-2.5-flash', 'clear answer cache'.");
+                "Say 'brain mode auto/cloud/ollama/offline', 'set provider openai', 'set model gpt-4o-mini', " +
+                "'set ollama model llama3.1:8b', 'clear answer cache'. Keys only in Settings, never chat.");
         }
-        var modeM = Regex.Match(low, @"^brain mode (auto|gemini|ollama|offline)$");
+        var modeM = Regex.Match(low, @"^brain mode (auto|cloud|gemini|ollama|offline)$");
         if (modeM.Success)
         {
             settings.BrainMode = char.ToUpperInvariant(modeM.Groups[1].Value[0]) +
@@ -1356,6 +1359,28 @@ public static class Assistant9
             brain.GeminiModel = geminiModelM.Groups[1].Value;
             brain.Save(null);
             return ("Brain", $"Gemini model set to {brain.GeminiModel}, Sir.");
+        }
+        var provM = Regex.Match(low,
+            @"^set provider (gemini|openai|claude|groq|openrouter|deepseek|mistral|custom)$");
+        if (provM.Success)
+        {
+            var brain = BrainSettings.Load();
+            brain.Provider = provM.Groups[1].Value;
+            brain.Save(null);
+            return ("Brain",
+                $"Provider set to {brain.Selected.Display}, model {brain.ModelFor(brain.Provider)}, Sir. " +
+                (brain.HasKey ? "Key already saved for it."
+                              : "No key saved for it yet — paste in Settings only, never chat. " +
+                                "Ollama/offline fallback meanwhile."));
+        }
+        var modelM = Regex.Match(t, @"(?i)^set model\s+(\S+)$");
+        if (modelM.Success)
+        {
+            var brain = BrainSettings.Load();
+            brain.SetModel(brain.Provider, modelM.Groups[1].Value);
+            brain.Save(null);
+            return ("Brain",
+                $"{brain.Selected.Display} model set to {brain.ModelFor(brain.Provider)}, Sir.");
         }
         if (low is "clear answer cache" or "clear cache")
         {

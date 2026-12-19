@@ -10,17 +10,18 @@ namespace Jarvis.App;
 
 // Milestone 8 — production polish: first-run setup state, autostart
 // (HKCU Run, user only, default OFF, approval-gated in UI), backup/export
-// (never includes brain-key.dpapi), crash log + safe mode, health check,
+// (never includes brain-key*.dpapi), crash log + safe mode, health check,
 // version/about, local-file update check (honest: no update server),
 // auto quality by FPS/battery, log rotation. Design/features unchanged.
 
 public static class AppInfo
 {
-    public const string Version = "4.4.0.0";
-    public const string VersionShort = "4.4.0";
+    public const string Version = "4.5.0.0";
+    public const string VersionShort = "4.5.0";
     public static string AboutText() =>
         $"Jarvis New v{Version}, Sir. Native Windows hologram assistant: " +
-        "Gemini main + Ollama backup brain, local Whisper/Piper voice, " +
+        "AI brain (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) " +
+        "+ Ollama backup, local Whisper/Piper voice, " +
         "Windows tools with approval policy, 3D hologram objects, " +
         "agents + long-term memory, defensive cyber mode. " +
         "Data folder: " + JarvisCore.DataDir + ". " +
@@ -284,9 +285,16 @@ public static class QualityPolicy
 
 public static class BackupService
 {
-    // Files/folders that go into a backup. brain-key.dpapi is NEVER included.
+    // Files/folders that go into a backup. Provider keys
+    // (brain-key.dpapi, brain-key-<provider>.dpapi) are NEVER included.
     public static readonly string[] ForbiddenNames =
         { "brain-key.dpapi", "jarvis.log", "crash.log", "selftest.log" };
+    public static bool IsForbiddenName(string name) =>
+        ForbiddenNames.Contains(name, StringComparer.OrdinalIgnoreCase) ||
+        (name.StartsWith("brain-key", StringComparison.OrdinalIgnoreCase) &&
+         name.EndsWith(".dpapi", StringComparison.OrdinalIgnoreCase)) ||
+        (name.StartsWith("secret-", StringComparison.OrdinalIgnoreCase) &&
+         name.EndsWith(".dpapi", StringComparison.OrdinalIgnoreCase));
 
     public static string CreateBackup(string? dataDir = null, string? destFolder = null)
     {
@@ -304,8 +312,7 @@ public static class BackupService
         {
             void AddFile(string fullPath, string entry)
             {
-                if (ForbiddenNames.Contains(Path.GetFileName(fullPath),
-                        StringComparer.OrdinalIgnoreCase)) return;
+                if (IsForbiddenName(Path.GetFileName(fullPath))) return;
                 if (!File.Exists(fullPath)) return;
                 zip.CreateEntryFromFile(fullPath, entry.Replace('\\', '/'),
                     CompressionLevel.Optimal);
@@ -345,7 +352,7 @@ public static class BackupService
                 w.WriteLine($"Jarvis New backup v{AppInfo.Version}");
                 w.WriteLine($"Created: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
                 w.WriteLine("Contains: database, settings, skills, plugins, models list.");
-                w.WriteLine("NOT included (by design): brain-key.dpapi (Gemini key), " +
+                w.WriteLine("NOT included (by design): brain-key*.dpapi (AI provider keys), " +
                             "voice models, hologram model files, logs.");
                 w.WriteLine("Files:");
                 foreach (string e in included) w.WriteLine("- " + e);
@@ -366,7 +373,7 @@ public static class BackupService
         "2. Keep a copy of the current jarvis.db first.\n" +
         "3. Unzip the backup and copy jarvis.db, *-settings.json, skills\\ " +
         "and plugins\\ into " + JarvisCore.DataDir + ".\n" +
-        "4. Gemini key is not in any backup: paste it again in Settings if needed.\n" +
+        "4. AI provider keys are not in any backup: paste again in Settings if needed.\n" +
         "5. Open Jarvis New and say 'health check'.";
 }
 
@@ -446,9 +453,10 @@ public static class HealthCheck
             ? $"- Database: OK, {chats} chats, {memories} memories"
             : "- Database: WARN, jarvis.db missing (created on first chat)");
         var brain = BrainSettings.Load(data);
-        sb.AppendLine($"- Brain: Gemini {brain.GeminiModel} " +
-            $"(key {(brain.HasKey ? "saved, encrypted" : "not saved — Ollama/local only")}), " +
-            $"Ollama backup {brain.OllamaModel}");
+        sb.AppendLine($"- Brain: {brain.Selected.Display} {brain.ModelFor(brain.Provider)} " +
+            $"(key {(brain.HasKey ? "saved, encrypted" : "not saved — Ollama/local only")}; " +
+            $"keys saved: {(brain.SavedProviderIds().Count == 0 ? "none" : string.Join(",", brain.SavedProviderIds()))}), " +
+            $"Ollama backup {brain.OllamaModel}. {AiVision.CapabilityText(brain)}");
         bool whisper = File.Exists(Path.Combine(data, "voice", "ggml-base.en.bin"));
         bool piper = File.Exists(Path.Combine(data, "voice", "piper", "piper.exe"));
         sb.AppendLine($"- Voice: Whisper {(whisper ? "ready" : "WARN model missing")}, " +
@@ -490,8 +498,8 @@ public static class HealthCheck
             "(allow microphone in Windows Settings > Privacy if 0)\n" +
             $"- Voice listen (Whisper local): {(whisper ? "ready" : "model missing")}\n" +
             $"- Voice speak (Piper local): {(piper ? "ready" : "missing")}\n" +
-            $"- Brain key (Gemini, optional): {(brain.HasKey ? "saved" : "not saved — Ollama/local works without it")}\n" +
-            "- Paste a Gemini key only in Settings, never in chat.\n" +
+            $"- Brain key ({brain.Selected.Display}, optional): {(brain.HasKey ? "saved" : "not saved — Ollama/local works without it")}\n" +
+            "- Pick provider (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) and paste its key only here/Settings, never in chat.\n" +
             "Buttons: Test voice, Open settings, Finish setup.";
     }
 }

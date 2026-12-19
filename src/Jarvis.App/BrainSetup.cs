@@ -5,14 +5,16 @@ using System.Text.Json;
 
 namespace Jarvis.App;
 
-// v4.4.0 first-time brain setup. Fresh users choose Gemini key paste OR
+// First-time brain setup (v4.4, providers v4.5). Fresh users choose any
+// AI provider key paste (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/
+// Mistral/custom) OR
 // local brain auto setup: detect Ollama, download official installer only
 // after approval in UI, silent per-user install, start, pull model with
 // progress, verify a real answer. Existing ready brain skips wizard.
-public sealed record BrainSetupStatus(bool GeminiReady, bool OllamaInstalled,
+public sealed record BrainSetupStatus(bool CloudReady, bool OllamaInstalled,
     bool OllamaRunning, bool ModelReady, string Model, string Text)
 {
-    public bool Ready => GeminiReady || ModelReady;
+    public bool Ready => CloudReady || ModelReady;
 }
 public sealed record BrainSetupProgress(string Stage, int Percent, string Text);
 
@@ -89,10 +91,15 @@ public static class BrainSetup
         var (up, models) = await new OllamaProvider(s).HealthAsync(ct);
         bool modelReady = up && models.Split(',').Select(m => m.Trim())
             .Any(m => m.Equals(model, StringComparison.OrdinalIgnoreCase));
-        string text = s.HasKey ? "Brain ready: Gemini key saved."
+        string text = s.HasKey
+            ? $"Brain ready: {s.Selected.Display} key saved, model {s.ModelFor(s.Provider)}."
+            : s.HasAnyCloudKey
+            ? "Brain: key saved for " + string.Join(", ", s.SavedProviderIds()
+                  .Select(id => AiProviders.ById(id).Display)) +
+              $", but selected {s.Selected.Display} has no key. Pick it in Settings."
             : modelReady ? $"Brain ready: local {model}."
             : installed ? $"Ollama installed. Local model {model} not ready yet."
-            : "Brain not set up yet. Choose Gemini key or local brain.";
+            : "Brain not set up yet. Choose an AI provider key or local brain.";
         return new BrainSetupStatus(s.HasKey, installed, up, modelReady, model, text);
     }
 

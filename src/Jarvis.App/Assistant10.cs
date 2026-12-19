@@ -148,8 +148,8 @@ public static class SmartBrain
         foreach (var g in facts.GroupBy(f => f.Category).OrderBy(g => g.Key))
             sb.AppendLine($"- {g.Key}: " + string.Join("; ", g.Take(8).Select(f => f.Fact)));
         sb.AppendLine(brain.HasKey
-            ? "- Brain: Gemini key saved (main), Ollama backup."
-            : "- Brain: Gemini key NOT saved yet — Ollama answers. Paste key in Settings only, never chat.");
+            ? $"- Brain: {brain.Selected.Display} key saved (main, {brain.ModelFor(brain.Provider)}), Ollama backup."
+            : $"- Brain: {brain.Selected.Display} key NOT saved yet — Ollama answers. Pick provider + paste key in Settings only, never chat.");
         sb.AppendLine($"- Memories: {facts.Count}, chats saved: {JarvisCore.ChatStats().count}.");
         return sb.ToString().Trim();
     }
@@ -302,7 +302,7 @@ public static class Briefing
         sb.AppendLine($"Battery: {HologramScene.BatteryText()}.");
         try { sb.AppendLine($"Security: {CyberTools.SecurityStatus().Score}/100."); } catch { }
         var brain = BrainSettings.Load();
-        if (!brain.HasKey) sb.AppendLine("Brain note: Gemini key not saved — Ollama answering. Settings e key paste koro, chat e na.");
+        if (!brain.HasKey) sb.AppendLine($"Brain note: {brain.Selected.Display} key not saved — Ollama answering. Settings e provider pick kore key paste koro, chat e na.");
         return sb.ToString().Trim();
     }
 }
@@ -1042,7 +1042,7 @@ public static class Assistant10
                             "Safe code only, no file delete/network/shell. Request: " + t;
             var (reply, brain) = await brainAsk(prompt);
             if (CodeHelper.ExtractCode(reply) == null && brain == "Local")
-                reply += "\n\n```python\nprint('Hello, Sir')\n```\n(Brain offline, simple example dilam. Gemini key Settings e dile real code likhbo.)";
+                reply += "\n\n```python\nprint('Hello, Sir')\n```\n(Brain offline, simple example dilam. AI key Settings e dile real code likhbo.)";
             return ("Code", reply + "\n\nCopy button chat bubble e ache. 'save code <name>.py' / 'run code' bolo (Approve lagbe).");
         }
         if (low.StartsWith("save code"))

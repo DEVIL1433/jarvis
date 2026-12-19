@@ -40,7 +40,7 @@ and keeps it in its own library for instant offline use next time.
 | Area | What Jarvis does |
 | --- | --- |
 | **Hologram UI** | Blue (default) and orange glass themes, floating Agenda / Memory / System / Clock cards, glass chat panel with bubbles, timestamps and scroll, window mode with `F11` fullscreen toggle, tray icon, `Ctrl+Space` show/hide from any app |
-| **Brain** | Gemini main with local Ollama (`llama3.2:3b`) backup, local intents first, last-12-turn history in SQLite. Questions never run tools; real web search via `search online …` |
+| **Brain** | All AI keys: pick **Gemini, OpenAI, Claude (Anthropic), Groq, OpenRouter, DeepSeek, Mistral** or any **custom OpenAI-compatible** endpoint in Settings/first-run wizard — per-provider encrypted (DPAPI) key + model, custom base URL, Test brain, delete key, real token streaming, vision only on supported provider/model. Local Ollama (`llama3.2:3b`) + offline knowledge fallback, local intents first, last-12-turn history in SQLite. Questions never run tools; real web search via `search online …` |
 | **Understanding** | Typo-tolerant commands, broken grammar and roman Bengali/Hindi mix (`seting open karo`, `sho me a care`), showing “Understood as: …” while keeping remembered facts and passwords verbatim |
 | **Voice** | Wake word (“Jarvis, …”), push-to-talk, local Whisper speech recognition, Piper text-to-speech replies with barge-in |
 | **3D holograms** | 50 built-in objects + web model library (unknown object → search → validated `.glb` → show → cache offline). Premium GLB car and normal man/woman, Hologram and Realistic modes, drag rotate / wheel zoom / right-drag pan, front/back/left/right/top/bottom views, wireframe, colour and size commands, model info panel, adaptive LOD for smooth rotation on integrated GPUs |
@@ -48,18 +48,20 @@ and keeps it in its own library for instant offline use next time.
 | **Agents & memory** | `remember that …`, memory search, chat search, multi-step agents with per-step approval, routines and JSON skills |
 | **Defensive cyber mode** | Security status, listening ports, startup programs, WiFi info, scope-gated localhost/LAN checks with approval, hash/password/encode/JWT tools, tutor and quiz. Defensive and authorised use only |
 | **Files & screen** | Drop a file/photo/PDF to have it explained; “what is on my screen” asks approval every time and never saves the capture |
-| **Production** | First-run setup, health check, backup export (never including the brain key), autostart toggle (off by default), safe mode, user-scope no-admin installer with uninstaller |
+| **Production** | First-run setup, health check, backup export (never including AI provider keys), autostart toggle (off by default), safe mode, user-scope no-admin installer with uninstaller |
 
 ## 🚀 Install
 
-1. Download **`JarvisNew-Setup-v4.4.0.exe`** from the
+1. Download **`JarvisNew-Setup-v4.5.0.exe`** from the
    [latest release](https://github.com/DEVIL1433/jarvis/releases/latest).
 2. Run it — it installs for your user only, no admin password needed.
 3. Open **Jarvis New** from the Desktop shortcut.
-4. Optional: open `settings` in Jarvis and paste your own free Gemini API
-   key for the smartest brain. Without a key, the local Ollama model answers
-   if Ollama is installed. **Never paste API keys anywhere except the
-   Jarvis Settings screen.**
+4. First-run wizard (or `settings` anytime): pick your AI provider —
+   Gemini, OpenAI, Claude, Groq, OpenRouter, DeepSeek, Mistral, or a custom
+   OpenAI-compatible base URL + model — and paste its API key. Or choose
+   local brain auto setup (Ollama) / offline only. Keys are stored encrypted
+   (DPAPI) per provider on your PC, never in backups or logs. **Never paste
+   API keys anywhere except the Jarvis Settings/wizard screen.**
 
 Requirements: Windows 10/11 x64. Voice models are bundled in the installer,
 so speech works offline after install.

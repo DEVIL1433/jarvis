@@ -164,16 +164,24 @@
                 HorizontalAlignment="Center" VerticalAlignment="Center">
           <ScrollViewer x:Name="SettingsScroll" MaxHeight="920" VerticalScrollBarVisibility="Visible" VerticalScrollMode="Enabled"><StackPanel Spacing="12">
             <TextBlock Text="⚙ JARVIS SETTINGS" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
-            <TextBlock Text="Brain: Gemini main, Ollama local backup. Paste Gemini key here only — never in chat. Key is stored encrypted (DPAPI) on this PC."
+            <TextBlock Text="Brain: pick your AI provider (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom), Ollama local backup. Paste key here only — never in chat. Keys stored encrypted (DPAPI) per provider on this PC."
                        FontSize="16" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
             <TextBlock Text="🧠 BRAIN" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
-            <TextBlock x:Name="KeyState" FontSize="15" Foreground="#A8D4F2"/>
-            <PasswordBox x:Name="KeyBox" Header="Gemini API key" PlaceholderText="Paste key (leave blank to keep saved key)"/>
-            <TextBox x:Name="GeminiModelBox" Header="Gemini model"/>
+            <ComboBox x:Name="ProviderBox" Header="AI provider (main brain)" SelectionChanged="OnProviderChanged">
+              <ComboBoxItem Content="Gemini"/><ComboBoxItem Content="OpenAI"/>
+              <ComboBoxItem Content="Claude (Anthropic)"/><ComboBoxItem Content="Groq"/>
+              <ComboBoxItem Content="OpenRouter"/><ComboBoxItem Content="DeepSeek"/>
+              <ComboBoxItem Content="Mistral"/><ComboBoxItem Content="Custom (OpenAI-compatible)"/>
+            </ComboBox>
+            <TextBlock x:Name="KeyState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <PasswordBox x:Name="KeyBox" Header="API key" PlaceholderText="Paste key (leave blank to keep saved key)"/>
+            <TextBox x:Name="GeminiModelBox" Header="Model"/>
+            <TextBox x:Name="CustomBaseUrlBox" Header="Custom base URL (https, e.g. https://api.example.com/v1)" Visibility="Collapsed"/>
+            <Button Content="Delete saved key for selected provider" Click="OnDeleteProviderKey"/>
             <TextBox x:Name="OllamaModelBox" Header="Ollama model (backup)"/>
             <TextBox x:Name="OllamaUrlBox" Header="Ollama URL"/>
             <TextBlock x:Name="BrainSetupStateText" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
-            <Button Content="Brain setup (Gemini key or local Ollama auto)" Click="OnBrainSetup"/>
+            <Button Content="Brain setup (AI provider key or local Ollama auto)" Click="OnBrainSetup"/>
             <TextBlock Text="🎙 VOICE" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <TextBlock x:Name="VoiceState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
             <ToggleSwitch x:Name="SpeakToggle" Header="Speak replies (Piper, local)"/>
@@ -220,11 +228,11 @@
             <TextBox x:Name="McpConfigBox" Header="MCP servers JSON (samples: time + filesystem Documents read-only; shell commands refused)" AcceptsReturn="True" TextWrapping="Wrap" Height="150"/>
             <ToggleSwitch x:Name="LearningToggle" Header="Self-learning opt-in (topic counts only, never passwords/keys/full sentences)"/>
             <ToggleSwitch x:Name="DictationToggle" Header="Dictation anywhere Ctrl+Shift+D (Whisper local, Approve before paste)"/>
-            <ComboBox x:Name="BrainModeBox" Header="Brain mode (Auto = simple local, complex Gemini)">
-              <ComboBoxItem Content="Auto"/><ComboBoxItem Content="Gemini"/><ComboBoxItem Content="Ollama"/><ComboBoxItem Content="Offline"/>
+            <ComboBox x:Name="BrainModeBox" Header="Brain mode (Auto = simple local, complex cloud provider)">
+              <ComboBoxItem Content="Auto"/><ComboBoxItem Content="Cloud"/><ComboBoxItem Content="Ollama"/><ComboBoxItem Content="Offline"/>
             </ComboBox>
             <ToggleSwitch x:Name="CacheToggle" Header="Answer cache (safe questions only, never secrets/today/news)"/>
-            <ToggleSwitch x:Name="StreamingToggle" Header="Streaming replies (Gemini/Ollama token stream)"/>
+            <ToggleSwitch x:Name="StreamingToggle" Header="Streaming replies (cloud/Ollama token stream)"/>
             <ComboBox x:Name="ReasoningModeBox" Header="Reasoning mode (Auto = hard questions planned + self-checked)">
               <ComboBoxItem Content="Auto"/><ComboBoxItem Content="Hard"/><ComboBoxItem Content="Fast"/>
             </ComboBox>
@@ -265,9 +273,17 @@
             <TextBlock Text="⚙ JARVIS NEW SETUP" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <TextBlock x:Name="SetupText" FontSize="17" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
             <TextBlock Text="🧠 Choose your brain" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
-            <PasswordBox x:Name="SetupKeyBox" Header="Option 1: paste Gemini API key (smart cloud brain, stored encrypted)"/>
+            <ComboBox x:Name="SetupProviderBox" Header="Option 1: choose AI provider" SelectionChanged="OnSetupProviderChanged">
+              <ComboBoxItem Content="Gemini"/><ComboBoxItem Content="OpenAI"/>
+              <ComboBoxItem Content="Claude (Anthropic)"/><ComboBoxItem Content="Groq"/>
+              <ComboBoxItem Content="OpenRouter"/><ComboBoxItem Content="DeepSeek"/>
+              <ComboBoxItem Content="Mistral"/><ComboBoxItem Content="Custom (OpenAI-compatible)"/>
+            </ComboBox>
+            <PasswordBox x:Name="SetupKeyBox" Header="Paste API key (smart cloud brain, stored encrypted)"/>
+            <TextBox x:Name="SetupModelBox" Header="Model"/>
+            <TextBox x:Name="SetupCustomUrlBox" Header="Custom base URL (https, e.g. https://api.example.com/v1)" Visibility="Collapsed"/>
             <StackPanel Orientation="Horizontal" Spacing="10">
-              <Button Content="Use Gemini key" Click="OnSetupGemini"/>
+              <Button Content="Use AI key" Click="OnSetupProvider"/>
               <Button Content="Local brain auto setup" Click="OnSetupLocalBrain"/>
               <Button Content="Offline only" Click="OnSetupOffline"/>
             </StackPanel>

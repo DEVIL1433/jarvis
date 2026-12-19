@@ -53,6 +53,69 @@ public sealed partial class MainWindow : Window
     bool _draggingHolo; bool _panningHolo; Windows.Foundation.Point _dragLast; DateTime _lastTap = DateTime.MinValue;
     // v4.2 dictation anywhere state
     bool _dictating;
+    // v4.5 provider picker: per-provider model text kept while switching;
+    // key box is cleared on switch so a key never lands on wrong provider.
+    readonly Dictionary<string, string> _uiModels = new();
+    string _uiProvider = "gemini";
+    bool _loadingProviderUi;
+    static int ProviderIndex(string id) =>
+        Math.Max(0, Array.FindIndex(AiProviders.All, x => x.Id == id));
+    static string ProviderIdAt(int index) =>
+        AiProviders.All[Math.Clamp(index, 0, AiProviders.All.Length - 1)].Id;
+    string KeyStateText(BrainSettings bs)
+    {
+        var def = AiProviders.ById(_uiProvider);
+        string saved = bs.SavedProviderIds().Count == 0 ? "none"
+            : string.Join(", ", bs.SavedProviderIds()
+                .Select(id => AiProviders.ById(id).Display));
+        return $"{def.Display} key: {(bs.HasKeyFor(def.Id) ? "saved •••• (encrypted)" : "not saved yet")}" +
+               $"  ·  keys saved: {saved}  ·  {AiVision.CapabilityText(
+                   new BrainSettings(bs.Dir) { Provider = def.Id, Models = bs.Models })}";
+    }
+    void RefreshProviderUi(BrainSettings bs)
+    {
+        var def = AiProviders.ById(_uiProvider);
+        GeminiModelBox.Header = $"{def.Display} model";
+        GeminiModelBox.Text = _uiModels.TryGetValue(def.Id, out string? m)
+            ? m : bs.ModelFor(def.Id);
+        KeyBox.Header = $"{def.Display} API key ({def.KeyHint})";
+        KeyBox.Password = "";
+        CustomBaseUrlBox.Visibility = def.Id == "custom"
+            ? Visibility.Visible : Visibility.Collapsed;
+        KeyState.Text = KeyStateText(bs);
+    }
+    void OnProviderChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingProviderUi || ProviderBox.SelectedIndex < 0) return;
+        _uiModels[_uiProvider] = GeminiModelBox.Text.Trim();
+        _uiProvider = ProviderIdAt(ProviderBox.SelectedIndex);
+        RefreshProviderUi(BrainSettings.Load());
+    }
+    void OnDeleteProviderKey(object sender, RoutedEventArgs e)
+    {
+        var bs = BrainSettings.Load();
+        bs.DeleteKeyFor(_uiProvider);
+        KeyBox.Password = "";
+        KeyState.Text = KeyStateText(bs);
+        SettingsStatus.Text =
+            $"{AiProviders.ById(_uiProvider).Display} key deleted, Sir. " +
+            "Other provider keys untouched.";
+    }
+    void OnSetupProviderChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_loadingProviderUi || SetupProviderBox.SelectedIndex < 0) return;
+        var bs = BrainSettings.Load();
+        string id = ProviderIdAt(SetupProviderBox.SelectedIndex);
+        var def = AiProviders.ById(id);
+        SetupModelBox.Header = $"{def.Display} model";
+        SetupModelBox.Text = bs.ModelFor(id);
+        SetupKeyBox.Header =
+            $"Paste {def.Display} API key ({def.KeyHint}, stored encrypted)";
+        SetupKeyBox.Password = "";
+        SetupCustomUrlBox.Visibility = id == "custom"
+            ? Visibility.Visible : Visibility.Collapsed;
+        if (id == "custom") SetupCustomUrlBox.Text = bs.CustomBaseUrl;
+    }
     IntPtr _dictationTarget;
     string _dictationTargetTitle = "";
 
@@ -1051,6 +1114,11 @@ public sealed partial class MainWindow : Window
     // ---- Milestone 8: production commands ----
     async void OpenSetup()
     {
+        var bs0 = BrainSettings.Load();
+        _loadingProviderUi = true;
+        SetupProviderBox.SelectedIndex = ProviderIndex(bs0.Provider);
+        _loadingProviderUi = false;
+        OnSetupProviderChanged(this, null!);
         SetupText.Text = HealthCheck.SetupStateText();
         SetupStatus.Text = "Checking brain…";
         SetupProgress.Visibility = Visibility.Collapsed;
@@ -1059,22 +1127,38 @@ public sealed partial class MainWindow : Window
             var st = await BrainSetup.StatusAsync();
             SetupStatus.Text = st.Text + (st.Ready
                 ? " You can finish setup." :
-                " Gemini = smart cloud. Local = private, downloads Ollama + model once.");
+                " AI provider = smart cloud. Local = private, downloads Ollama + model once.");
         } catch { SetupStatus.Text = "Brain check failed; offline answers still work."; }
     }
     void OnBrainSetup(object sender, RoutedEventArgs e)
     { SettingsPanel.Visibility = Visibility.Collapsed; OpenSetup(); }
-    async void OnSetupGemini(object sender, RoutedEventArgs e)
+    async void OnSetupProvider(object sender, RoutedEventArgs e)
     {
-        if (SetupKeyBox.Password.Trim().Length < 10)
-        { SetupStatus.Text = "Paste Gemini key first, Sir."; return; }
-        var s = BrainSettings.Load(); s.Save(SetupKeyBox.Password);
+        string id = ProviderIdAt(Math.Max(0, SetupProviderBox.SelectedIndex));
+        var def = AiProviders.ById(id);
+        if (SetupKeyBox.Password.Trim().Length < 8)
+        { SetupStatus.Text = $"Paste {def.Display} key first, Sir."; return; }
+        if (id == "custom")
+        {
+            var (ok, _, error) =
+                AiProviders.ValidateCustomBaseUrl(SetupCustomUrlBox.Text);
+            if (!ok) { SetupStatus.Text = error; return; }
+            if (SetupModelBox.Text.Trim().Length == 0)
+            { SetupStatus.Text = "Type custom model name first, Sir."; return; }
+        }
+        var s = BrainSettings.Load();
+        s.Provider = id;
+        s.SetModel(id, SetupModelBox.Text);
+        if (id == "custom")
+            s.CustomBaseUrl =
+                AiProviders.ValidateCustomBaseUrl(SetupCustomUrlBox.Text).url;
+        s.Save(SetupKeyBox.Password);
         SetupKeyBox.Password = "";
-        BrainSetupState.Load().Save("gemini", s.GeminiModel);
-        SetupStatus.Text = "Testing Gemini…";
+        BrainSetupState.Load().Save(id, s.ModelFor(id));
+        SetupStatus.Text = $"Testing {def.Display}…";
         try {
-            var r = await new BrainRouter().AskAsync("Say only: brain ok", JarvisCore.RecentHistory());
-            SetupStatus.Text = $"[{r.Brain}] {r.Text} — brain ready, Finish setup.";
+            var r = await new BrainRouter().TestSelectedAsync();
+            SetupStatus.Text = $"[{r.Brain}] {r.Text} Finish setup, Sir.";
         } catch (Exception ex) { SetupStatus.Text = "Key saved, test failed: " + ex.Message; }
     }
     async void OnSetupLocalBrain(object sender, RoutedEventArgs e)
@@ -1131,7 +1215,7 @@ public sealed partial class MainWindow : Window
         string folder = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JarvisNotes");
         if (!await ConfirmAsync("backup_jarvis",
-                "Create backup zip (database/settings/skills/plugins/models list; Gemini key NOT included)",
+                "Create backup zip (database/settings/skills/plugins/models list; AI provider keys NOT included)",
                 folder))
         { SettingsStatus.Text = "Backup cancelled, Sir."; return; }
         try { SettingsStatus.Text = "Backup saved, Sir: " + BackupService.CreateBackup(); }
@@ -1191,7 +1275,7 @@ public sealed partial class MainWindow : Window
             string folder = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "JarvisNotes");
             if (!await ConfirmAsync("backup_jarvis",
-                    "Create backup zip (database/settings/skills/plugins/models list; Gemini key NOT included)",
+                    "Create backup zip (database/settings/skills/plugins/models list; AI provider keys NOT included)",
                     folder))
                 return ("Backup cancelled, Sir.", "Local");
             try { return ("Backup saved, Sir: " + BackupService.CreateBackup(), "Local"); }
@@ -1735,11 +1819,16 @@ public sealed partial class MainWindow : Window
     {
         _voice.CancelListening(); _wakeArmed = false;
         var s = BrainSettings.Load();
-        GeminiModelBox.Text = s.GeminiModel;
+        _uiProvider = s.Provider;
+        _uiModels.Clear();
+        foreach (var def in AiProviders.All) _uiModels[def.Id] = s.ModelFor(def.Id);
+        _loadingProviderUi = true;
+        ProviderBox.SelectedIndex = ProviderIndex(s.Provider);
+        _loadingProviderUi = false;
+        CustomBaseUrlBox.Text = s.CustomBaseUrl;
+        RefreshProviderUi(s);
         OllamaModelBox.Text = s.OllamaModel;
         OllamaUrlBox.Text = s.OllamaUrl;
-        KeyBox.Password = "";
-        KeyState.Text = s.HasKey ? "Gemini key: saved •••• (encrypted)" : "Gemini key: not saved yet";
         BrainSetupStateText.Text = "Brain setup: checking…";
         _ = BrainSetup.StatusAsync().ContinueWith(task => DispatcherQueue.TryEnqueue(() =>
             BrainSetupStateText.Text = "Brain setup: " + (task.IsCompletedSuccessfully ? task.Result.Text : "check failed")));
@@ -1780,7 +1869,7 @@ public sealed partial class MainWindow : Window
         SafeModeToggle.IsOn = _prod.SafeMode;
         ProdState.Text = $"Jarvis New v{AppInfo.Version}. {Autostart.StatusText()}. " +
             $"Setup {( _prod.FirstRunDone ? "done" : "not done")}. " +
-            "Backup never includes your Gemini key.";
+            "Backup never includes your AI provider keys.";
         var aSet = AssistantSettings.Load();
         CityBox.Text = aSet.City;
         BengaliVoiceToggle.IsOn = aSet.BengaliVoice;
@@ -1793,7 +1882,7 @@ public sealed partial class MainWindow : Window
         LearningToggle.IsOn = v42.SelfLearning;
         DictationToggle.IsOn = v42.DictationEnabled;
         BrainModeBox.SelectedIndex = v42.BrainMode switch
-            { "Gemini" => 1, "Ollama" => 2, "Offline" => 3, _ => 0 };
+            { "Cloud" or "Gemini" => 1, "Ollama" => 2, "Offline" => 3, _ => 0 };
         CacheToggle.IsOn = v42.AnswerCache;
         StreamingToggle.IsOn = v42.Streaming;
         ReasoningModeBox.SelectedIndex = Reasoning.NormalizeMode(v42.ReasoningMode) switch
@@ -1815,12 +1904,26 @@ public sealed partial class MainWindow : Window
     async void OnSaveSettings(object sender, RoutedEventArgs e)
     {
         var s = BrainSettings.Load();
-        s.GeminiModel = GeminiModelBox.Text.Trim();
+        _uiModels[_uiProvider] = GeminiModelBox.Text.Trim();
+        s.Provider = _uiProvider;
+        foreach (var kv in _uiModels) s.SetModel(kv.Key, kv.Value);
+        if (_uiProvider == "custom")
+        {
+            var (urlOk, cleanUrl, urlError) =
+                AiProviders.ValidateCustomBaseUrl(CustomBaseUrlBox.Text);
+            if (!urlOk)
+            {
+                SettingsStatus.Text = urlError + " Not saved, Sir.";
+                return;
+            }
+            s.CustomBaseUrl = cleanUrl;
+            CustomBaseUrlBox.Text = cleanUrl;
+        }
         s.OllamaModel = OllamaModelBox.Text.Trim();
         s.OllamaUrl = OllamaUrlBox.Text.Trim().TrimEnd('/');
         s.Save(KeyBox.Password);
         KeyBox.Password = "";
-        KeyState.Text = s.HasKey ? "Gemini key: saved •••• (encrypted)" : "Gemini key: not saved yet";
+        KeyState.Text = KeyStateText(s);
         _voiceSettings.SpeakReplies = SpeakToggle.IsOn;
         _voiceSettings.Muted = MuteToggle.IsOn;
         _voiceSettings.WakeWord = WakeToggle.IsOn;
@@ -1889,7 +1992,7 @@ public sealed partial class MainWindow : Window
         v42Save.SelfLearning = LearningToggle.IsOn;
         v42Save.DictationEnabled = DictationToggle.IsOn;
         v42Save.BrainMode = BrainModeBox.SelectedIndex switch
-            { 1 => "Gemini", 2 => "Ollama", 3 => "Offline", _ => "Auto" };
+            { 1 => "Cloud", 2 => "Ollama", 3 => "Offline", _ => "Auto" };
         v42Save.AnswerCache = CacheToggle.IsOn;
         v42Save.Streaming = StreamingToggle.IsOn;
         v42Save.ReasoningMode = ReasoningModeBox.SelectedIndex switch
@@ -1910,7 +2013,7 @@ public sealed partial class MainWindow : Window
         SettingsStatus.Text = "Testing brain…";
         try
         {
-            var r = await new BrainRouter().AskAsync("Say only: brain ok", JarvisCore.RecentHistory());
+            var r = await new BrainRouter().TestSelectedAsync();
             SettingsStatus.Text = $"[{r.Brain}] {r.Text}";
         }
         catch (Exception ex) { SettingsStatus.Text = "Test failed: " + ex.Message; }
@@ -2205,7 +2308,7 @@ public sealed partial class MainWindow : Window
                     "Describe this image in simple short English. If there is an error " +
                     "message, explain the error and the fix in simple words.");
             }
-            catch (Exception ex) { JarvisCore.Log("gemini vision file: " + ex.Message); }
+            catch (Exception ex) { JarvisCore.Log("provider vision file: " + ex.Message); }
             if (vision != null) reply = vision;
             else if (read.Text.Trim().Length > 0)
             {
@@ -2215,7 +2318,9 @@ public sealed partial class MainWindow : Window
                 reply = brainReply + "\n\n[OCR text] " + TrimForChat(read.Text, 600);
             }
             else reply = "Sir, no text found in this photo by local OCR. " +
-                "Add Gemini key in Settings for full photo understanding.";
+                "For full photo understanding add a vision AI key in Settings " +
+                "(Gemini/OpenAI/Claude, or OpenRouter vision model). " +
+                AiVision.CapabilityText(BrainSettings.Load()) + ".";
         }
         else
         {
@@ -2250,13 +2355,15 @@ public sealed partial class MainWindow : Window
     }
 
     // Screen see: approval EVERY time, hide Jarvis, capture in memory
-    // only, OCR + Gemini vision if key, temp never saved/shared.
+    // only, OCR + provider vision if supported, temp never saved/shared.
     async Task HandleScreenSeeAsync(string q)
     {
         if (!await ConfirmAsync("screen_see",
                 "Take ONE screenshot of your screen now and read it " +
                 "(Jarvis hides first; image stays in memory, never saved or shared" +
-                (BrainSettings.Load().HasKey ? "; sent to Gemini vision" : "; local OCR only") + ")",
+                (AiVision.Supported(BrainSettings.Load())
+                    ? $"; sent to {BrainSettings.Load().Selected.Display} vision"
+                    : "; local OCR only") + ")",
                 "Primary screen"))
         {
             SetReply("[Local] Screen look cancelled, Sir.", "Screen look cancelled, Sir.");
@@ -2280,7 +2387,7 @@ public sealed partial class MainWindow : Window
                     "what is on the screen? If there is an error message, explain " +
                     "the error and the fix step by step in simple words. Question: " + q);
             }
-            catch (Exception ex) { JarvisCore.Log("gemini vision screen: " + ex.Message); }
+            catch (Exception ex) { JarvisCore.Log("provider vision screen: " + ex.Message); }
             string reply;
             if (vision != null) reply = vision;
             else if (ocr.Trim().Length > 0)
@@ -2291,7 +2398,9 @@ public sealed partial class MainWindow : Window
                 reply = brainReply + "\n\n[Screen OCR] " + TrimForChat(ocr, 700);
             }
             else reply = "Sir, I saw the screen but found no readable text by local OCR. " +
-                "Add Gemini key in Settings for full screen understanding.";
+                "For full screen understanding add a vision AI key in Settings " +
+                "(Gemini/OpenAI/Claude). " +
+                AiVision.CapabilityText(BrainSettings.Load()) + ".";
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
             SetReply("[Screen] " + reply.Split('\n')[0], reply);
             _state = JarvisState.Speaking;

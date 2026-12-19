@@ -105,7 +105,7 @@ public static class Reasoning
             "Math" or "Logic" => 98,
             "CodeCheck" => 88,
             "Offline" => 90,
-            "Gemini" => 82,
+            "Gemini" or "OpenAI" or "Claude" or "Groq" or "OpenRouter" or "DeepSeek" or "Mistral" => 82,
             "Ollama" => 68,
             "Web" => 72,
             "Cache" => 76,
@@ -183,7 +183,7 @@ public static class Reasoning
                    $"- Self-check: {(s.SelfCheck ? "on" : "off")}\n- Summary: {(s.ShowReasoning ? "shown" : "hidden")} (show reasoning)\n" +
                    $"- Confidence: {(s.ShowConfidence ? "shown" : "hidden")}\n" +
                    "- Exact local: calculate 15% of 240, solve 2x+6=20, logic benchmark, check code: <code>\n" +
-                   "- Gemini thinking: used when a Gemini key is saved; Ollama/offline/web still work without it.";
+                   "- Cloud thinking: Gemini 2.5 thinking config when Gemini selected; other providers use hard-mode temperature/tokens. Ollama/offline/web still work without any key.";
         if (low is "reasoning benchmark" or "logic benchmark" or
             "test reasoning" or "reasoning test")
             return Benchmark();

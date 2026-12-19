@@ -7,14 +7,15 @@ using System.Text.RegularExpressions;
 
 namespace Jarvis.App;
 
-// Milestone 2 — hybrid brain: Gemini main, Ollama backup, local intents first.
+// Hybrid brain: selected cloud provider main (v4.5: Gemini/OpenAI/Claude/
+// Groq/OpenRouter/DeepSeek/Mistral/custom), Ollama backup, local first.
 // Dead-brain fix: known definition questions answer from built-in offline
 // knowledge first (instant, works with no key/Ollama/internet), Ollama is
 // auto-started hidden when installed, and when Gemini+Ollama both fail a
 // web-search extract answers instead. The user never sees a raw connection
 // error or a dead end — worst case is a short fix-it guide.
-// Key rule: Gemini key is pasted by dynamo in Settings only, stored DPAPI
-// (CurrentUser) in JarvisNew folder, never logged/printed/returned.
+// Key rule: AI keys are pasted by dynamo in Settings/wizard only, stored
+// DPAPI (CurrentUser) per provider, never logged/printed/returned.
 
 public sealed record ChatTurn(string Role, string Text); // role: user | jarvis
 public sealed record BrainReply(string Text, string Brain); // Brain: Gemini | Ollama | Offline | Web | Local
@@ -36,17 +37,60 @@ public interface IAIProvider
 
 public sealed class BrainSettings
 {
-    public string GeminiModel { get; set; } = "gemini-2.5-flash";
+    // Selected cloud provider id (AiProviders.All). Default Gemini keeps
+    // old installs working: legacy brain-key.dpapi is the Gemini key.
+    public string Provider { get; set; } = "gemini";
+    public Dictionary<string, string> Models { get; set; } = new();
+    public string CustomBaseUrl { get; set; } = "";
     public string OllamaModel { get; set; } = "llama3.2:3b";
     public string OllamaUrl { get; set; } = "http://127.0.0.1:11434";
+
+    // Legacy alias: Gemini model lives in Models["gemini"].
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string GeminiModel
+    {
+        get => ModelFor("gemini");
+        set => SetModel("gemini", value);
+    }
 
     readonly string _dir;
     public string Dir => _dir;
     public BrainSettings(string? dir = null) => _dir = dir ?? JarvisCore.DataDir;
     string JsonPath => Path.Combine(_dir, "brain-settings.json");
-    string KeyPath => Path.Combine(_dir, "brain-key.dpapi");
+
+    // Gemini keeps the legacy file name; others brain-key-<id>.dpapi.
+    public string KeyPathFor(string providerId) => Path.Combine(_dir,
+        AiProviders.ById(providerId).Id == "gemini"
+            ? "brain-key.dpapi"
+            : $"brain-key-{AiProviders.ById(providerId).Id}.dpapi");
+    string KeyPath => KeyPathFor(Provider);
+
+    public string ModelFor(string providerId)
+    {
+        var def = AiProviders.ById(providerId);
+        return Models.TryGetValue(def.Id, out string? m) &&
+               !string.IsNullOrWhiteSpace(m) ? m.Trim() : def.DefaultModel;
+    }
+    public void SetModel(string providerId, string? model)
+    {
+        var def = AiProviders.ById(providerId);
+        if (string.IsNullOrWhiteSpace(model)) Models.Remove(def.Id);
+        else Models[def.Id] = model.Trim();
+    }
+    public AiProviderDef Selected => AiProviders.ById(Provider);
+
+    public bool HasKeyFor(string providerId)
+    {
+        string path = KeyPathFor(providerId);
+        return File.Exists(path) && new FileInfo(path).Length > 0;
+    }
+    // Selected provider has a key (cloud main ready).
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool HasKey => File.Exists(KeyPath) && new FileInfo(KeyPath).Length > 0;
+    public bool HasKey => HasKeyFor(Provider);
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasAnyCloudKey => AiProviders.All.Any(p => HasKeyFor(p.Id));
+    public List<string> SavedProviderIds() =>
+        AiProviders.All.Where(p => HasKeyFor(p.Id)).Select(p => p.Id).ToList();
 
     public static BrainSettings Load(string? dir = null)
     {
@@ -56,15 +100,27 @@ public sealed class BrainSettings
             if (File.Exists(s.JsonPath))
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(s.JsonPath));
+                var root = doc.RootElement;
                 string? Get(string name) =>
-                    doc.RootElement.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
+                    root.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String
                         ? v.GetString() : null;
-                if (Get("GeminiModel") is string g && !string.IsNullOrWhiteSpace(g)) s.GeminiModel = g.Trim();
+                if (Get("Provider") is string prov && AiProviders.IsKnown(prov))
+                    s.Provider = AiProviders.ById(prov).Id;
+                if (root.TryGetProperty("Models", out var models) &&
+                    models.ValueKind == JsonValueKind.Object)
+                    foreach (var m in models.EnumerateObject())
+                        if (AiProviders.IsKnown(m.Name) &&
+                            m.Value.ValueKind == JsonValueKind.String)
+                            s.SetModel(m.Name, m.Value.GetString());
+                if (Get("CustomBaseUrl") is string c) s.CustomBaseUrl = c.Trim();
+                // Legacy v4.4 fields.
+                if (Get("GeminiModel") is string g && !s.Models.ContainsKey("gemini"))
+                    s.SetModel("gemini", g);
                 if (Get("OllamaModel") is string o && !string.IsNullOrWhiteSpace(o)) s.OllamaModel = o.Trim();
                 if (Get("OllamaUrl") is string u && !string.IsNullOrWhiteSpace(u)) s.OllamaUrl = u.Trim().TrimEnd('/');
             }
         }
-        catch { /* corrupt settings -> defaults, key file untouched */ }
+        catch { /* corrupt settings -> defaults, key files untouched */ }
         return s;
     }
 
@@ -72,31 +128,38 @@ public sealed class BrainSettings
     {
         Directory.CreateDirectory(_dir);
         File.WriteAllText(JsonPath, JsonSerializer.Serialize(
-            new { GeminiModel, OllamaModel, OllamaUrl },
+            new { Provider, Models, CustomBaseUrl, GeminiModel, OllamaModel, OllamaUrl },
             new JsonSerializerOptions { WriteIndented = true }));
-        if (!string.IsNullOrWhiteSpace(newKey))
-        {
-            byte[] plain = Encoding.UTF8.GetBytes(newKey.Trim());
-            byte[] cipher = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
-            File.WriteAllBytes(KeyPath, cipher);
-            CryptographicOperations.ZeroMemory(plain);
-        }
+        if (!string.IsNullOrWhiteSpace(newKey)) SaveKeyFor(Provider, newKey);
     }
 
-    public string? LoadKey()
+    public void SaveKeyFor(string providerId, string key)
+    {
+        Directory.CreateDirectory(_dir);
+        byte[] plain = Encoding.UTF8.GetBytes(key.Trim());
+        byte[] cipher = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
+        File.WriteAllBytes(KeyPathFor(providerId), cipher);
+        CryptographicOperations.ZeroMemory(plain);
+    }
+
+    public string? LoadKeyFor(string providerId)
     {
         try
         {
-            if (!HasKey) return null;
-            byte[] plain = ProtectedData.Unprotect(File.ReadAllBytes(KeyPath), null, DataProtectionScope.CurrentUser);
+            if (!HasKeyFor(providerId)) return null;
+            byte[] plain = ProtectedData.Unprotect(
+                File.ReadAllBytes(KeyPathFor(providerId)), null,
+                DataProtectionScope.CurrentUser);
             string key = Encoding.UTF8.GetString(plain);
             CryptographicOperations.ZeroMemory(plain);
             return string.IsNullOrWhiteSpace(key) ? null : key.Trim();
         }
         catch { return null; }
     }
-
-    public void DeleteKey() { try { File.Delete(KeyPath); } catch { } }
+    public string? LoadKey() => LoadKeyFor(Provider);
+    public void DeleteKeyFor(string providerId)
+    { try { File.Delete(KeyPathFor(providerId)); } catch { } }
+    public void DeleteKey() => DeleteKeyFor(Provider);
 }
 
 public static class JarvisPrompt
@@ -125,12 +188,34 @@ public sealed class GeminiProvider : IAIProvider
 {
     public string Name => "Gemini";
     readonly BrainSettings _s;
-    static readonly HttpClient Http = new();
-    public GeminiProvider(BrainSettings s) => _s = s;
+    readonly HttpClient Http;
+    public GeminiProvider(BrainSettings s, HttpMessageHandler? handler = null)
+    { _s = s; Http = handler == null ? SharedHttp.Instance : new HttpClient(handler); }
+
+    public static string ParseResponse(string json)
+    {
+        using var doc = JsonDocument.Parse(json);
+        var sb = new StringBuilder();
+        if (doc.RootElement.TryGetProperty("candidates", out var cands) &&
+            cands.GetArrayLength() > 0 &&
+            cands[0].TryGetProperty("content", out var content) &&
+            content.TryGetProperty("parts", out var parts))
+            foreach (var p in parts.EnumerateArray())
+                if (p.TryGetProperty("text", out var t)) sb.Append(t.GetString());
+        return sb.ToString().Trim();
+    }
+    public static string ParseStreamLine(string line)
+    {
+        string t = line.Trim();
+        if (!t.StartsWith("data:")) return "";
+        string data = t[5..].Trim();
+        if (data.Length == 0 || data == "[DONE]") return "";
+        try { return ParseResponse(data); } catch { return ""; }
+    }
 
     public async Task<string> GenerateAsync(IReadOnlyList<ChatTurn> history, string question, CancellationToken ct)
     {
-        string key = _s.LoadKey() ?? throw new InvalidOperationException("no Gemini key saved");
+        string key = _s.LoadKeyFor("gemini") ?? throw new InvalidOperationException("no Gemini key saved");
         var contents = new List<object>();
         foreach (var t in history.TakeLast(12))
             contents.Add(new { role = t.Role == "user" ? "user" : "model", parts = new[] { new { text = t.Text } } });
@@ -164,13 +249,7 @@ public sealed class GeminiProvider : IAIProvider
         string json = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"Gemini HTTP {(int)resp.StatusCode}");
-        using var doc = JsonDocument.Parse(json);
-        var sb = new StringBuilder();
-        if (doc.RootElement.TryGetProperty("candidates", out var cands) && cands.GetArrayLength() > 0 &&
-            cands[0].TryGetProperty("content", out var content) && content.TryGetProperty("parts", out var parts))
-            foreach (var p in parts.EnumerateArray())
-                if (p.TryGetProperty("text", out var t)) sb.Append(t.GetString());
-        string text = sb.ToString().Trim();
+        string text = ParseResponse(json);
         if (text.Length == 0) throw new InvalidOperationException("Gemini empty reply");
         return text;
     }
@@ -179,7 +258,7 @@ public sealed class GeminiProvider : IAIProvider
     public async Task<string> GenerateStreamingAsync(IReadOnlyList<ChatTurn> history,
         string question, Action<string> onChunk, CancellationToken ct)
     {
-        string key = _s.LoadKey() ?? throw new InvalidOperationException("no Gemini key saved");
+        string key = _s.LoadKeyFor("gemini") ?? throw new InvalidOperationException("no Gemini key saved");
         var contents = new List<object>();
         foreach (var t in history.TakeLast(12))
             contents.Add(new { role = t.Role == "user" ? "user" : "model", parts = new[] { new { text = t.Text } } });
@@ -218,25 +297,8 @@ public sealed class GeminiProvider : IAIProvider
         string? line;
         while ((line = await reader.ReadLineAsync(ct)) != null)
         {
-            if (!line.StartsWith("data:")) continue;
-            string data = line[5..].Trim();
-            if (data.Length == 0 || data == "[DONE]") continue;
-            try
-            {
-                using var doc = JsonDocument.Parse(data);
-                if (doc.RootElement.TryGetProperty("candidates", out var cands) &&
-                    cands.GetArrayLength() > 0 &&
-                    cands[0].TryGetProperty("content", out var content) &&
-                    content.TryGetProperty("parts", out var parts))
-                    foreach (var part in parts.EnumerateArray())
-                        if (part.TryGetProperty("text", out var t) &&
-                            t.GetString() is string piece && piece.Length > 0)
-                        {
-                            sb.Append(piece);
-                            onChunk(sb.ToString());
-                        }
-            }
-            catch { /* partial SSE line */ }
+            string piece = ParseStreamLine(line);
+            if (piece.Length > 0) { sb.Append(piece); onChunk(sb.ToString()); }
         }
         string text = sb.ToString().Trim();
         if (text.Length == 0) throw new InvalidOperationException("Gemini empty reply");
@@ -765,7 +827,7 @@ public static class OfflineKnowledge
 public sealed class BrainRouter
 {
     readonly BrainSettings _s;
-    readonly IAIProvider _gemini, _ollama;
+    readonly IAIProvider _cloud, _ollama;
     readonly Func<BrainSettings, CancellationToken, Task<OllamaEnsureResult>> _ensureOllama;
     readonly Func<string, CancellationToken, Task<List<WebResult>>> _webSearch;
     // ensureOllama/webSearch are test seams (selftest injects stubs so no
@@ -776,7 +838,7 @@ public sealed class BrainRouter
         Func<string, CancellationToken, Task<List<WebResult>>>? webSearch = null)
     {
         _s = s ?? BrainSettings.Load();
-        _gemini = gemini ?? new GeminiProvider(_s);
+        _cloud = gemini ?? AiProviderFactory.Create(_s);
         _ollama = ollama ?? new OllamaProvider(_s);
         _ensureOllama = ensureOllama ??
             ((settings, ct) => OllamaLauncher.EnsureRunningAsync(settings, ct));
@@ -806,10 +868,10 @@ public sealed class BrainRouter
                    "remind me to call mom in 30 minutes, show me a car, make it red, wireframe, list objects, core, settings. " +
                    "Memory: remember that I like tea, what do you remember, search memory tea, forget tea. " +
                    "Agents: morning briefing, system checkup, agent: check my pc and list downloads, list skills, list tasks. " +
-                   "Type 'tools' for Windows tools. Gemini is main brain, Ollama is local backup. " +
+                   "Type 'tools' for Windows tools. Your selected AI provider (Settings) is main brain, Ollama is local backup. " +
                    "Say 'brain status' to check both. Offline answers work too: try 'what is XSS'.";
         if (t is "settings" or "open settings" or "setting")
-            return "Opening settings, Sir. Paste Gemini key there only, never in chat.";
+            return "Opening settings, Sir. Pick your AI provider and paste its key there only, never in chat.";
         if (t is "who are you" or "your name")
             return "I am Jarvis, your personal assistant, Sir.";
         if (t is "thank you" or "thanks") return "Anytime, Sir.";
@@ -833,7 +895,7 @@ public sealed class BrainRouter
 
     string GeminiReminder() => _s.HasKey
         ? ""
-        : " Tip: add a Gemini key in Settings for full answers.";
+        : $" Tip: add a {_s.Selected.Display} AI key in Settings for full answers.";
 
     static bool IsBrainStatusAsk(string q)
     {
@@ -859,13 +921,18 @@ public sealed class BrainRouter
         catch { web = "on"; }
         return new BrainReply(
             "Brain status, Sir:\n" +
-            "- Gemini (main): " + (_s.HasKey
-                ? $"key saved, model {_s.GeminiModel}."
-                : "no key saved yet. Type settings and paste your key there, never in chat.") + "\n" +
+            $"- {_s.Selected.Display} (main): " + (_s.HasKey
+                ? $"key saved, model {_s.ModelFor(_s.Provider)}."
+                : "no key saved yet. Type settings, pick provider, paste key there, never in chat.") + "\n" +
+            "- Keys saved for: " + (_s.SavedProviderIds().Count == 0
+                ? "none yet (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom)."
+                : string.Join(", ", _s.SavedProviderIds()
+                    .Select(id => AiProviders.ById(id).Display))) + ". " +
+            AiVision.CapabilityText(_s) + ".\n" +
             $"- Ollama (local backup): {ollama}.\n" +
             "- Offline knowledge: ready (XSS, phishing, gravity, Python and more, no internet needed).\n" +
             $"- Web fallback: {web} (answers from online results if both brains are down).\n" +
-            $"- Mode: {V42Settings.Load(_s.Dir).BrainMode} (simple local, complex Gemini), " +
+            $"- Mode: {V42Settings.Load(_s.Dir).BrainMode} (simple local, complex cloud), " +
             $"cache {(V42Settings.Load(_s.Dir).AnswerCache ? "on" : "off")}, " +
             $"streaming {(V42Settings.Load(_s.Dir).Streaming ? "on" : "off")}.\n" +
             $"- Reasoning: {Reasoning.NormalizeMode(V42Settings.Load(_s.Dir).ReasoningMode)} mode, " +
@@ -925,7 +992,7 @@ public sealed class BrainRouter
             return new BrainReply(offline + GeminiReminder(), "Offline");
         var v42 = V42Settings.Load(_s.Dir);
         string route = BrainSpeed.Route(question, v42, _s.HasKey);
-        string cacheModel = route + "|" + _s.GeminiModel + "|" + _s.OllamaModel;
+        string cacheModel = route + "|" + _s.Provider + "|" + _s.ModelFor(_s.Provider) + "|" + _s.OllamaModel;
         if (history.Count == 0 && v42.AnswerCache && BrainSpeed.Cacheable(question) &&
             BrainSpeed.CacheGet(question, cacheModel, _s.Dir) is string cached)
         {
@@ -941,16 +1008,16 @@ public sealed class BrainRouter
         providerQuestion = Reasoning.WrapQuestion(providerQuestion, v42, plan);
         OllamaEnsureResult? ensure = null;
         var order = new List<string>();
-        if (route == "Gemini") { order.Add("Gemini"); order.Add("Ollama"); }
+        if (route == "Gemini") { order.Add("Cloud"); order.Add("Ollama"); }
         else if (route == "Ollama")
         {
             order.Add("Ollama");
             if (!v42.BrainMode.Equals("Ollama", StringComparison.OrdinalIgnoreCase))
-                order.Add("Gemini");
+                order.Add("Cloud");
         }
         foreach (string providerName in order)
         {
-            if (providerName == "Gemini")
+            if (providerName == "Cloud")
             {
                 if (!_s.HasKey) continue;
                 try
@@ -958,7 +1025,7 @@ public sealed class BrainRouter
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(45));
                     string answer = await GenerateWithStreaming(
-                        _gemini, history, providerQuestion,
+                        _cloud, history, providerQuestion,
                         hard && v42.SelfCheck ? null : onChunk, timeout.Token);
                     bool verified = false;
                     if (hard && v42.SelfCheck &&
@@ -969,21 +1036,21 @@ public sealed class BrainRouter
                             using var vt = CancellationTokenSource.CreateLinkedTokenSource(ct);
                             vt.CancelAfter(TimeSpan.FromSeconds(35));
                             answer = await Reasoning.VerifyAsync(
-                                _gemini, question, answer, vt.Token);
+                                _cloud, question, answer, vt.Token);
                             verified = true;
                         }
                         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                         catch { /* keep draft */ }
                     }
-                    answer = Reasoning.Finish(question, answer, "Gemini", v42, plan, verified);
+                    answer = Reasoning.Finish(question, answer, _cloud.Name, v42, plan, verified);
                     if (onChunk != null && hard && v42.SelfCheck)
                         foreach (string chunk in BrainSpeed.Chunks(answer)) onChunk(chunk);
                     if (history.Count == 0 && v42.AnswerCache)
                         BrainSpeed.CachePut(question, cacheModel, answer, _s.Dir);
-                    return new BrainReply(answer, "Gemini");
+                    return new BrainReply(answer, _cloud.Name);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception ex) { JarvisCore.Log("brain gemini failed: " + ex.GetType().Name); }
+                catch (Exception ex) { JarvisCore.Log("brain cloud failed: " + ex.GetType().Name); }
             }
             else
             {
@@ -1053,13 +1120,42 @@ public sealed class BrainRouter
         return new BrainReply(
             "Sir, I could not answer that one yet. My main brain is offline right now." +
             (_s.HasKey
-                ? " Short fix: check internet, or check the Gemini key in Settings."
-                : " Short fix: type settings and paste your Gemini key there, never in chat.") +
+                ? $" Short fix: check internet, or check the {_s.Selected.Display} key/model in Settings."
+                : " Short fix: type settings, pick your AI provider and paste its key there, never in chat.") +
             ollamaNote +
             " I can still answer offline topics like 'what is XSS', 'explain phishing' " +
             "and 'what is gravity', run commands like 'system status', " +
             "or try 'search online <topic>'. Say 'brain status' to check.",
             "Local");
+    }
+
+    // Direct test of the SELECTED cloud provider (Settings/wizard Test
+    // brain): no offline/Ollama masking, honest provider name + error.
+    public async Task<BrainReply> TestSelectedAsync(CancellationToken ct = default)
+    {
+        if (!_s.HasKey)
+            return new BrainReply(
+                $"No {_s.Selected.Display} key saved yet, Sir. Paste it above " +
+                "(Settings only, never chat), then Test brain again. " +
+                "Ollama/offline still answer meanwhile.", "Local");
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(45));
+            string answer = await _cloud.GenerateAsync(
+                new List<ChatTurn>(), "Say only: brain ok", timeout.Token);
+            return new BrainReply(
+                $"{answer.Trim()} — {_s.Selected.Display} model " +
+                $"{_s.ModelFor(_s.Provider)} works, Sir.", _cloud.Name);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            return new BrainReply(
+                $"{_s.Selected.Display} test failed ({Short(ex)}), Sir. " +
+                "Check key, model name and internet in Settings. " +
+                "Ollama/offline fallback still works.", "Local");
+        }
     }
 
     // Agent planner: ask brain for a JSON plan (validated by AgentPlanner).
@@ -1075,13 +1171,13 @@ public sealed class BrainRouter
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));
-                string reply = await _gemini.GenerateAsync(new List<ChatTurn>(), prompt, timeout.Token);
+                string reply = await _cloud.GenerateAsync(new List<ChatTurn>(), prompt, timeout.Token);
                 var plan = AgentPlanner.ParsePlanJson(reply, task, out string? err);
                 if (plan != null) return plan;
-                errors.Add("Gemini plan invalid: " + err);
+                errors.Add("Cloud plan invalid: " + err);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { errors.Add("Gemini " + Short(ex)); }
+            catch (Exception ex) { errors.Add("Cloud " + Short(ex)); }
         }
         // Auto-start Ollama for the planner too; skip the call (and its
         // connection wait) when it is absent/down/model-missing.

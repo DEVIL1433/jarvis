@@ -3,6 +3,17 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.5.0] - 2026-12-20
+
+### Added
+- All AI keys support: Gemini, OpenAI, Claude (Anthropic), Groq, OpenRouter, DeepSeek, Mistral, and custom OpenAI-compatible base URL + model.
+- Settings provider picker with per-provider DPAPI-encrypted key, model field with sensible defaults, custom base URL (https, localhost http allowed), Test brain (direct provider test), delete-key button, saved-keys + vision capability status.
+- First-run wizard: choose any AI provider + key/model, or local Ollama auto setup, or offline only.
+- Real SSE token streaming for every cloud provider; Anthropic Messages API support; OpenAI-compatible chat for OpenAI/Groq/OpenRouter/DeepSeek/Mistral/custom.
+- Vision only where supported (Gemini/OpenAI/Claude/OpenRouter vision models, pixtral/llama-4 where applicable); honest OCR-only fallback otherwise.
+- Fallback chain unchanged: selected provider -> Ollama local -> offline knowledge -> web extract. Commands: `set provider openai`, `set model <name>`, `brain mode cloud`.
+- Keys never logged, exported, backed up or included in the installer payload; mock-provider selftests (request shape/headers/parse/stream/DPAPI isolation/custom URL/vision/fallback), no real keys in tests.
+
 ## [4.4.0] - 2026-12-19
 
 ### Added

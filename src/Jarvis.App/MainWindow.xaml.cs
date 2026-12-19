@@ -409,6 +409,15 @@ public sealed partial class MainWindow : Window
             SpeakReply(prodReply.reply.Length > 220 ? prodReply.reply[..220] : prodReply.reply);
             return;
         }
+        // v4.3 reasoning commands + exact math/logic/code check first.
+        if (Reasoning.TryLocal(q) is string reasonReply)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reasonReply);
+            SetReply("[Reasoning] " + reasonReply.Split('\n')[0], reasonReply);
+            _state = JarvisState.Speaking;
+            SpeakReply(reasonReply.Length > 220 ? reasonReply[..220] : reasonReply);
+            return;
+        }
         // v4.2 features 1-9 (MCP/learning/skills/research/dictation/
         // screen-context/multi-agent/plugin-sandbox/brain-speed)
         if (await Assistant9.TryHandleAsync(q, AskApprovalAsync,
@@ -1739,8 +1748,13 @@ public sealed partial class MainWindow : Window
             { "Gemini" => 1, "Ollama" => 2, "Offline" => 3, _ => 0 };
         CacheToggle.IsOn = v42.AnswerCache;
         StreamingToggle.IsOn = v42.Streaming;
+        ReasoningModeBox.SelectedIndex = Reasoning.NormalizeMode(v42.ReasoningMode) switch
+            { "Hard" => 1, "Fast" => 2, _ => 0 };
+        ShowReasoningToggle.IsOn = v42.ShowReasoning;
+        SelfCheckToggle.IsOn = v42.SelfCheck;
+        ConfidenceToggle.IsOn = v42.ShowConfidence;
         V42State.Text = "Say: mcp status, skills store, deep research <topic>, " +
-            "multi agent <task>, learning, brain speed. Dictation: Ctrl+Shift+D in any app.";
+            "multi agent <task>, learning, brain speed, think hard, reasoning benchmark. Dictation: Ctrl+Shift+D.";
         SettingsStatus.Text = "";
         SettingsPanel.Visibility = Visibility.Visible;
         KeyBox.Focus(FocusState.Programmatic);
@@ -1830,6 +1844,11 @@ public sealed partial class MainWindow : Window
             { 1 => "Gemini", 2 => "Ollama", 3 => "Offline", _ => "Auto" };
         v42Save.AnswerCache = CacheToggle.IsOn;
         v42Save.Streaming = StreamingToggle.IsOn;
+        v42Save.ReasoningMode = ReasoningModeBox.SelectedIndex switch
+            { 1 => "Hard", 2 => "Fast", _ => "Auto" };
+        v42Save.ShowReasoning = ShowReasoningToggle.IsOn;
+        v42Save.SelfCheck = SelfCheckToggle.IsOn;
+        v42Save.ShowConfidence = ConfidenceToggle.IsOn;
         v42Save.Save();
         var (_, mcpErr) = McpConfig.Parse(v42Save.McpConfigJson);
         SettingsStatus.Text = mcpErr == null ? "Saved, Sir."

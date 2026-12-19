@@ -26,6 +26,10 @@ public sealed class V42Settings
     public string BrainMode { get; set; } = "Auto"; // Auto|Gemini|Ollama|Offline
     public bool AnswerCache { get; set; } = true;
     public bool Streaming { get; set; } = true;
+    public string ReasoningMode { get; set; } = "Auto"; // Auto|Hard|Fast
+    public bool ShowReasoning { get; set; } = false;
+    public bool SelfCheck { get; set; } = true;
+    public bool ShowConfidence { get; set; } = true;
     public string McpConfigJson { get; set; } = DefaultMcpConfig;
     public const string DefaultMcpConfig =
         "{\n  \"mcpServers\": {\n" +
@@ -52,6 +56,10 @@ public sealed class V42Settings
             if (B("DictationEnabled") is bool c) s.DictationEnabled = c;
             if (B("AnswerCache") is bool d) s.AnswerCache = d;
             if (B("Streaming") is bool e) s.Streaming = e;
+            if (B("ShowReasoning") is bool f) s.ShowReasoning = f;
+            if (B("SelfCheck") is bool g) s.SelfCheck = g;
+            if (B("ShowConfidence") is bool h) s.ShowConfidence = h;
+            if (S("ReasoningMode") is string rm && rm.Length > 0) s.ReasoningMode = Reasoning.NormalizeMode(rm);
             if (S("BrainMode") is string m && m.Length > 0) s.BrainMode = m;
             if (S("McpConfigJson") is string j && j.Trim().Length > 0) s.McpConfigJson = j;
         }
@@ -64,7 +72,8 @@ public sealed class V42Settings
         File.WriteAllText(JsonPath, JsonSerializer.Serialize(new
         {
             McpEnabled, SelfLearning, DictationEnabled, BrainMode,
-            AnswerCache, Streaming, McpConfigJson
+            AnswerCache, Streaming, McpConfigJson,
+            ReasoningMode, ShowReasoning, SelfCheck, ShowConfidence
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 }

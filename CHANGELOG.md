@@ -3,6 +3,15 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.3.0] - 2026-12-19
+
+### Added
+- Reasoning upgrade: hard-question planner, tool-choice reasoning, memory/profile-aware answers, second-pass self-check, honest confidence score.
+- Exact local solvers: arithmetic, percent, linear equations, logic puzzles, code bug-pattern check with test suggestions.
+- Commands: `think hard`, `think fast`, `reasoning auto`, `reasoning status`, `reasoning benchmark`, `show reasoning`, `calculate ...`, `solve ...`, `check code: ...`.
+- Gemini 2.5 thinking config when a key is saved (thoughts never shown); Ollama lower-temperature hard mode.
+- Settings: reasoning mode, self-check, reasoning summary, confidence toggles.
+
 ## [4.2.0] - 2026-12-19
 
 ### Added

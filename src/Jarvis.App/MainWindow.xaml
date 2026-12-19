@@ -213,7 +213,7 @@
             <PasswordBox x:Name="SpotifyTokenBox" Header="Spotify token"/>
             <PasswordBox x:Name="GithubTokenBox" Header="GitHub token (optional, public repo works without)"/>
             <PasswordBox x:Name="InstagramTokenBox" Header="Instagram token"/>
-            <TextBlock Text="🚀 ASSISTANT v4.2 (MCP / learning / skills / dictation / brain speed)" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock Text="🚀 ASSISTANT v4.3 (MCP / learning / skills / dictation / reasoning)" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ToggleSwitch x:Name="McpToggle" Header="MCP tools enabled (server start + every call ask approval)"/>
             <TextBox x:Name="McpConfigBox" Header="MCP servers JSON (samples: time + filesystem Documents read-only; shell commands refused)" AcceptsReturn="True" TextWrapping="Wrap" Height="150"/>
             <ToggleSwitch x:Name="LearningToggle" Header="Self-learning opt-in (topic counts only, never passwords/keys/full sentences)"/>
@@ -223,6 +223,12 @@
             </ComboBox>
             <ToggleSwitch x:Name="CacheToggle" Header="Answer cache (safe questions only, never secrets/today/news)"/>
             <ToggleSwitch x:Name="StreamingToggle" Header="Streaming replies (Gemini/Ollama token stream)"/>
+            <ComboBox x:Name="ReasoningModeBox" Header="Reasoning mode (Auto = hard questions planned + self-checked)">
+              <ComboBoxItem Content="Auto"/><ComboBoxItem Content="Hard"/><ComboBoxItem Content="Fast"/>
+            </ComboBox>
+            <ToggleSwitch x:Name="SelfCheckToggle" Header="Self-check hard answers (second verification pass)"/>
+            <ToggleSwitch x:Name="ShowReasoningToggle" Header="Show reasoning summary (short plan, never private chain)"/>
+            <ToggleSwitch x:Name="ConfidenceToggle" Header="Show confidence score (honest unsure warning)"/>
             <TextBlock x:Name="V42State" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
             <TextBlock Text="⚙ PRODUCTION" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ToggleSwitch x:Name="BlueThemeToggle" Header="Blue theme — blue core UI (off = orange theme)"/>

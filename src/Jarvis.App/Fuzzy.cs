@@ -53,6 +53,9 @@ public static class Fuzzy
         "learning", "learning on", "learning off", "dictation",
         "screen help", "screen context", "good answer", "bad answer",
         "profile insights", "what have you learned", "clear answer cache",
+        "think hard", "think fast", "reasoning auto", "reasoning status",
+        "reasoning benchmark", "logic benchmark", "show reasoning",
+        "hide reasoning", "self check on", "self check off",
     };
 
     static readonly HashSet<string> Destructive = new()
@@ -111,7 +114,8 @@ public static class Fuzzy
         ["autostrt"] = "autostart", ["toggel"] = "toggle",
         ["hid"] = "hide", ["sho"] = "show", ["lst"] = "list",
         ["clera"] = "clear", ["delet"] = "delete", ["creat"] = "create",
-        ["import"] = "import", ["improt"] = "import",
+        ["import"] = "import", ["improt"] = "import", ["resoning"] = "reasoning",
+        ["reasning"] = "reasoning", ["thik"] = "think", ["benchmrk"] = "benchmark",
     };
 
     // Command vocabulary for generic fuzzy correction of head words.

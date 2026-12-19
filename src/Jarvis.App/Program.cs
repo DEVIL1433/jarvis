@@ -170,7 +170,7 @@ public static class Program
             var r1 = new BrainRouter(ts2, fail, okP, ensureUp, webEmpty)
                 .AskAsync("write a short poem about monsoon rain", new List<ChatTurn>())
                 .GetAwaiter().GetResult();
-            Check("route-fallback-ollama", r1.Brain == "Ollama" && r1.Text == "local answer", r1.Brain);
+            Check("route-fallback-ollama", r1.Brain == "Ollama" && r1.Text.Contains("local answer") && r1.Text.Contains("Confidence:"), r1.Brain);
             // Gemini key saved + Gemini answers -> Ollama ensure not needed.
             var tsKey = new BrainSettings(tmpDir) { OllamaModel = "llama3.2:3b" };
             tsKey.Save("dummy-test-key-123");
@@ -180,7 +180,7 @@ public static class Program
                 .AskAsync("compare and design architecture in detail for monsoon rain app", new List<ChatTurn>())
                 .GetAwaiter().GetResult();
             Check("route-gemini-first",
-                rGem.Brain == "Gemini" && rGem.Text == "gemini answer" && ensureCalls == 0,
+                rGem.Brain == "Gemini" && rGem.Text.Contains("gemini answer") && rGem.Text.Contains("Confidence:") && ensureCalls == 0,
                 rGem.Brain);
             BrainSettings.Load(tmpDir).DeleteKey();
             // Both brains down -> web extract summary with sources.
@@ -904,8 +904,10 @@ public static class Program
                 Check("assistant10-v40", a10fails.Count == 0, string.Join(",", a10fails));
                 var a9fails = Assistant9.SelfTest();
                 Check("assistant9-v42", a9fails.Count == 0, string.Join(",", a9fails));
-                Check("prod-version-about", AppInfo.Version == "4.2.0.0" &&
-                    AppInfo.AboutText().Contains("4.2.0.0"));
+                var rfails = Reasoning.SelfTest();
+                Check("reasoning-v43", rfails.Count == 0, string.Join(",", rfails));
+                Check("prod-version-about", AppInfo.Version == "4.3.0.0" &&
+                    AppInfo.AboutText().Contains("4.3.0.0"));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;

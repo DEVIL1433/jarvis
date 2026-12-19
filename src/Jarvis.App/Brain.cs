@@ -135,11 +135,26 @@ public sealed class GeminiProvider : IAIProvider
         foreach (var t in history.TakeLast(12))
             contents.Add(new { role = t.Role == "user" ? "user" : "model", parts = new[] { new { text = t.Text } } });
         contents.Add(new { role = "user", parts = new[] { new { text = question } } });
+        var v42 = V42Settings.Load(_s.Dir);
+        bool hard = Reasoning.NormalizeMode(v42.ReasoningMode) == "Hard";
+        var genCfg = new Dictionary<string, object>
+        {
+            ["maxOutputTokens"] = hard ? 2048 : 1024,
+            ["temperature"] = hard ? 0.35 : 0.7
+        };
+        // Gemini 2.5 thinking config (key saved only; thoughts not shown).
+        if (_s.GeminiModel.Contains("2.5"))
+            genCfg["thinkingConfig"] = new
+            {
+                thinkingBudget = Reasoning.NormalizeMode(v42.ReasoningMode) switch
+                    { "Hard" => 4096, "Fast" => 0, _ => 1024 },
+                includeThoughts = false
+            };
         var body = new
         {
             systemInstruction = new { parts = new[] { new { text = JarvisPrompt.System } } },
             contents,
-            generationConfig = new { maxOutputTokens = 1024, temperature = 0.7 }
+            generationConfig = genCfg
         };
         using var req = new HttpRequestMessage(HttpMethod.Post,
             $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(_s.GeminiModel)}:generateContent");
@@ -169,11 +184,26 @@ public sealed class GeminiProvider : IAIProvider
         foreach (var t in history.TakeLast(12))
             contents.Add(new { role = t.Role == "user" ? "user" : "model", parts = new[] { new { text = t.Text } } });
         contents.Add(new { role = "user", parts = new[] { new { text = question } } });
+        var v42 = V42Settings.Load(_s.Dir);
+        bool hard = Reasoning.NormalizeMode(v42.ReasoningMode) == "Hard";
+        var genCfg = new Dictionary<string, object>
+        {
+            ["maxOutputTokens"] = hard ? 2048 : 1024,
+            ["temperature"] = hard ? 0.35 : 0.7
+        };
+        // Gemini 2.5 thinking config (key saved only; thoughts not shown).
+        if (_s.GeminiModel.Contains("2.5"))
+            genCfg["thinkingConfig"] = new
+            {
+                thinkingBudget = Reasoning.NormalizeMode(v42.ReasoningMode) switch
+                    { "Hard" => 4096, "Fast" => 0, _ => 1024 },
+                includeThoughts = false
+            };
         var body = new
         {
             systemInstruction = new { parts = new[] { new { text = JarvisPrompt.System } } },
             contents,
-            generationConfig = new { maxOutputTokens = 1024, temperature = 0.7 }
+            generationConfig = genCfg
         };
         using var req = new HttpRequestMessage(HttpMethod.Post,
             $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(_s.GeminiModel)}:streamGenerateContent?alt=sse");
@@ -227,7 +257,9 @@ public sealed class OllamaProvider : IAIProvider
         foreach (var t in history.TakeLast(12))
             messages.Add(new { role = t.Role == "user" ? "user" : "assistant", content = t.Text });
         messages.Add(new { role = "user", content = question });
-        var body = new { model = _s.OllamaModel, messages, stream = false };
+        bool hardO = Reasoning.NormalizeMode(V42Settings.Load(_s.Dir).ReasoningMode) == "Hard";
+        var body = new { model = _s.OllamaModel, messages, stream = false,
+            options = new { temperature = hardO ? 0.35 : 0.7, num_predict = hardO ? 900 : 512 } };
         using var resp = await Http.PostAsync(_s.OllamaUrl + "/api/chat",
             new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"), ct);
         string json = await resp.Content.ReadAsStringAsync(ct);
@@ -248,7 +280,9 @@ public sealed class OllamaProvider : IAIProvider
         foreach (var t in history.TakeLast(12))
             messages.Add(new { role = t.Role == "user" ? "user" : "assistant", content = t.Text });
         messages.Add(new { role = "user", content = question });
-        var body = new { model = _s.OllamaModel, messages, stream = true };
+        bool hardO = Reasoning.NormalizeMode(V42Settings.Load(_s.Dir).ReasoningMode) == "Hard";
+        var body = new { model = _s.OllamaModel, messages, stream = true,
+            options = new { temperature = hardO ? 0.35 : 0.7, num_predict = hardO ? 900 : 512 } };
         using var req = new HttpRequestMessage(HttpMethod.Post, _s.OllamaUrl + "/api/chat")
         {
             Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json")
@@ -833,7 +867,11 @@ public sealed class BrainRouter
             $"- Web fallback: {web} (answers from online results if both brains are down).\n" +
             $"- Mode: {V42Settings.Load(_s.Dir).BrainMode} (simple local, complex Gemini), " +
             $"cache {(V42Settings.Load(_s.Dir).AnswerCache ? "on" : "off")}, " +
-            $"streaming {(V42Settings.Load(_s.Dir).Streaming ? "on" : "off")}.",
+            $"streaming {(V42Settings.Load(_s.Dir).Streaming ? "on" : "off")}.\n" +
+            $"- Reasoning: {Reasoning.NormalizeMode(V42Settings.Load(_s.Dir).ReasoningMode)} mode, " +
+            $"self-check {(V42Settings.Load(_s.Dir).SelfCheck ? "on" : "off")}, " +
+            $"confidence {(V42Settings.Load(_s.Dir).ShowConfidence ? "shown" : "hidden")}. " +
+            "Say 'think hard', 'reasoning status', or 'reasoning benchmark'.",
             "Local");
     }
 
@@ -876,6 +914,13 @@ public sealed class BrainRouter
     {
         if (LocalIntent(question) is string local) return new BrainReply(local, "Local");
         if (IsBrainStatusAsk(question)) return await BrainStatusAsync(ct);
+        if (Reasoning.TryLocal(question, _s.Dir) is string reasoned)
+        {
+            string src = reasoned.Contains("Code check") ? "CodeCheck"
+                : reasoned.Contains("Logic:") || reasoned.Contains("Pattern:") ? "Logic"
+                : reasoned.Contains("Answer:") ? "Math" : "Local";
+            return new BrainReply(reasoned, src);
+        }
         if (OfflineKnowledge.TryAnswer(question) is string offline)
             return new BrainReply(offline + GeminiReminder(), "Offline");
         var v42 = V42Settings.Load(_s.Dir);
@@ -888,9 +933,12 @@ public sealed class BrainRouter
                 foreach (string chunk in BrainSpeed.Chunks(cached)) onChunk(chunk);
             return new BrainReply(cached, "Cache");
         }
+        var plan = Reasoning.Plan(question, v42);
+        bool hard = Reasoning.IsHard(question, v42);
         string providerQuestion = SmartBrain.ContextFor(question);
         string learnHint = new SelfLearningStore(_s.Dir).ContextHint();
         if (learnHint.Length > 0) providerQuestion = learnHint + "\n" + providerQuestion;
+        providerQuestion = Reasoning.WrapQuestion(providerQuestion, v42, plan);
         OllamaEnsureResult? ensure = null;
         var order = new List<string>();
         if (route == "Gemini") { order.Add("Gemini"); order.Add("Ollama"); }
@@ -910,7 +958,26 @@ public sealed class BrainRouter
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(45));
                     string answer = await GenerateWithStreaming(
-                        _gemini, history, providerQuestion, onChunk, timeout.Token);
+                        _gemini, history, providerQuestion,
+                        hard && v42.SelfCheck ? null : onChunk, timeout.Token);
+                    bool verified = false;
+                    if (hard && v42.SelfCheck &&
+                        !answer.TrimStart().StartsWith("{\"tool\""))
+                    {
+                        try
+                        {
+                            using var vt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            vt.CancelAfter(TimeSpan.FromSeconds(35));
+                            answer = await Reasoning.VerifyAsync(
+                                _gemini, question, answer, vt.Token);
+                            verified = true;
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                        catch { /* keep draft */ }
+                    }
+                    answer = Reasoning.Finish(question, answer, "Gemini", v42, plan, verified);
+                    if (onChunk != null && hard && v42.SelfCheck)
+                        foreach (string chunk in BrainSpeed.Chunks(answer)) onChunk(chunk);
                     if (history.Count == 0 && v42.AnswerCache)
                         BrainSpeed.CachePut(question, cacheModel, answer, _s.Dir);
                     return new BrainReply(answer, "Gemini");
@@ -934,7 +1001,26 @@ public sealed class BrainRouter
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                     timeout.CancelAfter(TimeSpan.FromSeconds(90));
                     string answer = await GenerateWithStreaming(
-                        _ollama, history, providerQuestion, onChunk, timeout.Token);
+                        _ollama, history, providerQuestion,
+                        hard && v42.SelfCheck ? null : onChunk, timeout.Token);
+                    bool verified = false;
+                    if (hard && v42.SelfCheck &&
+                        !answer.TrimStart().StartsWith("{\"tool\""))
+                    {
+                        try
+                        {
+                            using var vt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            vt.CancelAfter(TimeSpan.FromSeconds(45));
+                            answer = await Reasoning.VerifyAsync(
+                                _ollama, question, answer, vt.Token);
+                            verified = true;
+                        }
+                        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                        catch { /* keep draft */ }
+                    }
+                    answer = Reasoning.Finish(question, answer, "Ollama", v42, plan, verified);
+                    if (onChunk != null && hard && v42.SelfCheck)
+                        foreach (string chunk in BrainSpeed.Chunks(answer)) onChunk(chunk);
                     if (history.Count == 0 && v42.AnswerCache)
                         BrainSpeed.CachePut(question, cacheModel, answer, _s.Dir);
                     return new BrainReply(answer, "Ollama");

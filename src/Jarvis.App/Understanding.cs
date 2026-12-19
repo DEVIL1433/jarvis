@@ -122,6 +122,9 @@ public static class Router
             if (!FilenameLike(query)) { reason = "file-query-not-filename"; return false; }
         }
         if (tool is "shell" or "powershell" or "cmd") { reason = "shell-blocked"; return false; }
+        if (tool == "open_url" &&
+            !Regex.IsMatch(Norm(userText), @"^(open|visit|go to|browse)\b"))
+        { reason = "url-not-asked"; return false; }
         return true;
     }
 

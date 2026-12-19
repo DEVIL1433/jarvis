@@ -24,7 +24,7 @@ public sealed partial class MainWindow : Window
     readonly HologramState _holo = new();
     HologramSettings _holoSettings = HologramSettings.Load();
     readonly ModelStore _models = new();
-    TaskCompletionSource<bool>? _approvalTcs;
+    readonly ApprovalQueue _approvals = new(); // H2 FIFO, one shown
     readonly MemoryStore _memory = new();
     readonly TaskStore _taskStore = new();
     readonly SkillStore _skills = new();
@@ -121,26 +121,33 @@ public sealed partial class MainWindow : Window
 
     Task<bool> AskApprovalAsync(ApprovalRequest req)
     {
-        var tcs = new TaskCompletionSource<bool>();
+        // H2: queue FIFO — a click can only resolve the shown request.
+        var (item, becameCurrent) = _approvals.Enqueue(req);
+        if (becameCurrent) ShowApproval(item);
+        return item.Tcs.Task;
+    }
+    void ShowApproval(ApprovalQueue.Item item)
+    {
         DispatcherQueue.TryEnqueue(() =>
         {
-            _approvalTcs = tcs;
-            ApprovalText.Text = $"Level {req.Level} action:\n{req.Summary}\n\nTarget: {req.Target}";
+            int queued = _approvals.Pending - 1;
+            ApprovalText.Text = $"Level {item.Req.Level} action:\n{item.Req.Summary}\n\nTarget: {item.Req.Target}" +
+                (queued > 0 ? $"\n\n({queued} more approval(s) waiting)" : "");
             ApprovalPanel.Visibility = Visibility.Visible;
             _state = JarvisState.Thinking;
         });
-        return tcs.Task;
     }
     void ResolveApproval(bool ok)
     {
-        ApprovalPanel.Visibility = Visibility.Collapsed;
-        _approvalTcs?.TrySetResult(ok);
-        _approvalTcs = null;
+        var next = _approvals.ResolveCurrent(ok);
+        if (next != null) ShowApproval(next);
+        else ApprovalPanel.Visibility = Visibility.Collapsed;
     }
     void EmergencyStopUi()
     {
         EmergencyStop.StopAll();
-        ResolveApproval(false);
+        _approvals.DenyAll(); // H2: every queued approval denied
+        ApprovalPanel.Visibility = Visibility.Collapsed;
         try { _voice.StopSpeaking(); _voice.CancelListening(); } catch { }
         _state = JarvisState.Idle;
         SetReply("[System] Emergency stop, Sir. Sob kaj cancel.",
@@ -189,6 +196,16 @@ public sealed partial class MainWindow : Window
         _voice.WakeSegmentEmpty += () => DispatcherQueue.TryEnqueue(MaybeRestartWake);
         PhoneControl.Handler = async text =>
         {
+            // H3: permission/mail/post/trade from phone needs PC Approve.
+            if (PhoneGuard.NeedsPcApproval(text) &&
+                !await ConfirmAsync("phone_pc_approval",
+                    $"Phone theke request: \"{text}\"\nPC te Approve korle tobei hobe.",
+                    "phone request"))
+                return "PC te approval pai nai, Sir. Phone theke eta hobe na.";
+            if (PriceIntent.Parse(text) is { } phonePrice)
+                return await PriceAnswer.AnswerAsync(phonePrice);
+            if (await V47.TryHandleAsync(text, AskApprovalAsync) is { } v47p)
+                return v47p.reply;
             var hitSc = await SystemControl.TryHandleAsync(text, AskApprovalAsync,
                 async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); });
             if (hitSc != null) return hitSc.Value.reply;
@@ -200,7 +217,8 @@ public sealed partial class MainWindow : Window
             if (hit != null) return hit.Value.reply;
             if (BrainRouter.LocalIntent(text) is string local) return local;
             var br = await new BrainRouter().AskAsync(text, JarvisCore.RecentHistory());
-            return br.Text;
+            return ToolSuggestion.Sanitize(br.Text,
+                "Sir, answer ta thik moto pelam na. Abar bolo.");
         };
         if (AssistantSettings.Load().PhoneEnabled) PhoneControl.Start();
         MaybeRestartWake(); // v2.7 wake default ON, battery/safe-mode guarded
@@ -322,8 +340,71 @@ public sealed partial class MainWindow : Window
 
     int _heartbeats;
     // Cards/clock/battery/memory are drawn live by the scene (textured glass).
+    int _monitorTicks;
+    MonitorSnapshot? _monitorPrev;
+    DateTime _monitorLastAlert = DateTime.MinValue;
+    void MonitorCheck()
+    {
+        try
+        {
+            var settings = MonitorSettings.Load();
+            if (!settings.Enabled) { _monitorPrev = null; return; }
+            int batt = -1; bool charging = false;
+            try
+            {
+                var report = Windows.Devices.Power.Battery.AggregateBattery.GetReport();
+                if (report.FullChargeCapacityInMilliwattHours is int full && full > 0 &&
+                    report.RemainingCapacityInMilliwattHours is int rem)
+                    batt = (int)(100L * rem / full);
+                charging = report.Status ==
+                    Windows.System.Power.BatteryStatus.Charging;
+            }
+            catch { }
+            int ports = 0;
+            try
+            {
+                ports = System.Net.NetworkInformation.IPGlobalProperties
+                    .GetIPGlobalProperties().GetActiveTcpListeners().Length;
+            }
+            catch { }
+            string? newest = null;
+            try
+            {
+                string dl = Path.Combine(Environment.GetFolderPath(
+                    Environment.SpecialFolder.UserProfile), "Downloads");
+                newest = Directory.EnumerateFiles(dl)
+                    .Select(f => new FileInfo(f))
+                    .OrderByDescending(f => f.LastWriteTime)
+                    .FirstOrDefault()?.Name;
+            }
+            catch { }
+            string? nextCal = null;
+            try
+            {
+                var upcoming = Briefing.UpcomingCalendar(1);
+                if (upcoming.Count > 0 &&
+                    upcoming[0].When - DateTimeOffset.Now < TimeSpan.FromHours(2))
+                    nextCal = upcoming[0].Title + " " +
+                              upcoming[0].When.ToLocalTime().ToString("h:mm tt");
+            }
+            catch { }
+            var now = new MonitorSnapshot(batt, charging, ports, newest, nextCal);
+            var alerts = MonitorLogic.Decide(settings, _monitorPrev, now);
+            _monitorPrev = now;
+            if (alerts.Count > 0 &&
+                (DateTime.Now - _monitorLastAlert).TotalMinutes > 10)
+            {
+                _monitorLastAlert = DateTime.Now;
+                string msg = string.Join(" ", alerts);
+                SetReply("[Monitor] " + msg, msg);
+                JarvisCore.Log("monitor alert: " + msg);
+            }
+        }
+        catch { }
+    }
     void RefreshCards()
     {
+        if (++_monitorTicks % 480 == 0) MonitorCheck(); // ~every 2 min
         if (++_heartbeats <= 5) JarvisCore.Log("heartbeat " + _heartbeats);
         // reply strip show/hide + hide hologram label while reply shown
         if (_thinkingText != null)
@@ -473,6 +554,19 @@ public sealed partial class MainWindow : Window
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", cap);
             SetReply("[Local] " + cap, cap); _state = JarvisState.Speaking; SpeakReply(cap); return;
         }
+        // v4.6.1 price questions: real market answer, never URL/tool JSON
+        if (PriceIntent.Parse(q) is { } priceAsk)
+        {
+            _state = JarvisState.Thinking; ReplyText.Text = "Price check kori, Sir…";
+            string priceReply;
+            RouterTelemetry.Record("price", "Web", 0);
+            try { priceReply = await PriceAnswer.AnswerAsync(priceAsk); }
+            catch { priceReply = "Price check korte parlam na, Sir. Internet check kore abar bolo."; }
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", priceReply);
+            SetReply("[Price] " + priceReply.Split('\n')[0], priceReply);
+            _state = JarvisState.Speaking; SpeakReply(priceReply.Split('\n')[0]);
+            return;
+        }
         if (WebIntent.Parse(q) is string webQuery)
         {
             await HandleWebSearchAsync(q, webQuery); return;
@@ -521,6 +615,15 @@ public sealed partial class MainWindow : Window
             SetReply($"[{a9.tag}] " + a9.reply.Split('\n')[0], a9.reply);
             _state = JarvisState.Speaking;
             SpeakReply(a9.reply.Length > 220 ? a9.reply[..220] : a9.reply);
+            return;
+        }
+        // v4.7 security + P0 features
+        if (await V47.TryHandleAsync(q, AskApprovalAsync) is { } v47)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", v47.reply);
+            SetReply($"[{v47.tag}] " + v47.reply.Split('\n')[0], v47.reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(v47.reply.Length > 220 ? v47.reply[..220] : v47.reply);
             return;
         }
         // v4.0 all-10 assistant (briefing/PC/code/study/phone/connect/home/update)
@@ -631,12 +734,21 @@ public sealed partial class MainWindow : Window
             var streamed = await new BrainRouter().AskAsync(q, history, _askCts.Token,
                 chunk => DispatcherQueue.TryEnqueue(() =>
                 {
+                    // v4.6.1 never stream raw tool JSON to the user
+                    if (ToolSuggestion.LooksLikeToolJson(chunk) ||
+                        chunk.TrimStart().StartsWith("{"))
+                    {
+                        if (_thinkingText != null) _thinkingText.Text = "Thinking, Sir…";
+                        ReplyText.Text = "Thinking, Sir…";
+                        return;
+                    }
                     if (_thinkingText != null)
                         _thinkingText.Text = chunk.Length > 900 ? chunk[^900..] : chunk;
                     ReplyText.Text = chunk.Split('\n')[0];
                 }));
             reply = streamed.Text; brain = streamed.Brain;
-            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
+            RouterTelemetry.Record("question", brain, 0);
+            // save only after tool-JSON sanitising below
         }
         catch (OperationCanceledException) { SetReply("[Local] Cancelled, Sir.", "Cancelled, Sir."); _state = JarvisState.Idle; return; }
         catch (Exception ex)
@@ -652,21 +764,37 @@ public sealed partial class MainWindow : Window
             Router.SuggestionAllowed(q, suggestion.tool, suggestion.args, out string blockReason))
         {
             var result = await Tools.ExecuteAsync(suggestion.tool, suggestion.args, "brain-suggestion");
-            reply = result.Text;
-            JarvisCore.SaveChat("jarvis", reply);
+            reply = ToolSuggestion.Sanitize(result.Text, "Done, Sir.");
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
             SetReply($"[Tool via {brain}] {reply}", reply);
         }
         else
         {
-            if (ToolSuggestion.TryParse(reply) is { } blocked)
+            if (ToolSuggestion.TryParse(reply) is { } blocked ||
+                ToolSuggestion.LooksLikeToolJson(reply))
             {
-                JarvisCore.Log($"tool suggestion blocked tool={blocked.tool} reason=question-or-bad-args qlen={q.Length}");
-                reply = Router.CapabilityAnswer(q) ??
-                    $"Understood as: {q}, Sir. I can answer questions, search online " +
-                    "('search online <topic>'), open apps ('open notepad'), show holograms " +
-                    "('show me a car'), and check security ('security status'). " +
-                    "Tell me which one, or ask me anything.";
+                JarvisCore.Log($"tool suggestion blocked reason=question-or-bad-args qlen={q.Length}");
+                // v4.6.1 answer the question directly: web extract first,
+                // capability list only for capability asks. No URL, no JSON.
+                reply = Router.CapabilityAnswer(q) ?? "";
+                if (reply.Length == 0 && WebSettings.Load().WebSearchEnabled)
+                {
+                    try
+                    {
+                        var hits = await WebSearch.SearchAsync(q);
+                        if (hits.Count > 0)
+                            reply = WebSearch.SummarizeExtract(q, hits);
+                    }
+                    catch { }
+                }
+                if (reply.Length == 0)
+                    reply = "Sir, ekhon sothik answer pelam na. Internet check kore abar bolo, " +
+                            "ba 'search online " + q + "' bolo.";
+                brain = "Web";
             }
+            reply = ToolSuggestion.Sanitize(reply,
+                "Sir, answer ta thik moto pelam na. Abar bolo.");
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
             SetReply($"[{brain}] {reply}", reply);
         }
         if (low.Contains("rocket")) { _holo.Show(MeshLibrary.Build("rocket"), "rocket"); _morphTarget = 1; _state = JarvisState.Object; }
@@ -1001,6 +1129,9 @@ public sealed partial class MainWindow : Window
     string? _understoodNote;
     void SetReply(string tagged, string bubble, bool sensitive = false)
     {
+        // v4.6.1 last line of defence: tool JSON never reaches chat/strip
+        bubble = ToolSuggestion.Sanitize(bubble, "Sir, answer ta thik moto pelam na. Abar bolo.");
+        tagged = ToolSuggestion.Sanitize(tagged, "[Jarvis] " + bubble);
         // Typo correction is shown, never hidden: 'Understood as: ...'
         if (_understoodNote is string note && !sensitive)
         {
@@ -1451,7 +1582,9 @@ public sealed partial class MainWindow : Window
             string fact = remember.Groups[1].Value.Trim();
             // "remember that I like tea" -> store as Sir-fact when possible.
             string stored = MemoryExtract.TryExtract(fact) ?? fact;
-            _memory.Remember(stored, source: "user");
+            if (_memory.Remember(stored, source: "user") == -2)
+                return ("Eta secret mone hoy, Sir — password/OTP/key memory te save kori na. " +
+                        "Settings e secret rakho.", "Memory");
             return ($"Remembered, Sir: {stored}. Memories saved: {_memory.Count()}.", "Memory");
         }
         if (t is "what do you remember" or "list memories" or "show memories" or "my memories" or
@@ -1488,6 +1621,12 @@ public sealed partial class MainWindow : Window
         if (forget.Success)
         {
             string match = forget.Groups[1].Value.Trim();
+            int matches = _memory.CountForgetMatches(match);
+            // H8: deleting more than one fact needs approval.
+            if (matches > 1 && !await ConfirmAsync("memory_forget_many",
+                    $"Forget {matches} memories matching '{match}' permanently",
+                    "JarvisNew memory"))
+                return ("Cancelled, Sir. Memories kept.", "Memory");
             int n = _memory.Forget(match);
             return (n == 0 ? $"No memory matching '{match}', Sir."
                            : $"Forgot {n} memor{(n == 1 ? "y" : "ies")} matching '{match}', Sir.", "Memory");
@@ -1707,7 +1846,7 @@ public sealed partial class MainWindow : Window
                     string target = _dictationTargetTitle.Length > 0
                         ? _dictationTargetTitle : "focused app";
                     if (!await ConfirmAsync("dictation_paste",
-                            $"Paste dictated text into '{target}': \"{text[..Math.Min(160, text.Length)]}\"",
+                            $"Paste dictated text into '{target}':\n{text}",
                             target))
                     {
                         SetReply("[Dictation] Cancelled, Sir. Text not pasted.",
@@ -1726,6 +1865,7 @@ public sealed partial class MainWindow : Window
                     Dictation.Restore(_dictationTarget);
                     await Task.Delay(250);
                     Dictation.Paste();
+                    DictationPlus.AddHistory(text);
                     JarvisCore.Log("dictation pasted chars=" + text.Length);
                 });
             }
@@ -2008,7 +2148,10 @@ public sealed partial class MainWindow : Window
         aSave.BengaliVoice = BengaliVoiceToggle.IsOn;
         aSave.HaUrl = HaUrlBox.Text.Trim();
         aSave.Save();
-        if (PhonePinBox.Password.Length >= 4) aSave.SetPhonePin(PhonePinBox.Password);
+        bool pinTooShort = PhonePinBox.Password.Length is > 0 and < 8;
+        if (PhonePinBox.Password.Length >= 8) aSave.SetPhonePin(PhonePinBox.Password);
+        if (pinTooShort)
+            PhoneState.Text = "Phone PIN 8+ character hote hobe, Sir. Old PIN unchanged.";
         aSave.SaveSecret("ha-token", HaTokenBox.Password);
         aSave.SaveSecret("gmail-token", GmailTokenBox.Password);
         aSave.SaveSecret("spotify-token", SpotifyTokenBox.Password);

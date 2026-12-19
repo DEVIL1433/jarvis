@@ -228,13 +228,18 @@ public static class MarketData
         catch { return null; }
     }
     public static async Task<Quote?> QuoteAsync(string symbol, CancellationToken ct = default)
+        => await QuoteRawAsync(StooqSymbol(symbol), symbol, ct);
+    // Raw Stooq symbol (xauusd gold, xagusd silver) with display label.
+    public static async Task<Quote?> QuoteRawAsync(string stooqSymbol, string label,
+        CancellationToken ct = default)
     {
         try
         {
             string url = "https://stooq.com/q/l/?s=" +
-                Uri.EscapeDataString(StooqSymbol(symbol)) + "&f=sd2t2ohlcv&h&e=csv";
+                Uri.EscapeDataString(stooqSymbol) + "&f=sd2t2ohlcv&h&e=csv";
             string csv = await Http.GetStringAsync(url, ct);
-            return ParseStooqCsv(symbol, csv);
+            var q = ParseStooqCsv(label, csv);
+            return q == null ? null : q with { Symbol = label };
         }
         catch { return null; }
     }
@@ -258,7 +263,11 @@ public static class SystemControl
             "bash", "run as admin", "admin" }.Any(x => n.Contains(x));
     }
     public static bool ValidEmail(string s) =>
-        Regex.IsMatch(s ?? "", @"^[^@\s]+@[^@\s]+\.[^@\s]+$");
+        s != null && !s.Contains('\r') && !s.Contains('\n') &&
+        Regex.IsMatch(s, @"^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$");
+    // M5: header values can never carry CRLF (header injection).
+    public static string HeaderSafe(string s) =>
+        Regex.Replace(s ?? "", @"[\r\n]+", " ").Trim();
     public static string StatusText()
     {
         var s = AssistantSettings.Load();
@@ -334,23 +343,11 @@ public static class SystemControl
         if (s.Length == 0 || s.Contains(' ')) return null;
         if (!s.Contains("://")) s = "https://" + s;
         if (!Uri.TryCreate(s, UriKind.Absolute, out var uri)) return null;
-        if (uri.Scheme != "https" || uri.Host.Length == 0 ||
-            !string.IsNullOrEmpty(uri.UserInfo)) return null;
-        if (uri.Host is "localhost" ||
-            (IPAddress.TryParse(uri.Host, out var ip) && DeepResearch.IsPrivateIp(ip)))
-            return null;
+        if (!SsrfGuard.UrlShapeOk(uri)) return null; // H6: 443/no-userinfo/non-public
         return uri;
     }
-    static async Task<bool> PublicHttpsAsync(Uri uri, CancellationToken ct)
-    {
-        if (NormalizeUrl(uri.ToString()) == null) return false;
-        try
-        {
-            var addrs = await Dns.GetHostAddressesAsync(uri.Host, ct);
-            return addrs.Length > 0 && addrs.All(a => !DeepResearch.IsPrivateIp(a));
-        }
-        catch { return false; }
-    }
+    static Task<bool> PublicHttpsAsync(Uri uri, CancellationToken ct) =>
+        SsrfGuard.PublicHttpsAsync(uri, ct);
     public static async Task<string> FetchPageTextAsync(Uri uri, CancellationToken ct)
     {
         for (int hop = 0; hop <= 3; hop++)
@@ -407,7 +404,7 @@ public static class SystemControl
             string id = m.GetProperty("id").GetString() ?? "";
             string fmt = full ? "full" : "metadata";
             using var doc = await Get(
-                $"https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}?format={fmt}");
+                $"https://gmail.googleapis.com/gmail/v1/users/me/messages/{Uri.EscapeDataString(id)}?format={fmt}");
             var root = doc.RootElement;
             string snippet = root.TryGetProperty("snippet", out var sn)
                 ? sn.GetString() ?? "" : "";
@@ -453,7 +450,7 @@ public static class SystemControl
     }
     public static string BuildRawEmail(string to, string subject, string body)
     {
-        string raw = $"To: {to}\r\nSubject: {subject}\r\n" +
+        string raw = $"To: {HeaderSafe(to)}\r\nSubject: {HeaderSafe(subject)}\r\n" +
                      "Content-Type: text/plain; charset=UTF-8\r\n\r\n" + body;
         return Convert.ToBase64String(Encoding.UTF8.GetBytes(raw))
             .Replace('+', '-').Replace('/', '_').TrimEnd('=');
@@ -509,8 +506,12 @@ public static class SystemControl
             using var reader = new StreamReader(ssl, Encoding.ASCII);
             using var writer = new StreamWriter(ssl, Encoding.ASCII) { AutoFlush = true };
             await reader.ReadLineAsync(ct);
-            string user = (s.ImapUser).Replace("\"", "");
-            await writer.WriteLineAsync($"a1 LOGIN \"{user}\" \"{pw.Replace("\"", "")}\"");
+            // M5: IMAP quoted-string escaping; CRLF refused outright.
+            if (s.ImapUser.Contains('\r') || s.ImapUser.Contains('\n') ||
+                pw.Contains('\r') || pw.Contains('\n'))
+                return "IMAP user/password e newline ache, Sir. Settings check koro.";
+            string Esc(string v) => v.Replace("\\", "\\\\").Replace("\"", "\\\"");
+            await writer.WriteLineAsync($"a1 LOGIN \"{Esc(s.ImapUser)}\" \"{Esc(pw)}\"");
             string login = await reader.ReadLineAsync(ct) ?? "";
             if (!login.Contains("a1 OK")) return "IMAP login failed, Sir. Settings check koro.";
             await writer.WriteLineAsync("a2 EXAMINE INBOX");
@@ -539,8 +540,8 @@ public static class SystemControl
         try
         {
             string url = imageUrl != null
-                ? $"https://graph.facebook.com/v21.0/{s.FacebookPageId}/photos"
-                : $"https://graph.facebook.com/v21.0/{s.FacebookPageId}/feed";
+                ? $"https://graph.facebook.com/v21.0/{Uri.EscapeDataString(s.FacebookPageId)}/photos"
+                : $"https://graph.facebook.com/v21.0/{Uri.EscapeDataString(s.FacebookPageId)}/feed";
             var form = new Dictionary<string, string>
             {
                 ["access_token"] = tok,
@@ -565,7 +566,7 @@ public static class SystemControl
         try
         {
             using var create = await Http.PostAsync(
-                $"https://graph.facebook.com/v21.0/{s.InstagramUserId}/media",
+                $"https://graph.facebook.com/v21.0/{Uri.EscapeDataString(s.InstagramUserId)}/media",
                 new FormUrlEncodedContent(new Dictionary<string, string>
                 {
                     ["access_token"] = tok, ["image_url"] = imageUrl, ["caption"] = caption
@@ -576,7 +577,7 @@ public static class SystemControl
             using var doc = JsonDocument.Parse(createBody);
             string creationId = doc.RootElement.GetProperty("id").GetString() ?? "";
             using var publish = await Http.PostAsync(
-                $"https://graph.facebook.com/v21.0/{s.InstagramUserId}/media_publish",
+                $"https://graph.facebook.com/v21.0/{Uri.EscapeDataString(s.InstagramUserId)}/media_publish",
                 new FormUrlEncodedContent(new Dictionary<string, string>
                 {
                     ["access_token"] = tok, ["creation_id"] = creationId
@@ -686,7 +687,7 @@ public static class SystemControl
         {
             string text = t[5..];
             if (await RiskyGate(approver, "pc_type",
-                    $"Type this text into the focused app: \"{text[..Math.Min(120, text.Length)]}\"",
+                    $"Type this FULL text into the focused app:\n{text}",
                     "focused window") is string denied) return ("PC", denied);
             await Task.Delay(600, ct).ContinueWith(_ => { });
             if (EmergencyStop.IsStopped(gen)) return ("PC", "Stopped, Sir. Type kori nai.");

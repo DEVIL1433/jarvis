@@ -125,6 +125,7 @@ public static class Reasoning
         V42Settings s, ReasoningPlan plan, bool selfChecked)
     {
         string text = answer.Trim();
+        if (ToolSuggestion.LooksLikeToolJson(text)) return text; // never decorate tool JSON
         if (s.ShowConfidence && !Regex.IsMatch(text, @"(?i)confidence\s*[:=]?\s*\d+\s*%"))
         {
             int c = Confidence(q, text, source, selfChecked);

@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, title TEXT, status TEXT
     {
         fact = fact.Trim().TrimEnd('.');
         if (fact.Length == 0) return -1;
+        if (SecretRedactor.ContainsSecret(fact)) return -2; // H7: never store secrets
         if (fact.Length > 300) fact = fact[..300];
         using var c = Open();
         using (var dup = c.CreateCommand())
@@ -231,6 +232,18 @@ CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, title TEXT, status TEXT
             .ToList();
     }
 
+    // H8: count first so caller can approval-gate multi-delete.
+    public int CountForgetMatches(string match)
+    {
+        match = match.Trim();
+        if (match.Length == 0) return 0;
+        using var c = Open();
+        using var cmd = c.CreateCommand();
+        cmd.CommandText = @"SELECT COUNT(*) FROM memory_facts
+            WHERE lower(fact) LIKE '%' || lower($m) || '%' ESCAPE '\'";
+        cmd.Parameters.AddWithValue("$m", LikeEscape.Escape(match));
+        return Convert.ToInt32(cmd.ExecuteScalar());
+    }
     // Forget facts matching text (substring, case-insensitive). Returns count.
     public int Forget(string match)
     {
@@ -238,8 +251,9 @@ CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, title TEXT, status TEXT
         if (match.Length == 0) return 0;
         using var c = Open();
         using var cmd = c.CreateCommand();
-        cmd.CommandText = "DELETE FROM memory_facts WHERE lower(fact) LIKE '%' || lower($m) || '%'";
-        cmd.Parameters.AddWithValue("$m", match);
+        cmd.CommandText = @"DELETE FROM memory_facts
+            WHERE lower(fact) LIKE '%' || lower($m) || '%' ESCAPE '\'";
+        cmd.Parameters.AddWithValue("$m", LikeEscape.Escape(match));
         int n = cmd.ExecuteNonQuery();
         _cardCacheAt = DateTime.MinValue;
         return n;
@@ -284,8 +298,8 @@ CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, title TEXT, status TEXT
             using var c = Open();
             using var cmd = c.CreateCommand();
             cmd.CommandText = @"SELECT role,text,created_at FROM messages
-                WHERE lower(text) LIKE '%' || lower($q) || '%' ORDER BY id DESC LIMIT $n";
-            cmd.Parameters.AddWithValue("$q", query.Trim());
+                WHERE lower(text) LIKE '%' || lower($q) || '%' ESCAPE '\' ORDER BY id DESC LIMIT $n";
+            cmd.Parameters.AddWithValue("$q", LikeEscape.Escape(query.Trim()));
             cmd.Parameters.AddWithValue("$n", n);
             using var r = cmd.ExecuteReader();
             while (r.Read())

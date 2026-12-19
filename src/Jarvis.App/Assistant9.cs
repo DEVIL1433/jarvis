@@ -733,15 +733,46 @@ public static class SkillsStore9
         string? url = GithubRawUrl(input);
         if (url == null)
             return (null, "use owner/repo/path/skill.json or a github.com/raw URL");
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(20) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("JarvisNew/4.2");
-        using var resp = await http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, ct);
-        if (!resp.IsSuccessStatusCode)
-            return (null, $"GitHub download failed HTTP {(int)resp.StatusCode}");
-        if (resp.Content.Headers.ContentLength > 64 * 1024)
-            return (null, "skill file too big (64 KB limit)");
-        string json = await resp.Content.ReadAsStringAsync(ct);
-        return ParseSkillJson(json, url);
+        // M7: no auto-redirect off raw.githubusercontent.com, streamed cap.
+        using var http = new HttpClient(new HttpClientHandler
+            { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20) };
+        http.DefaultRequestHeaders.UserAgent.ParseAdd("JarvisNew/4.7");
+        string current = url;
+        for (int hop = 0; hop <= 3; hop++)
+        {
+            if (!Uri.TryCreate(current, UriKind.Absolute, out var uri) ||
+                uri.Scheme != "https" || uri.Port != 443 ||
+                !string.IsNullOrEmpty(uri.UserInfo) ||
+                !uri.Host.Equals("raw.githubusercontent.com",
+                    StringComparison.OrdinalIgnoreCase))
+                return (null, "skill URL host not allowed");
+            using var resp = await http.GetAsync(uri,
+                HttpCompletionOption.ResponseHeadersRead, ct);
+            if ((int)resp.StatusCode is >= 300 and < 400 &&
+                resp.Headers.Location != null)
+            {
+                current = resp.Headers.Location.IsAbsoluteUri
+                    ? resp.Headers.Location.ToString()
+                    : new Uri(uri, resp.Headers.Location).ToString();
+                continue;
+            }
+            if (!resp.IsSuccessStatusCode)
+                return (null, $"GitHub download failed HTTP {(int)resp.StatusCode}");
+            await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+            var buffer = new byte[64 * 1024 + 1];
+            int total = 0;
+            while (total < buffer.Length)
+            {
+                int read = await stream.ReadAsync(
+                    buffer.AsMemory(total, buffer.Length - total), ct);
+                if (read == 0) break;
+                total += read;
+            }
+            if (total > 64 * 1024)
+                return (null, "skill file too big (64 KB limit)");
+            return ParseSkillJson(Encoding.UTF8.GetString(buffer, 0, total), url);
+        }
+        return (null, "too many redirects");
     }
 }
 
@@ -758,29 +789,10 @@ public static class DeepResearch
         topic + " latest information",
         topic + " pros cons risks"
     };
-    public static bool IsPrivateIp(IPAddress ip)
-    {
-        if (IPAddress.IsLoopback(ip)) return true;
-        byte[] b = ip.GetAddressBytes();
-        if (ip.AddressFamily == AddressFamily.InterNetwork)
-            return b[0] == 10 || b[0] == 127 || b[0] == 0 ||
-                   (b[0] == 172 && b[1] >= 16 && b[1] <= 31) ||
-                   (b[0] == 192 && b[1] == 168) ||
-                   (b[0] == 169 && b[1] == 254);
-        return ip.IsIPv6LinkLocal || ip.IsIPv6SiteLocal ||
-               ip.Equals(IPAddress.IPv6Loopback);
-    }
-    static async Task<bool> PublicHttpsAsync(Uri uri, CancellationToken ct)
-    {
-        if (uri.Scheme != "https") return false;
-        if (uri.Host is "localhost" or "") return false;
-        try
-        {
-            var addresses = await Dns.GetHostAddressesAsync(uri.Host, ct);
-            return addresses.Length > 0 && addresses.All(a => !IsPrivateIp(a));
-        }
-        catch { return false; }
-    }
+    // H6: mapped-IPv6/ULA/CGNAT/link-local/documentation all non-public.
+    public static bool IsPrivateIp(IPAddress ip) => SsrfGuard.IsNonPublic(ip);
+    static Task<bool> PublicHttpsAsync(Uri uri, CancellationToken ct) =>
+        SsrfGuard.PublicHttpsAsync(uri, ct); // https+443, no userinfo
     public static string HtmlToText(string html)
     {
         string noScript = Regex.Replace(html,
@@ -1254,8 +1266,7 @@ public static class Dictation
         };
         SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
-    public static string Clean(string heard) =>
-        Regex.Replace((heard ?? "").Trim().Trim('"'), @"\s+", " ");
+    public static string Clean(string heard) => DictationPlus.Clean(heard);
 }
 
 // ---------------- Command router for features 1-9 ----------------
@@ -1433,7 +1444,7 @@ public static class Assistant9
             if (cfg == null || !cfg.Enabled)
                 return ("MCP", $"MCP server '{name}' not found/enabled, Sir. Say 'mcp status'.");
             if (!await Approve(approver, "mcp_call",
-                    $"Start MCP '{cfg.Name}' ({cfg.Command} {string.Join(" ", cfg.Args)}) and call tool '{tool}' with {argsJson}",
+                    $"Start MCP '{cfg.Name}' ({cfg.Command} {string.Join(" ", cfg.Args)}) and call tool '{tool}' with FULL args:\n{SecretRedactor.Redact(argsJson)}",
                     cfg.Name + "/" + tool))
                 return ("MCP", "Denied, Sir. MCP call kori nai.");
             try
@@ -1542,8 +1553,9 @@ public static class Assistant9
                 return ("Plugin", $"Plugin '{name}' not found or invalid, Sir. Say 'list plugins'.");
             if (!await Approve(approver, "plugin_sandbox",
                     $"Run plugin '{plugin.Name}' in sandbox. Permissions: " +
-                    $"{string.Join(",", plugin.Permissions)}. Steps: " +
-                    string.Join(",", plugin.Steps.Select(s => s.Tool)),
+                    $"{string.Join(",", plugin.Permissions)}. FULL steps+args:\n" +
+                    SecretRedactor.Redact(string.Join("\n", plugin.Steps.Select(s =>
+                        s.Tool + " " + JsonSerializer.Serialize(s.Args)))),
                     plugin.Path))
                 return ("Plugin", "Denied, Sir. Plugin run kori nai.");
             progress?.Invoke($"Running plugin '{plugin.Name}' in sandbox, Sir…");

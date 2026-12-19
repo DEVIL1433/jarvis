@@ -914,8 +914,19 @@ public static class Program
                 Check("providers-v45-all-keys", pfails.Count == 0, string.Join(",", pfails));
                 var scfails = SystemControl.SelfTest();
                 Check("sysctl-v46-system-control", scfails.Count == 0, string.Join(",", scfails));
-                Check("prod-version-about", AppInfo.Version == "4.6.0.0" &&
-                    AppInfo.AboutText().Contains("4.6.0.0"));
+                var priceFails = PriceAnswer.SelfTest();
+                Check("price-v461-intent", priceFails.Count == 0, string.Join(",", priceFails));
+                var leak = "{\"tool\":\"open_url\",\"args\":{\"url\":\"https://www.bing.com/ck/a?x=1\"}}\nConfidence: 53% — I am not fully sure, Sir.";
+                Check("tooljson-v461-no-leak",
+                    ToolSuggestion.TryParse(leak)?.tool == "open_url" &&
+                    !ToolSuggestion.Sanitize(leak, "fallback answer here").Contains("bing.com") &&
+                    !Router.SuggestionAllowed("what is the gold price", "open_url",
+                        new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
+                    PriceIntent.Parse("what is the gold price")?.Kind == "gold");
+                Check("prod-version-about", AppInfo.Version == "4.7.0.0" &&
+                    AppInfo.AboutText().Contains("4.7.0.0"));
+                var v47fails = V47.SelfTest();
+                Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;

@@ -186,6 +186,7 @@ public static class Fuzzy
         "disable", "plugin", "sandbox", "context", "feedback",
         "email", "gmail", "inbox", "website", "facebook", "instagram",
         "post", "trade", "watchlist", "paper", "market", "price",
+        "dollar", "euro", "pound", "bitcoin", "ethereum", "crypto",
         "quote", "audit", "permission", "emergency", "visit", "control", "host",
     };
 

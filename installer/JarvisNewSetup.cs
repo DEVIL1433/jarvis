@@ -1,4 +1,4 @@
-// Jarvis New Setup v4.6.0.0 — GUI installer + uninstaller (same source).
+// Jarvis New Setup v4.7.0.0 — GUI installer + uninstaller (same source).
 // Clean Dark Pro style, orange accent. User-scope only, NO admin:
 // installs to %LOCALAPPDATA%\JarvisNew, Desktop + Start Menu shortcuts,
 // HKCU uninstall registry entry. Upgrade keeps all user data (database,
@@ -30,14 +30,14 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Jarvis New Setup")]
 [assembly: AssemblyProduct("Jarvis New")]
-[assembly: AssemblyVersion("4.6.0.0")]
-[assembly: AssemblyFileVersion("4.6.0.0")]
+[assembly: AssemblyVersion("4.7.0.0")]
+[assembly: AssemblyFileVersion("4.7.0.0")]
 
 namespace JarvisNewSetup
 {
     static class Program
     {
-        public const string Version = "4.6.0.0";
+        public const string Version = "4.7.0.0";
         public const string Magic = "JARVISNWPAYLOAD1"; // 16 bytes
         public static readonly Color Bg = Color.FromArgb(17, 17, 19);
         public static readonly Color Panel = Color.FromArgb(28, 28, 32);
@@ -173,8 +173,25 @@ namespace JarvisNewSetup
             "brain-key-custom.dpapi", "brain-setup.json",
             "voice-settings.json", "tool-settings.json", "hologram-settings.json",
             "agent-settings.json", "cyber-settings.json", "production-settings.json",
-            "skills", "plugins", "models", "captures"
+            "skills", "plugins", "models", "captures",
+            // v4.7 M10: every settings/state/secret file is user data
+            "assistant-settings.json", "v42-settings.json", "web-settings.json",
+            "reasoning-cache.json", "answer-cache.json", "skills-store-state.json",
+            "assistant10.json", "dictation-dictionary.json", "dictation-history.json",
+            "monitor-settings.json", "rag-index.json", "voice-id-profile.json",
+            "router-telemetry.json", "jarvis.log", "selftest.log"
         };
+        // Patterns: secret-*.dpapi, brain-key*.dpapi, *-settings.json
+        static bool IsDataItem(string name)
+        {
+            foreach (string item in DataItems)
+                if (string.Equals(item, name, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            string n = name.ToLowerInvariant();
+            return (n.StartsWith("secret-") && n.EndsWith(".dpapi")) ||
+                   (n.StartsWith("brain-key") && n.EndsWith(".dpapi")) ||
+                   n.EndsWith("-settings.json") || n.EndsWith(".dpapi");
+        }
 
         public static bool IsJarvisNewFolder(string dir)
         {
@@ -184,8 +201,9 @@ namespace JarvisNewSetup
                 Environment.SpecialFolder.LocalApplicationData);
             // Folder must be JarvisNew* under LocalAppData. This can never
             // match old Jarvis (%LOCALAPPDATA%\Jarvis).
+            string localFull = Path.GetFullPath(local).TrimEnd('\\') + "\\";
             return name.StartsWith("JarvisNew", StringComparison.OrdinalIgnoreCase) &&
-                   Path.GetFullPath(dir).StartsWith(Path.GetFullPath(local),
+                   Path.GetFullPath(dir).StartsWith(localFull,
                        StringComparison.OrdinalIgnoreCase);
         }
 
@@ -260,7 +278,8 @@ namespace JarvisNewSetup
                 {
                     string path = p.MainModule.FileName;
                     if (path != null && Path.GetFullPath(path).StartsWith(
-                            Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                            Path.GetFullPath(target).TrimEnd('\\') + "\\",
+                            StringComparison.OrdinalIgnoreCase))
                     {
                         log.Line("Closing running Jarvis New from target folder (pid " + p.Id + ")");
                         p.Kill();
@@ -277,7 +296,17 @@ namespace JarvisNewSetup
             string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
             string backup = Path.Combine(target, "backup-before-fresh-" + stamp);
             bool any = false;
-            foreach (string item in DataItems)
+            var items = new List<string>(DataItems);
+            try
+            {
+                foreach (string f in Directory.GetFiles(target))
+                {
+                    string n = Path.GetFileName(f);
+                    if (IsDataItem(n) && !items.Contains(n)) items.Add(n);
+                }
+            }
+            catch { }
+            foreach (string item in items)
             {
                 string src = Path.Combine(target, item);
                 if (!File.Exists(src) && !Directory.Exists(src)) continue;
@@ -340,19 +369,45 @@ namespace JarvisNewSetup
                 if (opt.Fresh) FreshBackupData(target, log);
 
                 int files = 0; long bytes = 0;
+                // H5 zip-slip: trailing-separator prefix, caps, reparse reject.
+                string targetFull = Path.GetFullPath(target).TrimEnd('\\') + "\\";
                 using (var zip = ZipFile.OpenRead(payloadZip))
                 {
                     int total = zip.Entries.Count;
                     log.Line("Payload files=" + total);
+                    if (total > 20000)
+                    { log.Line("FAIL: payload too many files"); return false; }
                     foreach (var entry in zip.Entries)
                     {
                         if (string.IsNullOrEmpty(entry.Name)) continue;
-                        string dest = Path.GetFullPath(Path.Combine(target,
-                            entry.FullName.Replace('/', '\\')));
-                        if (!dest.StartsWith(Path.GetFullPath(target),
+                        string rel = entry.FullName.Replace('/', '\\');
+                        if (Path.IsPathRooted(rel) || rel.Contains(":") ||
+                            rel.StartsWith("\\"))
+                        { log.Line("FAIL: unsafe payload path " + entry.FullName); return false; }
+                        string dest = Path.GetFullPath(Path.Combine(target, rel));
+                        if (!dest.StartsWith(targetFull,
                                 StringComparison.OrdinalIgnoreCase))
                         { log.Line("FAIL: unsafe payload path " + entry.FullName); return false; }
-                        Directory.CreateDirectory(Path.GetDirectoryName(dest));
+                        if (entry.Length > 1073741824L || bytes + entry.Length > 2147483648L)
+                        { log.Line("FAIL: payload size cap"); return false; }
+                        // Reject reparse points (junction/symlink) anywhere
+                        // on the existing path below target.
+                        string parent = Path.GetDirectoryName(dest);
+                        bool reparse = false;
+                        for (string cur = parent;
+                             cur != null && cur.Length >= targetFull.Length - 1;
+                             cur = Path.GetDirectoryName(cur))
+                        {
+                            if (Directory.Exists(cur) &&
+                                (File.GetAttributes(cur) & FileAttributes.ReparsePoint) != 0)
+                            { reparse = true; break; }
+                            if (string.Equals(cur.TrimEnd('\\') + "\\", targetFull,
+                                    StringComparison.OrdinalIgnoreCase)) break;
+                        }
+                        if (reparse || (File.Exists(dest) &&
+                            (File.GetAttributes(dest) & FileAttributes.ReparsePoint) != 0))
+                        { log.Line("FAIL: reparse point in payload path " + entry.FullName); return false; }
+                        Directory.CreateDirectory(parent);
                         entry.ExtractToFile(dest, true);
                         files++; bytes += entry.Length;
                         if (progress != null && total > 0)
@@ -503,7 +558,8 @@ namespace JarvisNewSetup
                 foreach (string entry in Directory.GetFileSystemEntries(target))
                 {
                     string name = Path.GetFileName(entry);
-                    if (keep.Contains(name)) { log.Line("Kept data: " + name); continue; }
+                    if (keep.Contains(name) || (opt.KeepData && IsDataItem(name)))
+                    { log.Line("Kept data: " + name); continue; }
                     if (string.Equals(Path.GetFullPath(entry), Path.GetFullPath(self),
                             StringComparison.OrdinalIgnoreCase)) continue;
                     if (Directory.Exists(entry)) Directory.Delete(entry, true);

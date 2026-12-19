@@ -3,6 +3,34 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.7.0] - 2026-12-20
+
+### Security
+- Secret redaction gate: passwords/OTP/API keys/tokens/cards/JWT are masked before chat, memory, notes, audit and log storage; secrets are refused as memories; clipboard audit records length only.
+- Approval queue: approvals are FIFO, one shown at a time — a click can only resolve the shown request; emergency stop denies the whole queue.
+- Phone LAN: 8 KB body cap, CSRF custom-header + Origin check, PIN lockout (5 fails / 5 min), new PINs must be 8+ characters, and permission/mail/post/trade requests from phone need approval on the PC.
+- Update download: asset basename pattern, SHA-256 digest required, GitHub host allowlist on every redirect, 800 MB cap, never overwrites an existing Downloads file.
+- Installer: zip-slip trailing-separator check, entry/size caps, reparse-point (junction/symlink) rejection; fresh/keep-data now covers `secret-*.dpapi`, `brain-key*.dpapi` and every `*-settings.json`.
+- SSRF: IPv4-mapped IPv6, ULA, CGNAT, link-local/metadata, documentation and benchmarking ranges blocked; public fetch is https + port 443 + no userinfo.
+- Forget: LIKE wildcards escaped; deleting more than one memory needs approval. Email header CRLF stripped, IMAP quoting escaped, URL path segments escaped. Skill GitHub fetch: no off-host redirects, streamed 64 KB cap. LAN scan: your own private subnet only.
+- Code run shows the FULL code in approval and is honestly labelled not-a-sandbox (env scrubbed, temp folder, 5 s timeout); MCP/plugin approvals show full arguments/steps.
+
+### Added
+- Price for any item ("iPhone 15 price", "how much is a PS5") answered directly from web snippets — never tool JSON, never a bare URL. Tool-JSON detection covers case/single-quote/function-call variants.
+- Dictation dictionary (`add dictation word x = y`), filler-word removal, local dictation history (last 20).
+- MCP catalog with filter and approval-gated import (imported disabled).
+- Monitor agents (opt-in): battery, listening-port, download and calendar change notifications.
+- Local RAG (opt-in): index a Desktop/Downloads/Documents folder, cited answers from your files, nothing uploaded.
+- Voice-ID enrolment/check from a WAV file — a local speaker filter, honestly not security.
+- Memory viewer/graph list and local router telemetry (counts/latency only, no text stored).
+
+## [4.6.1] - 2026-12-20
+
+### Fixed
+- Price questions for everything (gold, silver, crypto, stocks, currency) now answer directly with real market data (Stooq, CoinGecko, Frankfurter/ECB) in USD and INR where relevant — never a URL, never tool JSON in chat.
+- Brain tool JSON can never leak to the user: embedded JSON is parsed, streaming hides it, confidence/reasoning lines are not added to tool JSON, and every reply passes a final sanitizer.
+- Questions never open a URL or run a tool; a blocked tool suggestion falls back to a direct web/brain answer instead of a capability list.
+
 ## [4.6.0] - 2026-12-20
 
 ### Added

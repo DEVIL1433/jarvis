@@ -1000,9 +1000,18 @@ public static class CyberCommands
             Regex.IsMatch(t, @"^scan\s+(subnet\s+)?\d+\.\d+\.\d+\.0/24$"))
         {
             string? subnet = Regex.Match(t, @"\d+\.\d+\.\d+\.0/24").Value;
-            if (subnet.Length == 0) subnet = CyberScope.LocalSubnet24();
-            if (subnet == null)
+            string? localSubnet = CyberScope.LocalSubnet24();
+            if (localSubnet == null)
                 return new CyberResult("I cannot find your private LAN subnet, Sir. Connect to WiFi/ethernet first.");
+            // M8: LAN scan = your own private subnet only, nothing else.
+            if (subnet.Length > 0 && subnet != localSubnet)
+            {
+                Audit("cyber_scope_lan_scan", "subnet=" + subnet, 3, false,
+                    "not local subnet " + localSubnet);
+                return new CyberResult(
+                    $"Blocked, Sir. LAN scan only your own subnet {localSubnet} — {subnet} is not it.");
+            }
+            subnet = localSubnet;
             var req = new ApprovalRequest("cyber_lan_scan", 2,
                 $"Defensive LAN scan of YOUR subnet {subnet}: ping sweep + common-port connect check, rate-limited. No exploit, no login attempts.",
                 subnet);
@@ -1046,6 +1055,21 @@ public static class CyberCommands
                 return new CyberResult(
                     $"Blocked, Sir. {host} is outside your PC/LAN. Only scan systems you own or have written permission for. " +
                     $"If this is your authorised lab target, say exactly: scan host {host} I confirm I am authorised");
+            }
+            // M8: private target must sit inside your own local /24.
+            if (scope == ScanScope.PrivateLan)
+            {
+                string? local24 = CyberScope.LocalSubnet24();
+                byte[] ib = SsrfGuard.Unwrap(ip).GetAddressBytes();
+                bool inLocal = local24 != null && ib.Length == 4 &&
+                    local24.StartsWith($"{ib[0]}.{ib[1]}.{ib[2]}.");
+                if (!inLocal)
+                {
+                    Audit("cyber_scope_scan", $"host={host} ip={ip}", 3, false,
+                        "private but not local subnet");
+                    return new CyberResult(
+                        $"Blocked, Sir. {host} ({ip}) is private but not in your local subnet {local24 ?? "(unknown)"}. LAN scan is local-only.");
+                }
             }
             if (scope != ScanScope.Localhost)
             {

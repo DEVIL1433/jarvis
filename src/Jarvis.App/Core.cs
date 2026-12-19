@@ -51,7 +51,7 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT INTO messages(conversation_id,role,text,created_at) VALUES(1,$r,$t,$d)";
         cmd.Parameters.AddWithValue("$r", role);
-        cmd.Parameters.AddWithValue("$t", text);
+        cmd.Parameters.AddWithValue("$t", SecretRedactor.Redact(text)); // H7
         cmd.Parameters.AddWithValue("$d", DateTimeOffset.Now.ToString("o"));
         cmd.ExecuteNonQuery();
     }
@@ -126,8 +126,10 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
                 SaveChat("user", payload);
                 SaveChat("jarvis", brain.Text);
             }
+            string safeReply = ToolSuggestion.Sanitize(brain.Text,
+                "Sir, answer ta thik moto pelam na. Abar bolo.");
             WriteLineRaw(server, "v1|ok|" + brain.Brain + "|" +
-                brain.Text.Replace("\r", " ").Replace("\n", " "));
+                safeReply.Replace("\r", " ").Replace("\n", " "));
             try { server.WaitForPipeDrain(); } catch { }
             Log("core done");
             return 0;
@@ -170,7 +172,7 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
             Directory.CreateDirectory(DataDir);
             string path = Path.Combine(DataDir, "jarvis.log");
             LogRotation.Rotate(path, 2_000_000, keep: 3); // M8 log rotation
-            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {msg}\n");
+            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {SecretRedactor.Redact(msg)}\n"); // H7
         }
         catch { }
     }

@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
 
     public static string Sanitize(string s)
     {
-        s = Regex.Replace(s, @"(?i)(key|password|token|secret)\s*[:=]\s*\S+", "$1=•••");
+        s = SecretRedactor.Redact(s); // H7
         s = s.Replace("\r", " ").Replace("\n", " ");
         return s.Length > 200 ? s[..200] + "…" : s;
     }
@@ -220,7 +220,7 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         using var c = Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT INTO notes(text,created_at) VALUES($t,$c); SELECT last_insert_rowid();";
-        cmd.Parameters.AddWithValue("$t", text);
+        cmd.Parameters.AddWithValue("$t", SecretRedactor.Redact(text)); // H7
         cmd.Parameters.AddWithValue("$c", DateTimeOffset.Now.ToString("o"));
         return Convert.ToInt64(cmd.ExecuteScalar());
     }
@@ -658,7 +658,9 @@ public sealed class ToolExecutor
                 DryRun = args.TryGetValue("dryRun", out var d) && d == "1"
             };
             string text = await def.Handler(args, ctx);
-            _store.Audit(toolId, summary, def.Level, approved, "ok: " + text);
+            // H7: clipboard content never enters audit — length only.
+            _store.Audit(toolId, summary, def.Level, approved,
+                toolId == "clipboard_read" ? $"ok: clipboard chars={text.Length}" : "ok: " + text);
             return new ToolResult(true, text, def.Level, approved);
         }
         catch (Exception ex)
@@ -1235,22 +1237,84 @@ public static class ToolIntent
 // registry only; unknown/blocked tools are refused by the executor.
 public static class ToolSuggestion
 {
+    // True when text is/contains tool JSON — must NEVER reach the user.
+    // Case variants + single quotes + function-call shapes all count.
+    public static bool LooksLikeToolJson(string? text) =>
+        text != null && Regex.IsMatch(text,
+            @"(?i)\{\s*[""']?(tool|name|action|function)[""']?\s*:\s*[""'][a-z_][a-z0-9_]*[""']\s*[,}]");
+    // Balanced-brace extract of first {..."tool"...} object (args nest).
+    public static string? ExtractToolJson(string text)
+    {
+        int start = text.IndexOf('{');
+        while (start >= 0)
+        {
+            int depth = 0; bool inStr = false, esc = false;
+            for (int i = start; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (esc) { esc = false; continue; }
+                if (c == '\\' && inStr) { esc = true; continue; }
+                if (c == '"') inStr = !inStr;
+                else if (!inStr && c == '{') depth++;
+                else if (!inStr && c == '}' && --depth == 0)
+                {
+                    string obj = text[start..(i + 1)];
+                    if (LooksLikeToolJson(obj))
+                        return obj;
+                    break;
+                }
+            }
+            start = text.IndexOf('{', start + 1);
+        }
+        return null;
+    }
+    public static string Sanitize(string text, string fallback)
+    {
+        if (!LooksLikeToolJson(text)) return text;
+        string clean = text;
+        while (ExtractToolJson(clean) is string obj)
+            clean = clean.Replace(obj, "");
+        clean = Regex.Replace(clean, @"(?im)^\s*confidence\s*:\s*\d+%.*$", "").Trim();
+        // Tool JSON carried a URL: that URL must never reach the user.
+        clean = Regex.Replace(clean, @"https?://\S+", "").Trim();
+        clean = Regex.Replace(clean, @"(?i)\b(www\.)?(bing|google|duckduckgo)\.com/\S*", "").Trim();
+        return clean.Length > 20 ? clean : fallback;
+    }
     public static (string tool, Dictionary<string, string> args)? TryParse(string brainReply)
     {
         string s = brainReply.Trim();
         if (s.StartsWith("```"))
             s = Regex.Replace(s, @"^```(?:json)?\s*|\s*```$", "", RegexOptions.IgnoreCase).Trim();
-        if (!s.StartsWith("{") || !s.EndsWith("}")) return null;
+        // v4.6.1: JSON may be embedded / followed by a confidence line
+        // (the gold-price leak). Extract the first {..."tool"...} object.
+        if (!s.StartsWith("{") || !s.EndsWith("}"))
+        {
+            string? obj = ExtractToolJson(s);
+            if (obj == null) return null;
+            s = obj;
+        }
         try
         {
+            // Single-quoted pseudo-JSON from small models: normalise quotes.
+            if (s.Contains('\'') && !s.Contains('"')) s = s.Replace('\'', '"');
             using var doc = JsonDocument.Parse(s);
             var root = doc.RootElement;
-            if (!root.TryGetProperty("tool", out var toolEl) ||
-                toolEl.ValueKind != JsonValueKind.String) return null;
+            JsonElement toolEl = default; bool hasTool = false;
+            foreach (var prop in root.EnumerateObject())
+                if (prop.Name.Equals("tool", StringComparison.OrdinalIgnoreCase) ||
+                    prop.Name.Equals("name", StringComparison.OrdinalIgnoreCase) ||
+                    prop.Name.Equals("action", StringComparison.OrdinalIgnoreCase))
+                { toolEl = prop.Value; hasTool = true; break; }
+            if (!hasTool || toolEl.ValueKind != JsonValueKind.String) return null;
             string tool = toolEl.GetString()!.Trim().ToLowerInvariant();
             var args = new Dictionary<string, string>();
-            if (root.TryGetProperty("args", out var argsEl) &&
-                argsEl.ValueKind == JsonValueKind.Object)
+            JsonElement argsEl = default; bool hasArgs = false;
+            foreach (var prop in root.EnumerateObject())
+                if (prop.Name.Equals("args", StringComparison.OrdinalIgnoreCase) ||
+                    prop.Name.Equals("arguments", StringComparison.OrdinalIgnoreCase) ||
+                    prop.Name.Equals("parameters", StringComparison.OrdinalIgnoreCase))
+                { argsEl = prop.Value; hasArgs = true; break; }
+            if (hasArgs && argsEl.ValueKind == JsonValueKind.Object)
                 foreach (var p in argsEl.EnumerateObject())
                     args[p.Name] = p.Value.ValueKind == JsonValueKind.String
                         ? p.Value.GetString() ?? "" : p.Value.ToString();

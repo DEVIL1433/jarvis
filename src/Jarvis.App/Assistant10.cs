@@ -92,11 +92,15 @@ public sealed class AssistantSettings
         }
         catch { return null; }
     }
-    public void SetPhonePin(string pin)
+    // H3: NEW pins must be 8+ chars. Existing shorter pins still verify
+    // (CheckPhonePin) so nobody is locked out; Settings asks to upgrade.
+    public bool SetPhonePin(string pin)
     {
+        if (pin == null || pin.Length < 8) return false;
         byte[] salt = RandomNumberGenerator.GetBytes(16);
         byte[] hash = SHA256.HashData(salt.Concat(Encoding.UTF8.GetBytes(pin)).ToArray());
         SaveSecret("phone-pin", Convert.ToBase64String(salt) + ":" + Convert.ToBase64String(hash));
+        return true;
     }
     public bool CheckPhonePin(string pin)
     {
@@ -473,6 +477,12 @@ public static class CodeHelper
                 RedirectStandardError = true, CreateNoWindow = true,
                 WorkingDirectory = dir
             };
+            // Not a sandbox: runs as the user. Scrub secret-looking env,
+            // temp cwd, 5s timeout; approval shows the FULL code.
+            foreach (string key in psi.Environment.Keys.ToList())
+                if (Regex.IsMatch(key, @"(?i)(key|token|secret|password|credential|auth)"))
+                    psi.Environment.Remove(key);
+            psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1";
             using var p = Process.Start(psi);
             if (p == null) return $"Could not start {exe}, Sir. Is it installed?";
             var outTask = p.StandardOutput.ReadToEndAsync();
@@ -483,6 +493,7 @@ public static class CodeHelper
             string o = (await outTask).Trim(), e = (await errTask).Trim();
             if (o.Length > 1500) o = o[..1500] + "…";
             if (e.Length > 800) e = e[..800] + "…";
+            o = SecretRedactor.Redact(o); e = SecretRedactor.Redact(e);
             return (o.Length > 0 ? "Output:\n" + o : "No output, Sir.") +
                    (e.Length > 0 ? "\nError:\n" + e : "") + $"\n(exit {p.ExitCode})";
         }
@@ -667,16 +678,44 @@ public static class PhoneControl
             {
                 await Reply(ctx, 200, Page, "text/html"); return;
             }
-            using var reader = new StreamReader(ctx.Request.InputStream);
-            string body = await reader.ReadToEndAsync();
-            using var doc = JsonDocument.Parse(body);
+            // H3: CSRF (custom header + Origin/Referer must be our host),
+            // JSON only, body cap, PIN lockout.
+            string? host = ctx.Request.Headers["Host"];
+            if (!PhoneGuard.CsrfOk(ctx.Request.Headers["Origin"],
+                    ctx.Request.Headers["Referer"], host,
+                    ctx.Request.Headers["X-Jarvis-Phone"]) ||
+                !(ctx.Request.ContentType ?? "").StartsWith(
+                    "application/json", StringComparison.OrdinalIgnoreCase))
+            { await Reply(ctx, 403, JsonSerializer.Serialize(new { reply = "Forbidden" })); return; }
+            if (PhoneGuard.IsLockedOut(ip))
+            { await Reply(ctx, 429, JsonSerializer.Serialize(new { reply = "Locked out. 5 minute pore try koro." })); return; }
+            if (ctx.Request.ContentLength64 > PhoneGuard.MaxBodyBytes)
+            { await Reply(ctx, 413, JsonSerializer.Serialize(new { reply = "Too big" })); return; }
+            var buffer = new byte[PhoneGuard.MaxBodyBytes + 1];
+            int total = 0;
+            while (total < buffer.Length)
+            {
+                int read = await ctx.Request.InputStream.ReadAsync(
+                    buffer.AsMemory(total, buffer.Length - total));
+                if (read == 0) break;
+                total += read;
+            }
+            if (total > PhoneGuard.MaxBodyBytes)
+            { await Reply(ctx, 413, JsonSerializer.Serialize(new { reply = "Too big" })); return; }
+            using var doc = JsonDocument.Parse(Encoding.UTF8.GetString(buffer, 0, total));
             string pin = doc.RootElement.TryGetProperty("pin", out var p) ? p.GetString() ?? "" : "";
             string text = doc.RootElement.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
             if (!AssistantSettings.Load().CheckPhonePin(pin))
-            { await Reply(ctx, 401, JsonSerializer.Serialize(new { reply = "Wrong PIN" })); return; }
+            {
+                PhoneGuard.RecordFail(ip);
+                await Reply(ctx, 401, JsonSerializer.Serialize(new { reply = "Wrong PIN" }));
+                return;
+            }
+            PhoneGuard.RecordSuccess(ip);
             if (text.Length == 0 || text.Length > 500)
             { await Reply(ctx, 400, JsonSerializer.Serialize(new { reply = "Bad text" })); return; }
             string reply = Handler != null ? await Handler(text) : "Jarvis busy, Sir.";
+            reply = ToolSuggestion.Sanitize(reply, "Sir, answer ta pelam na.");
             await Reply(ctx, 200, JsonSerializer.Serialize(new { reply }));
         }
         catch { try { await Reply(ctx, 500, "error"); } catch { } }
@@ -687,6 +726,8 @@ public static class PhoneControl
         byte[] bytes = Encoding.UTF8.GetBytes(body);
         ctx.Response.StatusCode = code;
         ctx.Response.ContentType = type + "; charset=utf-8";
+        ctx.Response.Headers["Cache-Control"] = "no-store";
+        ctx.Response.Headers["X-Content-Type-Options"] = "nosniff";
         await ctx.Response.OutputStream.WriteAsync(bytes);
         ctx.Response.Close();
     }
@@ -697,7 +738,7 @@ public static class PhoneControl
 <input id=txt placeholder='hello / morning briefing / remind me...' style='width:100%;padding:14px;font-size:18px;margin-top:10px'>
 <button onclick=send() style='width:100%;padding:14px;font-size:18px;margin-top:10px;background:#0a5cff;color:white;border:0;border-radius:10px'>Send</button>
 <pre id=out style='white-space:pre-wrap;margin-top:16px'></pre>
-<script>async function send(){out.textContent='...';let r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({pin:pin.value,text:txt.value})});let j=await r.json().catch(()=>({reply:'error'}));out.textContent=j.reply}</script>";
+<script>async function send(){out.textContent='...';let r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Jarvis-Phone':'1'},body:JSON.stringify({pin:pin.value,text:txt.value})});let j=await r.json().catch(()=>({reply:'error'}));out.textContent=j.reply}</script>";
 }
 
 public static class Connectors
@@ -834,7 +875,8 @@ public static class SmartHome
 
 public static class AutoUpdate
 {
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromMinutes(10) };
+    static readonly HttpClient Http = new(new HttpClientHandler
+        { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(10) };
     public sealed record Release(string Tag, string Url, string AssetUrl,
         string AssetName, string? Digest);
     public static async Task<Release?> LatestAsync(CancellationToken ct = default)
@@ -878,28 +920,77 @@ public static class AutoUpdate
     }
     public static async Task<string> DownloadAsync(Release rel, CancellationToken ct = default)
     {
+        // H4: basename pattern, digest REQUIRED, host allowlist on every
+        // redirect hop, size cap, never overwrite an existing file.
+        string? safeName = UpdateGuard.SafeAssetName(rel.AssetName);
+        if (safeName == null) return "Update asset name safe na, Sir. Download kori nai.";
+        if (!UpdateGuard.DigestOk(rel.Digest))
+            return "Update digest nai, Sir. Hash verify chara download kori na.";
+        if (!Uri.TryCreate(rel.AssetUrl, UriKind.Absolute, out var uri) ||
+            !UpdateGuard.HostAllowed(uri))
+            return "Update URL host allowed na, Sir. Download kori nai.";
         string dir = Path.Combine(Environment.GetFolderPath(
             Environment.SpecialFolder.UserProfile), "Downloads");
-        string dst = Path.Combine(dir, rel.AssetName);
-        using var req = new HttpRequestMessage(HttpMethod.Get, rel.AssetUrl);
-        req.Headers.UserAgent.ParseAdd("JarvisNew");
-        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
-        resp.EnsureSuccessStatusCode();
-        await using (var fs = File.Create(dst + ".tmp"))
-            await resp.Content.CopyToAsync(fs, ct);
-        if (!string.IsNullOrEmpty(rel.Digest) && rel.Digest.StartsWith("sha256:"))
+        Directory.CreateDirectory(dir);
+        string dst = UpdateGuard.UniquePath(dir, safeName);
+        string tmp = dst + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
+        try
         {
-            string hash;
-            await using (var fs = File.OpenRead(dst + ".tmp"))
-                hash = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct)).ToLowerInvariant();
-            if (hash != rel.Digest[7..].ToLowerInvariant())
+            for (int hop = 0; hop <= 5; hop++)
             {
-                File.Delete(dst + ".tmp");
-                return "Download hash mismatch, Sir. File deleted. Safe na, install kori nai.";
+                using var req = new HttpRequestMessage(HttpMethod.Get, uri);
+                req.Headers.UserAgent.ParseAdd("JarvisNew");
+                using var resp = await Http.SendAsync(req,
+                    HttpCompletionOption.ResponseHeadersRead, ct);
+                if ((int)resp.StatusCode is >= 300 and < 400 &&
+                    resp.Headers.Location != null)
+                {
+                    uri = resp.Headers.Location.IsAbsoluteUri
+                        ? resp.Headers.Location : new Uri(uri, resp.Headers.Location);
+                    if (!UpdateGuard.HostAllowed(uri))
+                        return "Update redirect host allowed na, Sir. Download kori nai.";
+                    continue;
+                }
+                resp.EnsureSuccessStatusCode();
+                if (resp.Content.Headers.ContentLength > UpdateGuard.MaxBytes)
+                    return "Update file too big, Sir. Download kori nai.";
+                long total = 0;
+                await using (var fs = File.Create(tmp))
+                await using (var stream = await resp.Content.ReadAsStreamAsync(ct))
+                {
+                    var buf = new byte[81920];
+                    int read;
+                    while ((read = await stream.ReadAsync(buf, ct)) > 0)
+                    {
+                        total += read;
+                        if (total > UpdateGuard.MaxBytes)
+                        {
+                            fs.Close();
+                            File.Delete(tmp);
+                            return "Update file too big, Sir. Deleted.";
+                        }
+                        await fs.WriteAsync(buf.AsMemory(0, read), ct);
+                    }
+                }
+                string hash;
+                await using (var fs = File.OpenRead(tmp))
+                    hash = Convert.ToHexString(
+                        await SHA256.HashDataAsync(fs, ct)).ToLowerInvariant();
+                if (hash != rel.Digest![7..].ToLowerInvariant())
+                {
+                    File.Delete(tmp);
+                    return "Download hash mismatch, Sir. File deleted. Safe na, install kori nai.";
+                }
+                File.Move(tmp, dst, overwrite: false);
+                return dst;
             }
+            return "Update download: too many redirects, Sir.";
         }
-        File.Move(dst + ".tmp", dst, true);
-        return dst;
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 }
 
@@ -1079,8 +1170,9 @@ public static class Assistant10
             if (CodeHelper.DangerReason(code) is string bad)
                 return ("Code", $"Blocked, Sir. Code e risky part ache: {bad}. Safe snippet chara run kori na.");
             if (!await Approve(approver, "code_run",
-                    $"Run last {lang} code block in sandbox (5s timeout, temp folder)",
-                    code[..Math.Min(120, code.Length)]))
+                    $"Run last {lang} code. NOT a sandbox — runs as you, temp folder, " +
+                    $"env scrubbed, 5s timeout. FULL code:\n{code}",
+                    $"{lang} code ({code.Length} chars)"))
                 return ("Code", "Denied, Sir. Run kori nai.");
             return ("Code", await CodeHelper.RunAsync(code, lang));
         }
@@ -1163,8 +1255,9 @@ public static class Assistant10
         Check("update-newer", AutoUpdate.IsNewer("v99.0.0") && !AutoUpdate.IsNewer("v1.0.0"));
         string tmp = Path.Combine(Path.GetTempPath(), "jarvis-a10-" + Guid.NewGuid().ToString("N")[..6]);
         var s = new AssistantSettings(tmp);
-        s.SetPhonePin("1234");
-        Check("phone-pin", s.CheckPhonePin("1234") && !s.CheckPhonePin("9999"));
+        Check("phone-pin-short-refused", !s.SetPhonePin("1234"));
+        s.SetPhonePin("12345678");
+        Check("phone-pin", s.CheckPhonePin("12345678") && !s.CheckPhonePin("99999999"));
         s.SaveSecret("ha-token", "dummy-token");
         Check("secret-dpapi", s.LoadSecret("ha-token") == "dummy-token");
         try { Directory.Delete(tmp, true); } catch { }

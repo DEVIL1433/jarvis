@@ -593,7 +593,7 @@ public sealed class TaskStore
     }
 
     // On startup: tasks left 'running' by a crash/close become 'interrupted'.
-    // They are never auto-resumed; the user says "resume task".
+    // They are never auto-resumed; dynamo says "resume task".
     public int MarkInterrupted()
     {
         try

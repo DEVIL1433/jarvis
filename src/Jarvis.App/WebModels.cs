@@ -5,7 +5,7 @@ using System.Text.RegularExpressions;
 
 namespace Jarvis.App;
 
-// v2.8 web model library (the user idea): unknown hologram object ->
+// v2.8 web model library (dynamo idea): unknown hologram object ->
 // search free no-key web catalogs -> download .glb -> validate ->
 // save into models\library with metadata -> show. Next time offline.
 //
@@ -104,24 +104,83 @@ public static class WebModels
             "https://raw.githubusercontent.com/memoriesrohit/avatar-studio/main/models/priya_casual.glb",
             "Microsoft Rocketbox via avatar-studio (GitHub)", "MIT (Microsoft Rocketbox Avatar Library)"),
         Three("Xbot", "xbot character android", "three.js example model (see three.js repo credits)"),
+        Khronos("GlamVelvetSofa", "glam velvet sofa couch furniture",
+                "CC-BY 4.0 (Wayfair, via Khronos)"),
+        Khronos("Suzanne", "suzanne monkey head ape",
+                "Per-model licence, see Khronos model README"),
+        Three("LeePerrySmith", "head bust face scan portrait",
+              "CC-BY 3.0 (Lee Perry-Smith / Infinite Realities, via three.js)",
+              "LeePerrySmith/LeePerrySmith.glb"),
+        Three("LittlestTokyo", "littlest tokyo city street japan",
+              "CC-BY (Glen Fox, via three.js)"),
     };
 
-    // v3.0 "realistic sports car" -> detailed web GLB before procedural
+    // Common objects with a known-good detailed GLB in the catalog:
+    // token -> (catalog query, honest label). Checked against catalog
+    // keywords so MatchCatalog picks the intended model.
+    static readonly Dictionary<string, (string query, string label)>
+        PremiumObjects = new()
+    {
+        ["fox"] = ("fox", "fox"), ["horse"] = ("horse", "horse"),
+        ["flamingo"] = ("flamingo", "flamingo"),
+        ["parrot"] = ("parrot", "parrot"), ["stork"] = ("stork", "stork"),
+        ["fish"] = ("barramundi fish", "fish"),
+        ["shoe"] = ("shoe", "shoe"), ["sneaker"] = ("shoe", "sneaker"),
+        ["watch"] = ("chronograph watch", "watch"),
+        ["wristwatch"] = ("chronograph watch", "watch"),
+        ["chair"] = ("sheen chair", "chair"),
+        ["armchair"] = ("sheen chair", "armchair"),
+        ["sofa"] = ("glam velvet sofa", "sofa"),
+        ["couch"] = ("glam velvet sofa", "sofa"),
+        ["camera"] = ("antique camera", "camera"),
+        ["lamp"] = ("stained glass lamp", "lamp"),
+        ["lantern"] = ("lantern", "lantern"),
+        ["cup"] = ("teacup", "cup"), ["teacup"] = ("teacup", "teacup"),
+        ["mug"] = ("teacup", "cup"),
+        ["helmet"] = ("flight helmet", "flight helmet"),
+        ["avocado"] = ("avocado", "avocado"),
+        ["boombox"] = ("boombox", "boombox"),
+        ["speaker"] = ("boombox", "speaker"),
+        ["radio"] = ("boombox", "radio"),
+        ["bottle"] = ("water bottle", "water bottle"),
+        ["truck"] = ("milk truck", "truck"),
+        ["van"] = ("milk truck", "delivery van"),
+        ["monkey"] = ("suzanne monkey", "monkey head"),
+        ["head"] = ("head bust", "head"),
+        ["bust"] = ("head bust", "bust"),
+        ["city"] = ("littlest tokyo", "city (Littlest Tokyo)"),
+        ["tokyo"] = ("littlest tokyo", "Littlest Tokyo"),
+        ["mosquito"] = ("mosquito amber", "mosquito in amber"),
+        ["dress"] = ("corset dress", "dress"),
+    };
+
+    // Objects whose premium version is our textured procedural mesh:
+    // never send these to the web catalog (earth/black hole/brain...).
+    static bool ProceduralPremium(string[] tok) =>
+        tok.Any(x => x is "earth" or "globe" or "world" or "moon" or
+            "sun" or "mars" or "jupiter" or "saturn" or "planet" or
+            "brain" or "galaxy" or "asteroid" or "blackhole") ||
+        (tok.Contains("black") && tok.Contains("hole")) ||
+        (tok.Contains("solar") && tok.Contains("system"));
+
+    // "realistic X" -> detailed web GLB first (procedural-premium
+    // objects stay procedural; HologramCommands sets realistic mode).
     public static string? RealisticQuery(string t)
     {
         if (!t.Contains("realistic") && !t.Contains("professional") &&
-            !t.Contains("detailed") && !t.Contains("real model")) return null;
+            !t.Contains("detailed") && !t.Contains("real model") &&
+            !t.Contains("premium")) return null;
+        string[] tok = Regex.Split(t, @"[^a-z0-9]+")
+            .Where(x => x.Length > 0).ToArray();
+        if (ProceduralPremium(tok)) return null;
         if (t.Contains("car")) return "car concept";
         if (t.Contains("robot")) return "robot expressive";
-        if (t.Contains("fox")) return "fox";
-        if (t.Contains("camera")) return "antique camera";
-        if (t.Contains("shoe")) return "shoe";
-        if (t.Contains("watch")) return "watch";
-        if (t.Contains("chair")) return "sheen chair";
+        foreach (string x in tok)
+            if (PremiumObjects.TryGetValue(x, out var hit)) return hit.query;
         return null;
     }
 
-    // v3.1 premium route (the user rejected procedural car): car /
+    // v3.1 premium route (dynamo rejected procedural car): car /
     // sports car / brand / robot show-commands load a REAL detailed
     // GLB (CarConcept CC0 / RobotExpressive CC0), never procedural.
     // three.js ferrari.glb was checked: Draco-compressed + 359k tris,
@@ -139,6 +198,10 @@ public static class WebModels
             "dakhao" or "kholo" or "open" or "load");
         bool realistic = tok.Any(x => x is "realistic" or "professional"
             or "detailed" or "premium" or "real");
+        // earth / black hole / moon / sun / planet / brain / galaxy:
+        // premium textured procedural route (HologramCommands), not web.
+        // Also stops "human brain" becoming a normal man.
+        if (ProceduralPremium(tok)) return null;
         var brands = new Dictionary<string, string>
         {
             ["bmw"] = "BMW-style sports car",
@@ -153,7 +216,7 @@ public static class WebModels
         bool carWord = brand != null || tok.Any(x => x is "car" or
             "vehicle" or "supercar" or "sports" or "care");
         bool shortPhrase = tok.Length <= 6;
-        // v3.4 normal human (the user: normal man/woman, shirt pant;
+        // v3.4 normal human (dynamo: normal man/woman, shirt pant;
         // soldier/dance models rejected as default). Rocketbox
         // normal man/woman in shirt + pant. "without shirt/pant"
         // = modest athletic outfit only (man: bare torso + trousers;
@@ -187,6 +250,13 @@ public static class WebModels
         // robot: RobotExpressive GLB rest pose has detached arms
         // (skinning/animation ignored) - procedural robot looks
         // better, so robot stays procedural. Checked render v3.1.1.
+        if (tok.Contains("robot")) return null;
+        // common objects with a detailed catalog GLB (fox, chair,
+        // sofa, watch, camera, lamp, shoe, horse, truck, ...)
+        foreach (string x in tok)
+            if (PremiumObjects.TryGetValue(x, out var hit) &&
+                (verb || realistic || shortPhrase))
+                return (hit.query, hit.label, realistic);
         return null;
     }
 
@@ -421,6 +491,71 @@ public static class WebModels
             path, slug, false, entry.Source, entry.License);
     }
 
+    // Offline/download-failed fallback: write the upgraded procedural
+    // mesh as a real GLB (materials+textures preserved by WriteGlb)
+    // so the user sees the right object, never a wrong placeholder.
+    // Metadata model="procedural-fallback" so the next online ask
+    // retries the real web model instead of caching the fallback.
+    static readonly Dictionary<string, string> ProceduralFallback = new()
+    {
+        ["car-concept"] = "car", ["sheen-chair"] = "chair",
+        ["glam-velvet-sofa"] = "sofa", ["antique-camera"] = "camera",
+        ["stained-glass-lamp"] = "lamp", ["lantern"] = "lamp",
+        ["teacup"] = "cup", ["chronograph-watch"] = "watch",
+        ["milk-truck"] = "truck", ["robot-expressive"] = "robot",
+        ["soldier"] = "robot", ["michelle"] = "robot",
+        ["normal-man"] = "robot", ["normal-woman"] = "robot",
+        ["athletic-man"] = "robot", ["athletic-woman"] = "robot",
+        ["earth"] = "earth", ["black-hole"] = "black hole",
+        ["moon"] = "moon", ["sun"] = "sun", ["brain"] = "brain",
+        ["planet"] = "planet", ["galaxy"] = "galaxy",
+        // closest procedural stand-in for every premium GLB route, so
+        // a failed download never shows a wrong object (e.g. a car)
+        ["fox"] = "penguin", ["horse"] = "penguin",
+        ["flamingo"] = "penguin", ["parrot"] = "penguin",
+        ["stork"] = "penguin", ["barramundi-fish"] = "penguin",
+        ["shoe"] = "cube", ["flight-helmet"] = "shield",
+        ["avocado"] = "sphere", ["boombox"] = "cube",
+        ["water-bottle"] = "cup", ["suzanne-monkey"] = "penguin",
+        ["head-bust"] = "robot", ["littlest-tokyo"] = "house",
+        ["mosquito-amber"] = "atom", ["corset-dress"] = "sofa",
+    };
+
+    static WebModelResult? TryProceduralFallback(ModelStore models,
+        string query, string reason)
+    {
+        string slug = Slug(query);
+        if (!ProceduralFallback.TryGetValue(slug, out string? obj) ||
+            !MeshLibrary.Builders.ContainsKey(obj))
+            return null;
+        try
+        {
+            string dir = LibraryDir(models);
+            Directory.CreateDirectory(dir);
+            string path = Path.Combine(dir, slug + ".glb");
+            var mesh = MeshLibrary.Build(obj);
+            GltfLoader.WriteGlb(mesh, path);
+            var meta = new
+            {
+                name = query, model = "procedural-fallback",
+                source = "Jarvis procedural premium",
+                url = "", license = "Jarvis built-in",
+                sha256 = "", bytes = new FileInfo(path).Length,
+                triangles = mesh.TriangleCount,
+                downloadedUtc = DateTime.UtcNow.ToString("o"),
+            };
+            File.WriteAllText(Path.Combine(dir, slug + ".json"),
+                JsonSerializer.Serialize(meta,
+                    new JsonSerializerOptions { WriteIndented = true }));
+            return new(true,
+                reason + $" Showing premium procedural {obj} for now, Sir. " +
+                "Ask again with internet for the real detailed model.",
+                path, slug, false, "Jarvis procedural premium",
+                "Jarvis built-in");
+        }
+        catch { return null; }
+    }
+
     public static async Task<WebModelResult> FetchAsync(string query,
         ModelStore models, Action<string>? progress = null,
         CancellationToken ct = default)
@@ -440,7 +575,8 @@ public static class WebModels
                     using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
                     string have = doc.RootElement.TryGetProperty("model", out var mv)
                         ? mv.GetString() ?? "" : "";
-                    if (have.Length > 0 && have != want.Name)
+                    if (have == "procedural-fallback" ||
+                        (have.Length > 0 && have != want.Name))
                     {
                         File.Delete(stale);
                         File.Delete(metaPath);
@@ -450,25 +586,42 @@ public static class WebModels
             catch { }
         }
         if (CachedPath(models, query) is string cached)
-            return new(true,
-                $"Showing {slug} from your library, Sir (downloaded before, offline).",
-                cached, slug, true, "your library", "");
+        {
+            bool fallbackCache = false;
+            try
+            {
+                string mp = Path.Combine(LibraryDir(models), slug + ".json");
+                fallbackCache = File.Exists(mp) &&
+                    File.ReadAllText(mp).Contains("procedural-fallback");
+            }
+            catch { }
+            if (!fallbackCache)
+                return new(true,
+                    $"Showing {slug} from your library, Sir (downloaded before, offline).",
+                    cached, slug, true, "your library", "");
+            // fallback cache: fall through and retry the web model;
+            // if still offline, TryProceduralFallback rewrites it.
+        }
         progress?.Invoke($"Searching web for {query} model, Sir…");
         var remote = await RemoteIndexAsync(ct);
         var entry = MatchCatalog(query, remote);
         if (entry == null)
-            return new(false,
-                $"No free {query} model found on the web catalogs, Sir.",
-                null, slug, false, "", "");
+            return TryProceduralFallback(models, query,
+                       $"No free {query} model found on the web catalogs, Sir.")
+                   ?? new(false,
+                       $"No free {query} model found on the web catalogs, Sir.",
+                       null, slug, false, "", "");
         progress?.Invoke($"Found {entry.Name}. Downloading, Sir…");
         byte[]? data;
         try { data = await GetBytesAsync(entry.Url, MaxBytes, ct); }
         catch (OperationCanceledException) { throw; }
         catch { data = null; }
         if (data == null)
-            return new(false,
-                $"Found {entry.Name} but download failed, Sir. Check internet and try again.",
-                null, slug, false, entry.Source, entry.License);
+            return TryProceduralFallback(models, query,
+                       $"Found {entry.Name} but download failed, Sir.")
+                   ?? new(false,
+                       $"Found {entry.Name} but download failed, Sir. Check internet and try again.",
+                       null, slug, false, entry.Source, entry.License);
         return SaveValidated(models, query, entry, data);
     }
 }

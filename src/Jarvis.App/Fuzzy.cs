@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace Jarvis.App;
 
-// v2.6.2 typo-tolerant commands. The user: 'settings' opens, 'setting'
+// v2.6.2 typo-tolerant commands. Dynamo: 'settings' opens, 'setting'
 // did not understand. Rule: safe commands just run after correction
 // (Levenshtein <=2, prefix, singular/plural, known aliases, voice
 // mishears). Did-you-mean ONLY when the corrected command is
@@ -148,6 +148,8 @@ public static class Fuzzy
         "lighthouse", "windmill", "satellite", "telescope", "microscope",
         "atom", "snowman", "penguin", "motorbike", "airplane", "mobile",
         "globe", "spaceship", "taj", "mahal", "music", "note",
+        "sql", "xss", "csrf", "sqli", "injection", "attack", "brain", "human", "woman", "man", "moon", "sun", "mars", "jupiter",
+        "saturn", "planet", "galaxy", "asteroid", "hole", "solar", "system",
         "red", "gold", "green", "purple", "cyan",
         "white", "black", "pink", "silver", "yellow",
         // common question / topic words (every-word correction)
@@ -173,6 +175,7 @@ public static class Fuzzy
         "really", "very", "just", "also", "only", "more", "most",
         "care", "call", "come", "gone", "done", "make", "take",
         "ping", "pong", "hi", "hey", "time", "date", "core",
+        "how", "do", "to", "is", "a", "an", "the", "can", "i",
     };
 
     // Heads after which the rest is a free-text argument: correct the

@@ -3,6 +3,12 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.1.0] - 2026-12-19
+
+### Fixed
+- Brain never dead-ends: Ollama auto-starts if installed, offline knowledge answers (XSS etc.), web-search extract fallback, short Gemini-key reminder.
+- Hologram quality: NASA Blue Marble Earth texture, black hole accretion disc (exact parser), human front 3/4 smooth shading, no default wireframe net, premium space/body objects, subdivision/smooth normals for all.
+
 ## [4.0.0] - 2026-12-19
 
 ### Added

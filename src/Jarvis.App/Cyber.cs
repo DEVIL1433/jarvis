@@ -18,7 +18,7 @@ namespace Jarvis.App;
 // Milestone 7 — cyber mode, DEFENSIVE / AUTHORISED ONLY.
 // Hard limits: no exploit, no brute force, no credential capture, no
 // deauth/evil-twin, no leaked data, no automated attack. Assessment and
-// defence on the user's own PC/lab only. Any network scan beyond localhost
+// defence on dynamo's own PC/lab only. Any network scan beyond localhost
 // needs a scope approval overlay naming the exact subnet/host, is
 // rate-limited, common-ports connect-check only, and audit-logged.
 
@@ -503,7 +503,7 @@ public static class CyberTools
     static readonly string[] CommonPasswords =
         { "password", "123456", "12345678", "qwerty", "letmein", "admin",
           "welcome", "monkey", "dragon", "football", "iloveyou", "abc123",
-          "jarvis", "the user", "india", "cricket" };
+          "jarvis", "dynamo", "india", "cricket" };
 
     public static (int score, string text) PasswordStrength(string pw)
     {

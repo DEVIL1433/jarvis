@@ -168,7 +168,7 @@ public static class OverlayGlass
     public static bool BlueAccentIsBlue => 0xFF > 0x2D; // B=255 R=45
 }
 
-// v2.6.3 mouse-wheel scroll (the user: wheel did nothing in chat).
+// v2.6.3 mouse-wheel scroll (dynamo: wheel did nothing in chat).
 // Pure math, selftested: wheel delta -> new offset, bottom detection,
 // auto-scroll only when already at bottom (never yank while reading old).
 public static class ChatScrollMath

@@ -2,7 +2,9 @@ using System.Numerics;
 using System.Text;
 using System.Text.Json;
 using Windows.UI;
+using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.Processing;
+using Color = Windows.UI.Color;
 
 namespace Jarvis.App;
 
@@ -16,14 +18,29 @@ namespace Jarvis.App;
 public sealed class DecodedTexture
 {
     public string Name = ""; public int Width, Height; public byte[] Rgba = Array.Empty<byte>();
+    // Bilinear wrap sampling (was nearest: blocky skin/earth texels).
     public (float r, float g, float b, float a) Sample(float u, float v)
     {
-        if (Width == 0 || Height == 0) return (1, 1, 1, 1);
+        if (Width == 0 || Height == 0 || Rgba.Length < Width * Height * 4)
+            return (1, 1, 1, 1);
         u -= MathF.Floor(u); v -= MathF.Floor(v);
-        int x = Math.Min(Width - 1, (int)(u * Width));
-        int y = Math.Min(Height - 1, (int)(v * Height));
-        int o = (y * Width + x) * 4;
-        return (Rgba[o] / 255f, Rgba[o + 1] / 255f, Rgba[o + 2] / 255f, Rgba[o + 3] / 255f);
+        float fx = u * Width - 0.5f, fy = v * Height - 0.5f;
+        int x0 = (int)MathF.Floor(fx), y0 = (int)MathF.Floor(fy);
+        float tx = fx - x0, ty = fy - y0;
+        int xa = ((x0 % Width) + Width) % Width, xb = (xa + 1) % Width;
+        int ya = Math.Clamp(y0, 0, Height - 1), yb = Math.Clamp(y0 + 1, 0, Height - 1);
+        (float r, float g, float b, float a) Px(int x, int y)
+        {
+            int o = (y * Width + x) * 4;
+            return (Rgba[o] / 255f, Rgba[o + 1] / 255f,
+                    Rgba[o + 2] / 255f, Rgba[o + 3] / 255f);
+        }
+        var p00 = Px(xa, ya); var p10 = Px(xb, ya);
+        var p01 = Px(xa, yb); var p11 = Px(xb, yb);
+        float L(float a, float b, float c, float d) =>
+            (a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty;
+        return (L(p00.r, p10.r, p01.r, p11.r), L(p00.g, p10.g, p01.g, p11.g),
+                L(p00.b, p10.b, p01.b, p11.b), L(p00.a, p10.a, p01.a, p11.a));
     }
 }
 
@@ -36,6 +53,11 @@ public sealed class MeshPart
     // v3.0 PBR material (glTF metallic/roughness + emissive + textures)
     public float Metallic, Roughness = 0.55f;
     public Color Emissive; public float EmissiveStrength;
+    // Premium-material flags: FresnelGlow = atmosphere/corona shell
+    // (colour+alpha only at the rim); Unlit = self-lit surface
+    // (accretion disc, sun, galaxy) that must not go dark on one side.
+    public float FresnelGlow;
+    public bool Unlit;
     public string MaterialName = "";
     public DecodedTexture? BaseTexture, NormalTexture, MetalRoughTexture;
     public readonly List<Vector3> V = new();
@@ -45,33 +67,76 @@ public sealed class MeshPart
     // v3.2 pooled render scratch (no per-frame array allocations)
     public Vector3[]? RTVerts, RTNorms;
     public Vector2[]? RTPos;
-    public (float r, float g, float b)[]? RTCols;
+    public (float r, float g, float b, float a)[]? RTCols;
     Vector3? _center;
     public Vector3 Center => _center ??= V.Count == 0 ? Vector3.Zero
         : V.Aggregate(Vector3.Zero, (s, v) => s + v) / V.Count;
-    // Smooth normals: weld duplicated vertices by position, average face
-    // normals. Sharp parts (glass panels, boxes) keep a crease threshold
-    // via face-normal weighting; result is visibly smooth on curved forms.
-    public void ComputeSmoothNormals()
+    // Crease-aware smooth normals: weld duplicated vertices by
+    // position, but only average face normals within ~55 degrees of
+    // each other. Curved forms (sphere, cylinder, human skin, car
+    // loft) shade smooth; box/panel edges stay sharp instead of
+    // melting into a blob (the old plain average did both wrong).
+    static (int, int, int) WeldKey(Vector3 v) => ((int)Math.Round(v.X * 4000),
+        (int)Math.Round(v.Y * 4000), (int)Math.Round(v.Z * 4000));
+
+    // Per-vertex crease-cluster average of incident face normals.
+    Vector3[] CreaseAverages()
     {
-        N.Clear();
-        var acc = new Dictionary<(int, int, int), Vector3>();
-        (int, int, int) Key(Vector3 v) => ((int)Math.Round(v.X * 4000),
-            (int)Math.Round(v.Y * 4000), (int)Math.Round(v.Z * 4000));
-        foreach (var t in T)
+        var byPos = new Dictionary<(int, int, int), List<Vector3>>();
+        var seedOf = new Vector3[V.Count];
+        var haveSeed = new bool[V.Count];
+        for (int i = 0; i < T.Count; i++)
         {
+            var t = T[i];
             var fn = Vector3.Cross(V[t.b] - V[t.a], V[t.c] - V[t.a]);
-            foreach (int i in new[] { t.a, t.b, t.c })
+            var unit = fn.LengthSquared() > 1e-14f
+                ? Vector3.Normalize(fn) : Vector3.UnitZ;
+            foreach (int vi in new[] { t.a, t.b, t.c })
             {
-                var k = Key(V[i]);
-                acc[k] = acc.TryGetValue(k, out var cur) ? cur + fn : fn;
+                if (vi < 0 || vi >= V.Count) continue;
+                if (!haveSeed[vi]) { seedOf[vi] = unit; haveSeed[vi] = true; }
+                var k = WeldKey(V[vi]);
+                if (!byPos.TryGetValue(k, out var list))
+                    byPos[k] = list = new List<Vector3>();
+                list.Add(unit);
             }
         }
-        foreach (var v in V)
+        var result = new Vector3[V.Count];
+        const float cosCrease = 0.57f; // ~55 degrees
+        for (int i = 0; i < V.Count; i++)
         {
-            var n = acc.TryGetValue(Key(v), out var a) && a.LengthSquared() > 1e-12f
-                ? Vector3.Normalize(a) : Vector3.UnitZ;
-            N.Add(n);
+            Vector3 seed = seedOf[i];
+            if (!haveSeed[i] || !byPos.TryGetValue(WeldKey(V[i]), out var list))
+            { result[i] = Vector3.UnitZ; continue; }
+            var acc = Vector3.Zero;
+            foreach (var fn in list)
+                if (Vector3.Dot(fn, seed) >= cosCrease) acc += fn;
+            result[i] = acc.LengthSquared() > 1e-12f
+                ? Vector3.Normalize(acc) : seed;
+        }
+        return result;
+    }
+
+    public void ComputeSmoothNormals()
+    {
+        var avg = CreaseAverages();
+        N.Clear(); N.AddRange(avg);
+        while (UV.Count < V.Count) UV.Add(Vector2.Zero);
+    }
+
+    // GLB/imported normals are often flat-shaded per face (faceted
+    // human/car). Blend each toward its crease-cluster average so
+    // organic surfaces go smooth while real creases survive.
+    public void SmoothExistingNormals(float blend = 0.72f)
+    {
+        if (N.Count != V.Count || V.Count == 0) { ComputeSmoothNormals(); return; }
+        var avg = CreaseAverages();
+        for (int i = 0; i < V.Count; i++)
+        {
+            if (Vector3.Dot(N[i], avg[i]) < 0.35f) continue; // hard edge / seam
+            var n = N[i] * (1 - blend) + avg[i] * blend;
+            N[i] = n.LengthSquared() > 1e-12f
+                ? Vector3.Normalize(n) : avg[i];
         }
         while (UV.Count < V.Count) UV.Add(Vector2.Zero);
     }
@@ -93,7 +158,7 @@ public sealed class Mesh
     public int TriangleCount => Parts.Sum(p => p.T.Count);
     Vector3[]? _samples;
     // v3.2 adaptive LOD: full mesh stays untouched (still frame = full
-    // quality the user accepted); decimated clones are used only while
+    // quality dynamo accepted); decimated clones are used only while
     // rotating/dragging/building. Cached per target, built once.
     readonly Dictionary<int, Mesh> _lods = new();
     readonly object _lodLock = new();
@@ -114,6 +179,7 @@ public sealed class Mesh
                 DoubleSided = p.DoubleSided, Metallic = p.Metallic,
                 Roughness = p.Roughness, Emissive = p.Emissive,
                 EmissiveStrength = p.EmissiveStrength,
+                FresnelGlow = p.FresnelGlow, Unlit = p.Unlit,
                 MaterialName = p.MaterialName,
                 BaseTexture = p.BaseTexture, NormalTexture = p.NormalTexture,
                 MetalRoughTexture = p.MetalRoughTexture,
@@ -206,6 +272,9 @@ public sealed class Mesh
             }
             cell *= 1.35f;
         }
+        // decimation leaves representative normals -> faceted motion;
+        // crease-smooth the LOD so rotating looks like the still frame
+        foreach (var part in Parts) part.SmoothExistingNormals(0.6f);
         Status += $" (decimated to {TriangleCount:N0} tris for smooth GPU)";
         return this;
     }
@@ -223,11 +292,18 @@ public sealed class Mesh
                 tris.Add((p, t, area)); total += area;
             }
         var pts = new Vector3[Math.Max(n, 3000)];
+        // cumulative-area table + binary search (was O(points x tris),
+        // a first-frame hitch on 50k-tri premium models)
+        var cum = new float[tris.Count];
+        float run = 0;
+        for (int i = 0; i < tris.Count; i++) { run += tris[i].area; cum[i] = run; }
         for (int i = 0; i < pts.Length; i++)
         {
-            float pick = (float)rnd.NextDouble() * total, acc = 0;
-            var chosen = tris[^1];
-            foreach (var tr in tris) { acc += tr.area; if (pick <= acc) { chosen = tr; break; } }
+            float pick = (float)rnd.NextDouble() * total;
+            int lo = 0, hi = cum.Length - 1;
+            while (lo < hi) { int mid = (lo + hi) / 2;
+                if (cum[mid] < pick) lo = mid + 1; else hi = mid; }
+            var chosen = tris[lo];
             float r1 = (float)Math.Sqrt(rnd.NextDouble()), r2 = (float)rnd.NextDouble();
             var (p, t, _) = chosen;
             pts[i] = p.V[t.a] * (1 - r1) + p.V[t.b] * (r1 * (1 - r2)) + p.V[t.c] * (r1 * r2);
@@ -247,7 +323,7 @@ public sealed class Mesh
         foreach (var p in Parts)
             for (int i = 0; i < p.V.Count; i++) p.V[i] = (p.V[i] - c) * s;
         Dimensions *= s;
-        foreach (var p in Parts) if (p.N.Count != p.V.Count) p.ComputeSmoothNormals();
+        foreach (var p in Parts) p.SmoothExistingNormals();
         return this;
     }
 }
@@ -259,35 +335,56 @@ public sealed class PartBuilder
     public PartBuilder(string name, Color color, byte alpha = 235, bool doubleSided = false)
     {
         Part = new MeshPart { Name = name, Base = color, Alpha = alpha, DoubleSided = doubleSided };
-        // v3.0 material inference by part name (PBR metallic/roughness)
+        // Material inference by part name (PBR metallic/roughness).
+        // Order matters: skin/cloth/organic before generic body/paint,
+        // self-lit space parts (sun/disc/galaxy) become Unlit.
         string n = name.ToLowerInvariant();
+        bool Has(params string[] words) => words.Any(w => n.Contains(w));
         (Part.Metallic, Part.Roughness) =
-            n.Contains("glass") || n.Contains("window") || n.Contains("visor") || n.Contains("cabin")
-                ? (0.1f, 0.08f)
-            : n.Contains("chrome") || n.Contains("hub") || n.Contains("rim") || n.Contains("spoke")
-                || n.Contains("blade") || n.Contains("silver") || n.Contains("metal")
-                || n.Contains("grille") || n.Contains("exhaust") || n.Contains("mirror")
-                ? (0.9f, 0.28f)
-            : n.Contains("body") || n.Contains("paint") || n.Contains("roof") || n.Contains("tank")
-                || n.Contains("fender") || n.Contains("spoiler") || n.Contains("door")
-                ? (0.35f, 0.32f)
-            : n.Contains("tire") || n.Contains("tyre") || n.Contains("wheel") || n.Contains("rubber")
-                || n.Contains("grip") || n.Contains("seat")
+            Has("glass", "window", "visor", "cabin", "lens", "crystal", "ice")
+                ? (0.05f, 0.07f)
+            : Has("chrome", "hub", "rim", "spoke", "blade", "silver", "metal",
+                  "grille", "exhaust", "mirror", "steel", "iron", "aluminium")
+                ? (0.92f, 0.22f)
+            : Has("gold") ? (1.0f, 0.30f)
+            : Has("skin", "face", "hand") ? (0.0f, 0.62f)
+            : Has("hair") ? (0.0f, 0.82f)
+            : Has("shirt", "trousers", "cloth", "fabric", "dress", "sofa",
+                  "cushion", "pillow", "blanket", "scarf", "canopy", "velvet")
                 ? (0.0f, 0.92f)
-            : n.Contains("gold") ? (1.0f, 0.32f)
-            : n.Contains("wood") || n.Contains("trunk") || n.Contains("walls") || n.Contains("roof tile")
-                ? (0.0f, 0.85f)
-            : (0.15f, 0.55f);
-        if (n.Contains("light") || n.Contains("eye") || n.Contains("bulb") ||
-            n.Contains("lamp") || n.Contains("flame") || n.Contains("led") ||
-            n.Contains("chest") || n.Contains("mouth"))
-        { Part.Emissive = color; Part.EmissiveStrength = 0.85f; Part.Roughness = 0.25f; }
-        if (n.Contains("glass") || n.Contains("window") || n.Contains("visor") || n.Contains("cabin"))
+            : Has("ocean", "water", "sea", "lake") ? (0.0f, 0.18f)
+            : Has("land", "leaf", "leaves", "grass", "bush", "tree", "earth",
+                  "planet", "moon", "mars", "rock", "stone", "sand", "brain",
+                  "snow", "cloud", "marble", "ceramic", "porcelain")
+                ? (0.0f, 0.72f)
+            : Has("body", "paint", "roof", "tank", "fender", "spoiler", "door",
+                  "hull", "fuselage", "plastic", "shell")
+                ? (0.30f, 0.30f)
+            : Has("tire", "tyre", "wheel", "rubber", "grip", "seat", "shoe",
+                  "boot", "strap", "leather")
+                ? (0.0f, 0.94f)
+            : Has("wood", "trunk", "walls", "roof tile", "paper", "pages",
+                  "book", "brick", "concrete")
+                ? (0.0f, 0.86f)
+            : (0.12f, 0.52f);
+        if (Has("light", "eye", "bulb", "lamp", "flame", "led", "chest",
+                "mouth", "beacon", "glow", "photon", "corona", "lava"))
+        { Part.Emissive = color; Part.EmissiveStrength = 0.9f; Part.Roughness = 0.25f; }
+        if (Has("sun", "accretion", "galaxy", "nebula", "starfield", "disc glow"))
+        { Part.Unlit = true; Part.Emissive = color; Part.EmissiveStrength = 0.55f; }
+        if (Has("glass", "window", "visor", "cabin", "lens"))
             Part.Alpha = Math.Min(alpha, (byte)165);
     }
     public PartBuilder Material(float metallic, float roughness, byte? alpha = null)
     { Part.Metallic = metallic; Part.Roughness = roughness;
       if (alpha != null) Part.Alpha = alpha.Value; return this; }
+    public PartBuilder Texture(DecodedTexture tex)
+    { Part.BaseTexture = tex; return this; }
+    public PartBuilder Fresnel(float strength)
+    { Part.FresnelGlow = strength; Part.DoubleSided = true; return this; }
+    public PartBuilder UnlitMat(float emissive = 0.55f)
+    { Part.Unlit = true; Part.Emissive = Part.Base;
+      Part.EmissiveStrength = emissive; return this; }
 
     int Add(Vector3 v) { Part.V.Add(v); return Part.V.Count - 1; }
     public PartBuilder Tri(Vector3 a, Vector3 b, Vector3 c)
@@ -320,7 +417,7 @@ public sealed class PartBuilder
         return (u, Vector3.Cross(a, u));
     }
 
-    public PartBuilder Cylinder(Vector3 p1, Vector3 p2, float r1, float r2 = -1, int seg = 18, bool caps = true)
+    public PartBuilder Cylinder(Vector3 p1, Vector3 p2, float r1, float r2 = -1, int seg = 28, bool caps = true)
     {
         if (r2 < 0) r2 = r1;
         var axis = p2 - p1; var (u, v) = Basis(axis);
@@ -338,10 +435,10 @@ public sealed class PartBuilder
         }
         return this;
     }
-    public PartBuilder Cone(Vector3 baseC, Vector3 tip, float r, int seg = 18)
+    public PartBuilder Cone(Vector3 baseC, Vector3 tip, float r, int seg = 28)
         => Cylinder(baseC, tip, r, 0.001f, seg);
 
-    public PartBuilder Sphere(Vector3 center, float r, int seg = 20, int rings = 14, Vector3 scale = default)
+    public PartBuilder Sphere(Vector3 center, float r, int seg = 32, int rings = 22, Vector3 scale = default)
     {
         if (scale == default) scale = Vector3.One;
         Vector3 P(int i, int j)
@@ -358,7 +455,124 @@ public sealed class PartBuilder
         return this;
     }
 
-    public PartBuilder Torus(Vector3 center, float bigR, float smallR, int seg = 28, int sides = 10,
+    // Vertex with explicit normal + UV (textured premium spheres/discs).
+    int AddUv(Vector3 v, Vector3 normal, Vector2 uv)
+    {
+        // keep N/UV aligned if plain Tri() verts came first in this part
+        while (Part.N.Count < Part.V.Count) Part.N.Add(Vector3.UnitZ);
+        while (Part.UV.Count < Part.V.Count) Part.UV.Add(Vector2.Zero);
+        Part.V.Add(v); Part.N.Add(normal); Part.UV.Add(uv);
+        return Part.V.Count - 1;
+    }
+    public PartBuilder QuadUv((Vector3 p, Vector3 n, Vector2 uv) a,
+                              (Vector3 p, Vector3 n, Vector2 uv) b,
+                              (Vector3 p, Vector3 n, Vector2 uv) c,
+                              (Vector3 p, Vector3 n, Vector2 uv) d)
+    {
+        int i = AddUv(a.p, a.n, a.uv), j = AddUv(b.p, b.n, b.uv),
+            k = AddUv(c.p, c.n, c.uv), l = AddUv(d.p, d.n, d.uv);
+        Part.T.Add((i, j, k)); Part.T.Add((i, k, l));
+        return this;
+    }
+
+    // Equirectangular UV sphere for generated planet textures.
+    // u = (lon+180)/360, v = (90-lat)/180; lonCentreDeg faces +Z
+    // (camera) at RotY=0, so the builder chooses the visible face.
+    public PartBuilder UvSphere(Vector3 center, float r, int seg = 96,
+                                int rings = 64, float lonCentreDeg = 0,
+                                Vector3 scale = default)
+    {
+        if (scale == default) scale = Vector3.One;
+        (Vector3 p, Vector3 n, Vector2 uv) P(int i, int j)
+        {
+            float u = i / (float)seg, v = j / (float)rings;
+            float lat = (0.5f - v) * MathF.PI;
+            float lon = (u * 360f - 180f - lonCentreDeg) * MathF.PI / 180f;
+            var dir = new Vector3(MathF.Cos(lat) * MathF.Sin(lon),
+                                  MathF.Sin(lat),
+                                  MathF.Cos(lat) * MathF.Cos(lon));
+            var p = center + new Vector3(dir.X * r * scale.X,
+                                         dir.Y * r * scale.Y,
+                                         dir.Z * r * scale.Z);
+            var n = Vector3.Normalize(new Vector3(dir.X / scale.X,
+                                                  dir.Y / scale.Y,
+                                                  dir.Z / scale.Z));
+            return (p, n, new Vector2(u, v));
+        }
+        for (int j = 0; j < rings; j++)
+            for (int i = 0; i < seg; i++)
+                QuadUv(P(i, j + 1), P(i + 1, j + 1), P(i + 1, j), P(i, j));
+        return this;
+    }
+
+    // Flat annulus (accretion disc / planet ring) in XZ, tilted by
+    // rotX/rotZ. UV: u around, v inner->outer for radial texture.
+    public PartBuilder Disc(Vector3 center, float rInner, float rOuter,
+                            int seg = 128, int rings = 10,
+                            float rotX = 0, float rotZ = 0,
+                            bool planarUv = false)
+    {
+        var m = Matrix4x4.CreateRotationX(rotX) * Matrix4x4.CreateRotationZ(rotZ)
+              * Matrix4x4.CreateTranslation(center);
+        var normal = Vector3.Normalize(Vector3.TransformNormal(Vector3.UnitY, m));
+        (Vector3 p, Vector3 n, Vector2 uv) P(int i, int j)
+        {
+            float a = i * MathF.Tau / seg;
+            float rr = rInner + (rOuter - rInner) * j / rings;
+            var local = new Vector3(rr * MathF.Cos(a), 0, rr * MathF.Sin(a));
+            var p = Xf(local, m);
+            var uv = planarUv
+                ? new Vector2(local.X / (2 * rOuter) + 0.5f,
+                              local.Z / (2 * rOuter) + 0.5f)
+                : new Vector2(i / (float)seg, j / (float)rings);
+            return (p, normal, uv);
+        }
+        for (int j = 0; j < rings; j++)
+            for (int i = 0; i < seg; i++)
+                QuadUv(P(i, j), P(i + 1, j), P(i + 1, j + 1), P(i, j + 1));
+        return this;
+    }
+
+    // Noise-displaced sphere (brain gyri, asteroid, rocky moon):
+    // radius modulated by layered sine noise; optional centre fissure
+    // groove along x=0 (brain hemispheres).
+    public PartBuilder DisplacedSphere(Vector3 center, float r, Vector3 scale,
+                                       float amp, float freq, int seed = 1,
+                                       int seg = 72, int rings = 48,
+                                       float fissure = 0)
+    {
+        float Noise(Vector3 d)
+        {
+            float n = MathF.Sin(d.X * freq + seed) *
+                      MathF.Sin(d.Y * freq * 1.31f + seed * 2.1f) *
+                      MathF.Sin(d.Z * freq * 0.87f + seed * 0.7f);
+            n += 0.55f * MathF.Sin(d.X * freq * 2.3f + d.Y * freq * 1.7f) *
+                          MathF.Sin(d.Z * freq * 2.1f - seed);
+            n += 0.28f * MathF.Sin((d.X + d.Y + d.Z) * freq * 4.1f + seed * 3f);
+            return n / 1.83f;
+        }
+        (Vector3 p, Vector3 n, Vector2 uv) P(int i, int j)
+        {
+            float th = i * MathF.Tau / seg, ph = j * MathF.PI / rings;
+            var dir = new Vector3(MathF.Sin(ph) * MathF.Cos(th),
+                                  MathF.Cos(ph),
+                                  MathF.Sin(ph) * MathF.Sin(th));
+            float rr = r * (1 + amp * Noise(dir));
+            if (fissure > 0)
+                rr *= 1 - fissure * MathF.Exp(-dir.X * dir.X * 90f) *
+                      Math.Clamp(dir.Y + 0.55f, 0, 1);
+            var p = center + new Vector3(dir.X * rr * scale.X,
+                                         dir.Y * rr * scale.Y,
+                                         dir.Z * rr * scale.Z);
+            return (p, dir, new Vector2(i / (float)seg, j / (float)rings));
+        }
+        for (int j = 0; j < rings; j++)
+            for (int i = 0; i < seg; i++)
+                QuadUv(P(i, j + 1), P(i + 1, j + 1), P(i + 1, j), P(i, j));
+        return this;
+    }
+
+    public PartBuilder Torus(Vector3 center, float bigR, float smallR, int seg = 48, int sides = 16,
                              float rotX = 0, float rotY = 0, float rotZ = 0, float arc = MathF.Tau)
     {
         var m = Matrix4x4.CreateRotationX(rotX) * Matrix4x4.CreateRotationY(rotY)
@@ -392,7 +606,7 @@ public sealed class PartBuilder
     }
 
     // Lathe profile (radius, y) around Y axis.
-    public PartBuilder Lathe((float r, float y)[] profile, Vector3 center, int seg = 22)
+    public PartBuilder Lathe((float r, float y)[] profile, Vector3 center, int seg = 40)
     {
         for (int j = 0; j < profile.Length - 1; j++)
             for (int i = 0; i < seg; i++)
@@ -408,7 +622,7 @@ public sealed class PartBuilder
     // v3.0 rounded box: subdivided faces pushed onto a rounded-corner
     // surface (bevelled edges, smooth normals) instead of a sharp cube.
     public PartBuilder RoundedBox(Vector3 center, Vector3 size, float radius,
-                                  float rotX = 0, float rotY = 0, float rotZ = 0, int sub = 3)
+                                  float rotX = 0, float rotY = 0, float rotZ = 0, int sub = 5)
     {
         var m = Matrix4x4.CreateRotationX(rotX) * Matrix4x4.CreateRotationY(rotY)
               * Matrix4x4.CreateRotationZ(rotZ) * Matrix4x4.CreateTranslation(center);
@@ -449,7 +663,7 @@ public sealed class PartBuilder
     // v3.0 loft: smooth body through rounded-rectangle cross-sections
     // along X. Each section: (x, centreY, halfHeight, halfWidth, corner).
     public PartBuilder Loft((float x, float cy, float hh, float hw, float corner)[] sections,
-                            int around = 36)
+                            int around = 48)
     {
         Vector3[] Ring((float x, float cy, float hh, float hw, float corner) s)
         {
@@ -487,12 +701,402 @@ public sealed class PartBuilder
         return this;
     }
 
-    public PartBuilder Tube(Vector3[] pts, float r, int seg = 12)
+    public PartBuilder Tube(Vector3[] pts, float r, int seg = 18)
     {
         for (int i = 0; i < pts.Length - 1; i++) Cylinder(pts[i], pts[i + 1], r, r, seg, caps: false);
-        foreach (var p in pts) Sphere(p, r, 10, 8);
+        foreach (var p in pts) Sphere(p, r, 16, 12);
         return this;
     }
+}
+
+// ---- Premium textures: Earth uses the real NASA Blue Marble
+// equirectangular map bundled as Assets/earth.jpg (see Earth below;
+// credit NASA Earth Observatory, public domain). The rest are
+// generated in code (cloud alpha, moon craters, accretion-disc
+// radial gradient, galaxy spiral). Cached once; sampled bilinearly
+// at subdivided vertices.
+public static class ProcTextures
+{
+    static float Hash(int x, int y, int seed)
+    {
+        uint h = (uint)(x * 374761393 + y * 668265263 + seed * 2246822519u);
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return ((h ^ (h >> 16)) & 0xFFFFFF) / 16777215f;
+    }
+    // Value-noise fbm, wraps in u so sphere seams match.
+    static float Fbm(float u, float v, int seed, int octaves = 5)
+    {
+        float sum = 0, amp = 1, tot = 0;
+        int gx = 4, gy = 2;
+        for (int o = 0; o < octaves; o++)
+        {
+            float fx = u * gx, fy = v * gy;
+            int x0 = (int)MathF.Floor(fx), y0 = (int)MathF.Floor(fy);
+            float tx = fx - x0, ty = fy - y0;
+            tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+            int Wrap(int x) => ((x % gx) + gx) % gx;
+            float a = Hash(Wrap(x0), y0, seed + o), b = Hash(Wrap(x0 + 1), y0, seed + o);
+            float c = Hash(Wrap(x0), y0 + 1, seed + o), d = Hash(Wrap(x0 + 1), y0 + 1, seed + o);
+            sum += ((a + (b - a) * tx) * (1 - ty) + (c + (d - c) * tx) * ty) * amp;
+            tot += amp; amp *= 0.55f; gx *= 2; gy *= 2;
+        }
+        return sum / tot;
+    }
+    static float Smooth(float a, float b, float x)
+    {
+        float t = Math.Clamp((x - a) / (b - a), 0, 1);
+        return t * t * (3 - 2 * t);
+    }
+    static byte B(float v) => (byte)Math.Clamp(v, 0, 255);
+    static DecodedTexture Make(string name, int w, int h,
+        Func<float, float, (float r, float g, float b, float a)> px)
+    {
+        var rgba = new byte[w * h * 4];
+        Parallel.For(0, h, y =>
+        {
+            for (int x = 0; x < w; x++)
+            {
+                var (r, g, b, a) = px((x + 0.5f) / w, (y + 0.5f) / h);
+                int o = (y * w + x) * 4;
+                rgba[o] = B(r); rgba[o + 1] = B(g); rgba[o + 2] = B(b);
+                rgba[o + 3] = B(a * 255);
+            }
+        });
+        return new DecodedTexture { Name = name, Width = w, Height = h, Rgba = rgba };
+    }
+    static (float r, float g, float b) Mix(
+        (float r, float g, float b) a, (float r, float g, float b) b, float t) =>
+        (a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t);
+
+    // Simplified continent coastlines (lon,lat), hand-authored.
+    static readonly (float lon, float lat)[][] Continents =
+    {
+        new[]{(-168f,65f),(-158f,71f),(-140f,70f),(-128f,70f),(-115f,68f),(-102f,69f),(-92f,66f),(-85f,66f),(-82f,60f),(-78f,58f),(-72f,58f),(-65f,52f),(-60f,47f),(-66f,44f),(-70f,42f),(-74f,40f),(-76f,36f),(-79f,33f),(-81f,29f),(-80f,25f),(-83f,27f),(-85f,30f),(-89f,30f),(-94f,30f),(-97f,27f),(-97f,23f),(-95f,19f),(-91f,19f),(-87f,21f),(-88f,16f),(-83f,9f),(-79f,9f),(-83f,14f),(-88f,14f),(-92f,15f),(-97f,16f),(-102f,18f),(-105f,21f),(-109f,24f),(-112f,29f),(-117f,33f),(-121f,35f),(-124f,40f),(-124f,46f),(-128f,51f),(-133f,56f),(-145f,60f),(-155f,59f),(-162f,61f),(-168f,65f)},
+        new[]{(-58f,64f),(-52f,60f),(-44f,60f),(-40f,63f),(-32f,68f),(-22f,70f),(-20f,76f),(-28f,80f),(-45f,80f),(-58f,76f),(-55f,70f),(-58f,64f)},
+        new[]{(-79f,9f),(-72f,12f),(-64f,10f),(-52f,5f),(-44f,-3f),(-35f,-8f),(-39f,-14f),(-40f,-21f),(-48f,-26f),(-52f,-33f),(-58f,-39f),(-65f,-41f),(-65f,-45f),(-67f,-50f),(-68f,-54f),(-71f,-54f),(-74f,-50f),(-73f,-44f),(-73f,-37f),(-71f,-30f),(-70f,-20f),(-70f,-15f),(-75f,-15f),(-79f,-8f),(-81f,-4f),(-80f,1f),(-77f,4f),(-79f,9f)},
+        new[]{(-6f,35f),(3f,37f),(10f,37f),(11f,34f),(20f,32f),(30f,31f),(34f,28f),(35f,24f),(38f,21f),(40f,15f),(43f,12f),(48f,11f),(51f,12f),(48f,5f),(42f,-2f),(40f,-10f),(39f,-18f),(35f,-24f),(31f,-29f),(26f,-34f),(19f,-35f),(16f,-29f),(13f,-20f),(12f,-15f),(13f,-7f),(9f,-1f),(6f,4f),(-3f,5f),(-8f,5f),(-13f,8f),(-16f,12f),(-17f,16f),(-16f,21f),(-15f,26f),(-10f,31f),(-6f,35f)},
+        new[]{(44f,-16f),(48f,-14f),(50f,-17f),(48f,-22f),(45f,-25f),(44f,-21f),(43f,-18f),(44f,-16f)},
+        new[]{(-9f,37f),(-9f,43f),(-2f,44f),(-4f,48f),(0f,50f),(5f,53f),(8f,55f),(10f,58f),(5f,59f),(5f,61f),(10f,64f),(14f,67f),(20f,69f),(28f,71f),(35f,68f),(45f,68f),(55f,69f),(68f,70f),(78f,72f),(92f,75f),(104f,77f),(114f,73f),(127f,72f),(140f,72f),(152f,70f),(163f,69f),(173f,67f),(179f,65f),(170f,60f),(162f,58f),(157f,52f),(151f,46f),(142f,43f),(141f,37f),(136f,35f),(129f,34f),(126f,38f),(122f,31f),(120f,26f),(113f,22f),(109f,18f),(107f,12f),(104f,8f),(101f,3f),(99f,7f),(97f,13f),(94f,17f),(91f,22f),(88f,22f),(84f,19f),(80f,14f),(77f,8f),(74f,14f),(70f,21f),(66f,25f),(61f,25f),(57f,27f),(52f,28f),(49f,30f),(51f,25f),(56f,24f),(59f,22f),(56f,17f),(50f,15f),(44f,13f),(42f,15f),(39f,20f),(35f,28f),(36f,34f),(30f,36f),(27f,37f),(26f,38f),(23f,36f),(22f,38f),(19f,41f),(16f,39f),(18f,40f),(15f,42f),(12f,44f),(8f,44f),(7f,44f),(3f,43f),(1f,40f),(-1f,38f),(-6f,36f),(-9f,37f)},
+        new[]{(-5f,50f),(-3f,53f),(-5f,56f),(-3f,58f),(-1f,55f),(1f,52f),(0f,51f),(-5f,50f)},
+        new[]{(131f,30f),(135f,32f),(138f,33f),(141f,34f),(143f,35f),(144f,38f),(145f,41f),(147f,44f),(145f,46f),(142f,42f),(140f,36f),(136f,33f),(132f,31f),(131f,30f)},
+        new[]{(95f,5f),(99f,2f),(103f,-2f),(106f,-5f),(102f,-4f),(97f,1f),(95f,5f)},
+        new[]{(109f,1f),(113f,3f),(117f,4f),(119f,1f),(117f,-3f),(112f,-3f),(109f,-1f),(109f,1f)},
+        new[]{(106f,-6f),(112f,-7f),(118f,-8f),(114f,-9f),(107f,-8f),(106f,-6f)},
+        new[]{(119f,-1f),(123f,0f),(124f,-3f),(120f,-5f),(119f,-3f),(119f,-1f)},
+        new[]{(131f,-1f),(137f,-2f),(143f,-4f),(148f,-7f),(150f,-10f),(145f,-8f),(139f,-7f),(133f,-4f),(131f,-1f)},
+        new[]{(120f,18f),(122f,16f),(121f,13f),(123f,10f),(121f,8f),(120f,12f),(119f,16f),(120f,18f)},
+        new[]{(114f,-22f),(113f,-26f),(115f,-33f),(118f,-35f),(124f,-33f),(130f,-32f),(135f,-35f),(138f,-36f),(140f,-38f),(145f,-38f),(150f,-37f),(153f,-31f),(153f,-26f),(151f,-22f),(149f,-20f),(146f,-19f),(143f,-15f),(142f,-11f),(141f,-14f),(140f,-18f),(136f,-15f),(135f,-12f),(132f,-11f),(129f,-14f),(126f,-14f),(122f,-17f),(118f,-20f),(114f,-22f)},
+        new[]{(167f,-45f),(171f,-42f),(174f,-39f),(176f,-37f),(178f,-37f),(175f,-40f),(172f,-43f),(168f,-47f),(167f,-45f)},
+    };
+
+    static float[] LandMask(int w, int h)
+    {
+        var mask = new float[w * h];
+        for (int y = 0; y < h; y++)
+        {
+            float lat = 90 - (y + 0.5f) / h * 180;
+            if (lat < -68) { for (int x = 0; x < w; x++) mask[y * w + x] = 1; continue; }
+            foreach (var poly in Continents)
+            {
+                var hits = new List<float>();
+                for (int i = 0; i < poly.Length - 1; i++)
+                {
+                    var (lon1, lat1) = poly[i]; var (lon2, lat2) = poly[i + 1];
+                    if ((lat1 <= lat && lat2 > lat) || (lat2 <= lat && lat1 > lat))
+                        hits.Add(lon1 + (lat - lat1) / (lat2 - lat1) * (lon2 - lon1));
+                }
+                hits.Sort();
+                for (int k = 0; k + 1 < hits.Count; k += 2)
+                {
+                    int x0 = Math.Max(0, (int)((hits[k] + 180) / 360 * w));
+                    int x1 = Math.Min(w - 1, (int)((hits[k + 1] + 180) / 360 * w));
+                    for (int x = x0; x <= x1; x++) mask[y * w + x] = 1;
+                }
+            }
+        }
+        return mask;
+    }
+    static float[] Blur(float[] src, int w, int h, int radius)
+    {
+        var tmp = new float[src.Length]; var dst = new float[src.Length];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                float s = 0;
+                for (int k = -radius; k <= radius; k++)
+                    s += src[y * w + ((x + k) % w + w) % w];
+                tmp[y * w + x] = s / (2 * radius + 1);
+            }
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                float s = 0;
+                for (int k = -radius; k <= radius; k++)
+                    s += tmp[Math.Clamp(y + k, 0, h - 1) * w + x];
+                dst[y * w + x] = s / (2 * radius + 1);
+            }
+        return dst;
+    }
+
+    // Earth texture: real NASA Blue Marble Next Generation (July
+    // 2004, topography + bathymetry), equirectangular, public
+    // domain. Credit: NASA Earth Observatory / Reto Stockli.
+    // Source: https://eoimages.gsfc.nasa.gov/images/imagerecords/
+    // 73000/73751/world.topo.bathy.200407.3x5400x2700.jpg
+    // (5400x2700, downscaled to 2048x1024 as Assets/earth.jpg,
+    // copied to output/publish by the csproj Content item).
+    // UVs already match: UvSphere u=(lon+180)/360, v=(90-lat)/180.
+    // If the asset is missing/corrupt, fall back to the generated
+    // continent texture below so Earth still renders offline.
+    static DecodedTexture? LoadEarthAsset()
+    {
+        try
+        {
+            string path = Path.Combine(AppContext.BaseDirectory,
+                                       "Assets", "earth.jpg");
+            if (!File.Exists(path)) return null;
+            using var image = SixLabors.ImageSharp.Image
+                .Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(path);
+            // sanity: equirectangular 2:1, big enough to be the
+            // real map (not a placeholder)
+            if (image.Width < 1024 ||
+                Math.Abs(image.Width - 2 * image.Height) > 2)
+                return null;
+            var rgba = new byte[image.Width * image.Height * 4];
+            image.CopyPixelDataTo(rgba);
+            return new DecodedTexture
+            {
+                Name = "earth-nasa-blue-marble",
+                Width = image.Width, Height = image.Height, Rgba = rgba,
+            };
+        }
+        catch { return null; }
+    }
+
+    static readonly Lazy<DecodedTexture> _earth = new(() =>
+        LoadEarthAsset() ?? GeneratedEarth());
+
+    static DecodedTexture GeneratedEarth()
+    {
+        const int w = 1024, h = 512;
+        var mask = LandMask(w, h);
+        var soft = Blur(mask, w, h, 2);
+        var coast = Blur(mask, w, h, 5);
+        return Make("earth-procedural", w, h, (u, v) =>
+        {
+            int x = Math.Min(w - 1, (int)(u * w)), y = Math.Min(h - 1, (int)(v * h));
+            float lat = 90 - v * 180, alon = Math.Abs(lat);
+            float n = Fbm(u, v, 7), n2 = Fbm(u, v, 13);
+            // fractal coast: noise breaks the straight polygon edges
+            float land = Smooth(0.40f, 0.60f, soft[y * w + x] + (n - 0.5f) * 0.34f);
+            float depth = 0.55f + 0.45f * n2;
+            var ocean = (8 + 22 * depth, 42 + 52 * depth, 96 + 78 * depth);
+            float shallow = Math.Clamp(coast[y * w + x] * 1.6f, 0, 1) * 0.45f;
+            ocean = Mix(ocean, (28f, 120f, 150f), shallow);
+            var green = (34f, 104f, 52f); var trop = (24f, 92f, 44f);
+            var cold = (96f, 104f, 78f); var dry = (168f, 132f, 70f);
+            var baseCol = (green.Item1 * (0.75f + 0.5f * n),
+                           green.Item2 * (0.75f + 0.5f * n),
+                           green.Item3 * (0.75f + 0.5f * n));
+            baseCol = Mix(baseCol, (trop.Item1 * (0.8f + 0.45f * n),
+                trop.Item2 * (0.8f + 0.45f * n), trop.Item3 * (0.8f + 0.45f * n)),
+                Smooth(24, 10, alon));
+            baseCol = Mix(baseCol, (cold.Item1 * (0.8f + 0.4f * n),
+                cold.Item2 * (0.8f + 0.4f * n), cold.Item3 * (0.8f + 0.4f * n)),
+                Smooth(46, 62, alon));
+            float desert = Math.Clamp(1 - Math.Abs(alon - 25) / 14f, 0, 1) *
+                           Math.Clamp(n * 1.7f - 0.35f, 0, 1);
+            baseCol = Mix(baseCol, dry, desert * 0.85f);
+            float shade = 0.82f + 0.36f * n2;
+            baseCol = (baseCol.Item1 * shade, baseCol.Item2 * shade,
+                       baseCol.Item3 * shade);
+            var col = Mix(ocean, baseCol, land);
+            float ice = Smooth(66 + 7 * n, 73 + 7 * n, alon);
+            col = Mix(col, (238f, 244f, 248f), ice);
+            return (col.Item1, col.Item2, col.Item3, 1f);
+        });
+    }
+    public static DecodedTexture Earth => _earth.Value;
+
+    static readonly Lazy<DecodedTexture> _clouds = new(() =>
+        Make("clouds-procedural", 512, 256, (u, v) =>
+        {
+            float n = Fbm(u, v, 31, 6) * 0.65f + Fbm(u, v, 47, 4) * 0.35f;
+            float a = Smooth(0.56f, 0.82f, n) * 0.60f;
+            float shade = 225 + 30 * n;
+            return (shade, shade, shade + 4, a);
+        }));
+    public static DecodedTexture Clouds => _clouds.Value;
+
+    static DecodedTexture Rocky(string name, (float, float, float) dark,
+        (float, float, float) light, int seed, float maria = 0) =>
+        Make(name, 512, 256, (u, v) =>
+        {
+            float n = Fbm(u, v, seed, 6), n2 = Fbm(u, v, seed + 5, 8);
+            float t = Math.Clamp(n * 0.8f + n2 * 0.45f - 0.12f, 0, 1);
+            var col = Mix(dark, light, t);
+            if (maria > 0)
+                col = Mix(col, (52f, 54f, 60f),
+                          Smooth(0.58f, 0.72f, Fbm(u, v, seed + 9, 3)) * maria);
+            float crater = Smooth(0.86f, 0.95f, n2) * 0.25f;
+            col = Mix(col, dark, crater);
+            float lat = Math.Abs(90 - v * 180);
+            col = Mix(col, (240f, 242f, 245f), Smooth(78, 86, lat));
+            return (col.Item1, col.Item2, col.Item3, 1f);
+        });
+
+    // Moon: mid-grey regolith, small/subtle maria (the old Rocky
+    // maria read as two big cartoon spots on the small moon beside
+    // Earth, and its white polar cap blew out to a white disc),
+    // plus a stamped field of small craters (dark bowl, bright rim)
+    // so it still reads as the Moon up close. No polar ice cap.
+    static DecodedTexture MoonTexture()
+    {
+        const int w = 1024, h = 512;
+        var tex = Make("moon-craters", w, h, (u, v) =>
+        {
+            float n = Fbm(u, v, 61, 6), n2 = Fbm(u, v, 66, 8);
+            float fine = Fbm(u * 3 % 1, v, 67, 5);
+            float g = 118 + 52 * n + 26 * n2 + 18 * (fine - 0.5f);
+            // maria: smaller patches, gentle darkening only
+            float maria = Smooth(0.60f, 0.78f,
+                                 Fbm(u * 2 % 1, v, 70, 4));
+            g *= 1 - 0.24f * maria;
+            return (g, g + 2, g + 7, 1f);
+        });
+        // stamp craters (seeded, deterministic; wraps in x)
+        var rng = new Random(61);
+        for (int i = 0; i < 1100; i++)
+        {
+            float cx = (float)rng.NextDouble() * w;
+            // bias away from poles (equirect stretch)
+            float cy = h * (0.06f + 0.88f * (float)rng.NextDouble());
+            float r = 1.2f + 13f * MathF.Pow((float)rng.NextDouble(), 3f);
+            int x0 = (int)MathF.Floor(cx - r * 1.6f);
+            int x1 = (int)MathF.Ceiling(cx + r * 1.6f);
+            int y0 = Math.Max(0, (int)MathF.Floor(cy - r * 1.6f));
+            int y1 = Math.Min(h - 1, (int)MathF.Ceiling(cy + r * 1.6f));
+            for (int y = y0; y <= y1; y++)
+                for (int x = x0; x <= x1; x++)
+                {
+                    float dx = (x - cx) / r, dy = (y - cy) / r;
+                    float t = MathF.Sqrt(dx * dx + dy * dy);
+                    if (t > 1.6f) continue;
+                    float shade = 1f;
+                    if (t < 1f) shade -= 0.13f * (1 - t * t); // bowl
+                    float rim = MathF.Exp(-MathF.Pow((t - 1f) / 0.20f, 2f));
+                    // rim catches light on the sun (+x) side
+                    shade += 0.15f * rim * (0.55f + 0.45f * dx);
+                    int xx = ((x % w) + w) % w;
+                    int o = (y * w + xx) * 4;
+                    for (int c = 0; c < 3; c++)
+                        tex.Rgba[o + c] = B(tex.Rgba[o + c] * shade);
+                }
+        }
+        return tex;
+    }
+    static readonly Lazy<DecodedTexture> _moon = new(MoonTexture);
+    public static DecodedTexture Moon => _moon.Value;
+    static readonly Lazy<DecodedTexture> _mars = new(() =>
+        Rocky("mars-procedural", (112f, 52f, 30f), (216f, 128f, 76f), 71, 0.35f));
+    public static DecodedTexture Mars => _mars.Value;
+
+    static readonly Lazy<DecodedTexture> _sun = new(() =>
+        Make("sun-procedural", 512, 256, (u, v) =>
+        {
+            float n = Fbm(u, v, 83, 7), n2 = Fbm(u, v, 89, 9);
+            var col = Mix((214f, 96f, 12f), (255f, 196f, 64f),
+                          Math.Clamp(n * 0.9f + n2 * 0.4f - 0.1f, 0, 1));
+            col = Mix(col, (255f, 240f, 180f), Smooth(0.78f, 0.92f, n2) * 0.8f);
+            col = Mix(col, (150f, 54f, 8f), Smooth(0.72f, 0.85f, Fbm(u, v, 97, 3)) * 0.55f);
+            return (col.Item1, col.Item2, col.Item3, 1f);
+        }));
+    public static DecodedTexture Sun => _sun.Value;
+
+    static DecodedTexture Banded(string name, (float, float, float)[] bands,
+        int seed, bool redSpot = false) =>
+        Make(name, 512, 256, (u, v) =>
+        {
+            float warp = (Fbm(u, v, seed, 4) - 0.5f) * 0.06f;
+            float t = (v + warp) * (bands.Length - 1);
+            int i = Math.Clamp((int)MathF.Floor(t), 0, bands.Length - 2);
+            var col = Mix(bands[i], bands[i + 1], Smooth(0.25f, 0.75f, t - i));
+            float n = Fbm(u, v, seed + 3, 6);
+            col = (col.Item1 * (0.9f + 0.2f * n), col.Item2 * (0.9f + 0.2f * n),
+                   col.Item3 * (0.9f + 0.2f * n));
+            if (redSpot)
+            {
+                float du = (u - 0.68f) * 2.6f, dv = (v - 0.62f) * 5.2f;
+                float d = du * du + dv * dv;
+                col = Mix(col, (196f, 84f, 52f), Smooth(1.0f, 0.35f, d) * 0.9f);
+            }
+            return (col.Item1, col.Item2, col.Item3, 1f);
+        });
+
+    static readonly Lazy<DecodedTexture> _jupiter = new(() => Banded(
+        "jupiter-procedural",
+        new[] { (150f, 128f, 104f), (222f, 202f, 172f), (176f, 140f, 104f),
+                (238f, 222f, 192f), (196f, 154f, 112f), (230f, 210f, 182f),
+                (158f, 128f, 100f), (214f, 192f, 162f), (140f, 118f, 96f) },
+        101, redSpot: true));
+    public static DecodedTexture Jupiter => _jupiter.Value;
+    static readonly Lazy<DecodedTexture> _saturn = new(() => Banded(
+        "saturn-procedural",
+        new[] { (172f, 152f, 118f), (226f, 206f, 168f), (200f, 178f, 140f),
+                (238f, 224f, 192f), (206f, 184f, 146f), (228f, 210f, 176f),
+                (176f, 156f, 122f) },
+        103));
+    public static DecodedTexture Saturn => _saturn.Value;
+
+    // Accretion disc: u around, v inner->outer. White-hot inner edge,
+    // orange/gold mid, transparent outer; azimuthal streak noise.
+    static readonly Lazy<DecodedTexture> _disc = new(() =>
+        Make("accretion-disc", 512, 128, (u, v) =>
+        {
+            float streak = Fbm(u * 3 % 1, v, 113, 5);
+            float bright = MathF.Pow(1 - v, 1.6f);
+            var col = Mix((120f, 44f, 10f), (255f, 150f, 44f),
+                          Math.Clamp(bright * 1.5f, 0, 1));
+            col = Mix(col, (255f, 244f, 214f), Smooth(0.16f, 0.0f, v));
+            float a = Math.Clamp((1 - v * 0.92f) * (0.55f + 0.65f * streak), 0, 1);
+            a *= Smooth(0.0f, 0.05f, v) * 0.35f + 0.65f;
+            float glow = 0.75f + 0.55f * bright + 0.35f * streak;
+            return (col.Item1 * glow, col.Item2 * glow, col.Item3 * glow, a);
+        }));
+    public static DecodedTexture Disc => _disc.Value;
+
+    // Saturn rings: u around, v inner->outer, banded alpha.
+    static readonly Lazy<DecodedTexture> _rings = new(() =>
+        Make("planet-rings", 256, 128, (u, v) =>
+        {
+            float band = 0.55f + 0.45f * MathF.Sin(v * 46 + Fbm(u, v, 127, 3) * 3);
+            float a = Smooth(0.02f, 0.14f, v) * Smooth(1.0f, 0.78f, v) *
+                      (0.35f + 0.6f * band);
+            if (v is > 0.58f and < 0.66f) a *= 0.25f; // Cassini gap
+            var col = Mix((150f, 132f, 104f), (232f, 218f, 190f), band);
+            return (col.Item1, col.Item2, col.Item3, a);
+        }));
+    public static DecodedTexture Rings => _rings.Value;
+
+    // Spiral galaxy face-on texture (alpha), for a flat disc mesh.
+    static readonly Lazy<DecodedTexture> _galaxy = new(() =>
+        Make("galaxy-procedural", 512, 512, (u, v) =>
+        {
+            float x = (u - 0.5f) * 2, y = (v - 0.5f) * 2;
+            float r = MathF.Sqrt(x * x + y * y);
+            float ang = MathF.Atan2(y, x);
+            float arm = MathF.Pow(0.5f + 0.5f *
+                MathF.Cos(2 * ang + r * 7.5f), 3f);
+            float n = Fbm(u, v, 131, 6);
+            float density = MathF.Exp(-r * 2.6f) * (0.25f + 1.15f * arm) *
+                            (0.55f + 0.8f * n);
+            float core = MathF.Exp(-r * r * 22f);
+            var col = Mix((96f, 128f, 220f), (255f, 214f, 160f),
+                          Math.Clamp(core * 1.4f + (1 - r) * 0.35f, 0, 1));
+            float a = Math.Clamp(density + core, 0, 1) * Smooth(1.0f, 0.82f, r);
+            return (col.Item1, col.Item2, col.Item3, a);
+        }));
+    public static DecodedTexture Galaxy => _galaxy.Value;
 }
 
 public static class MeshLibrary
@@ -510,6 +1114,10 @@ public static class MeshLibrary
     {
         var mesh = new Mesh { Name = name };
         mesh.Parts.AddRange(parts.Select(p => p.Part));
+        mesh.MaterialCount = mesh.Parts.Count;
+        mesh.TextureCount = mesh.Parts
+            .Select(pt => pt.BaseTexture).Where(t => t != null)
+            .Distinct().Count();
         return mesh.Normalized();
     }
     static PartBuilder B(string n, Color c, byte a = 235, bool ds = false) => new(n, c, a, ds);
@@ -534,6 +1142,11 @@ public static class MeshLibrary
         ["satellite"] = Satellite, ["telescope"] = Telescope,
         ["microscope"] = Microscope, ["atom"] = Atom, ["snowman"] = Snowman,
         ["penguin"] = Penguin,
+        // premium space / body objects (textured procedural, exact names)
+        ["black hole"] = BlackHole, ["moon"] = MoonObj, ["sun"] = SunObj,
+        ["mars"] = MarsObj, ["jupiter"] = JupiterObj, ["saturn"] = SaturnObj,
+        ["planet"] = SaturnObj, ["brain"] = BrainObj, ["galaxy"] = GalaxyObj,
+        ["solar system"] = SolarSystem, ["asteroid"] = AsteroidObj,
     };
     public static string[] Names => Builders.Keys.OrderBy(k => k).ToArray();
     public static Mesh Build(string name) => Builders[name]();
@@ -573,7 +1186,7 @@ public static class MeshLibrary
         foreach (float lz in new[]{-0.32f,0.32f})
         {
             lights.RoundedBox(V(1.27f,0.02f,lz),V(0.12f,0.11f,0.26f),0.04f,rotZ:-0.15f);
-            lights.Sphere(V(1.33f,0.02f,lz),0.045f,16,12);
+            lights.Sphere(V(1.33f,0.02f,lz),0.045f,28, 20);
             tails.RoundedBox(V(-1.28f,0.04f,lz),V(0.08f,0.09f,0.28f),0.035f);
         }
         var trim = B("trim chrome", Silver);
@@ -594,7 +1207,7 @@ public static class MeshLibrary
             .RoundedBox(V(-1.24f,-0.32f),V(0.20f,0.16f,0.92f),0.05f);
         var exhaust = B("exhaust chrome", Silver);
         foreach (float ez in new[]{-0.28f,0.28f})
-            exhaust.Cylinder(V(-1.38f,-0.34f,ez),V(-1.24f,-0.34f,ez),0.055f,0.06f,20);
+            exhaust.Cylinder(V(-1.38f,-0.34f,ez),V(-1.24f,-0.34f,ez),0.055f,0.06f,32);
         var spoiler = B("spoiler paint", Dark)
             .RoundedBox(V(-1.12f,0.40f),V(0.34f,0.045f,1.02f),0.02f,rotZ:0.16f)
             .Box(V(-1.04f,0.26f,0.34f),V(0.06f,0.24f,0.06f))
@@ -605,7 +1218,7 @@ public static class MeshLibrary
             foreach (float wz in new[]{-0.48f,0.48f})
             {
                 tires.Torus(V(wx,-0.42f,wz),0.20f,0.085f,32,12);
-                brakes.Cylinder(V(wx,-0.42f,wz-0.035f),V(wx,-0.42f,wz+0.035f),0.14f,0.14f,28);
+                brakes.Cylinder(V(wx,-0.42f,wz-0.035f),V(wx,-0.42f,wz+0.035f),0.14f,0.14f,40);
                 rims.Torus(V(wx,-0.42f,wz + Math.Sign(wz)*0.055f),0.155f,0.028f,28,10);
                 rims.Sphere(V(wx,-0.42f,wz + Math.Sign(wz)*0.07f),0.05f,16,12);
                 for (int i=0;i<5;i++)
@@ -622,11 +1235,11 @@ public static class MeshLibrary
 
     static Mesh Rocket()
     {
-        var body = B("body", White).Cylinder(V(0, -0.75f), V(0, 0.55f), 0.34f, 0.34f, 24)
-            .Sphere(V(0, -0.75f), 0.34f, 24, 10, V(1, 0.45f, 1));
-        var nose = B("nose", Red).Cone(V(0, 0.55f), V(0, 1.25f), 0.34f, 24);
-        var band = B("band", Orange).Cylinder(V(0, 0.42f), V(0, 0.56f), 0.355f, 0.355f, 24);
-        var window = B("window", DeepBlue).Sphere(V(0, 0.12f, 0.30f), 0.15f, 18, 12, V(1, 1, 0.55f));
+        var body = B("body", White).Cylinder(V(0, -0.75f), V(0, 0.55f), 0.34f, 0.34f, 36)
+            .Sphere(V(0, -0.75f), 0.34f, 36, 18, V(1, 0.45f, 1));
+        var nose = B("nose", Red).Cone(V(0, 0.55f), V(0, 1.25f), 0.34f, 36);
+        var band = B("band", Orange).Cylinder(V(0, 0.42f), V(0, 0.56f), 0.355f, 0.355f, 36);
+        var window = B("window", DeepBlue).Sphere(V(0, 0.12f, 0.30f), 0.15f, 30, 20, V(1, 1, 0.55f));
         var rim = B("rim", Gold).Torus(V(0, 0.12f, 0.34f), 0.155f, 0.028f, 24, 8);
         var fins = B("fins", Red);
         for (int i = 0; i < 3; i++)
@@ -641,18 +1254,18 @@ public static class MeshLibrary
             fins.Quad(p0 - side * 0.035f, p0 + side * 0.035f, p1 + side * 0.035f, p1 - side * 0.035f);
             fins.Quad(p1 - side * 0.035f, p1 + side * 0.035f, p2 + side * 0.035f, p2 - side * 0.035f);
         }
-        var flame = B("flame", Orange, 200).Cone(V(0, -1.28f), V(0, -0.82f), 0.20f, 18);
-        var flameCore = B("flame core", Amber, 220).Cone(V(0, -1.12f), V(0, -0.82f), 0.11f, 14);
+        var flame = B("flame", Orange, 200).Cone(V(0, -1.28f), V(0, -0.82f), 0.20f, 30);
+        var flameCore = B("flame core", Amber, 220).Cone(V(0, -1.12f), V(0, -0.82f), 0.11f, 26);
         return M("rocket", body, nose, band, window, rim, fins, flame, flameCore);
     }
 
     static Mesh Plane()
     {
-        var fus = B("fuselage", White).Cylinder(V(-1.05f, 0), V(0.75f, 0), 0.24f, 0.24f, 22)
-            .Sphere(V(-1.05f, 0), 0.24f, 18, 12, V(0.8f, 1, 1));
-        var nose = B("nose", Silver).Cone(V(0.75f, 0), V(1.35f, 0), 0.24f, 22);
-        var cockpit = B("cockpit", DeepBlue).Sphere(V(0.72f, 0.13f), 0.17f, 16, 10, V(1.3f, 0.75f, 0.95f));
-        var stripe = B("stripe", Blue).Cylinder(V(-0.9f, 0.02f), V(0.7f, 0.02f), 0.245f, 0.245f, 22);
+        var fus = B("fuselage", White).Cylinder(V(-1.05f, 0), V(0.75f, 0), 0.24f, 0.24f, 34)
+            .Sphere(V(-1.05f, 0), 0.24f, 30, 20, V(0.8f, 1, 1));
+        var nose = B("nose", Silver).Cone(V(0.75f, 0), V(1.35f, 0), 0.24f, 34);
+        var cockpit = B("cockpit", DeepBlue).Sphere(V(0.72f, 0.13f), 0.17f, 28, 18, V(1.3f, 0.75f, 0.95f));
+        var stripe = B("stripe", Blue).Cylinder(V(-0.9f, 0.02f), V(0.7f, 0.02f), 0.245f, 0.245f, 34);
         // wings: swept boxes each side
         var wings = B("wings", Silver)
             .Box(V(-0.05f, -0.06f, 0.72f), V(0.62f, 0.05f, 1.15f), rotY: 0.42f)
@@ -662,8 +1275,8 @@ public static class MeshLibrary
             .Box(V(-1.08f, 0.05f, 0.34f), V(0.36f, 0.04f, 0.62f), rotY: 0.4f)
             .Box(V(-1.08f, 0.05f, -0.34f), V(0.36f, 0.04f, 0.62f), rotY: -0.4f);
         var engines = B("engines", Dark)
-            .Cylinder(V(0.12f, -0.24f, 0.62f), V(0.48f, -0.24f, 0.62f), 0.13f, 0.13f, 16)
-            .Cylinder(V(0.12f, -0.24f, -0.62f), V(0.48f, -0.24f, -0.62f), 0.13f, 0.13f, 16);
+            .Cylinder(V(0.12f, -0.24f, 0.62f), V(0.48f, -0.24f, 0.62f), 0.13f, 0.13f, 28)
+            .Cylinder(V(0.12f, -0.24f, -0.62f), V(0.48f, -0.24f, -0.62f), 0.13f, 0.13f, 28);
         return M("plane", fus, nose, cockpit, stripe, wings, tail, engines);
     }
 
@@ -675,11 +1288,11 @@ public static class MeshLibrary
         var spokes = B("spokes", Silver);
         foreach (float wx in new[] { -0.85f, 0.85f })
         {
-            spokes.Sphere(V(wx, -0.45f), 0.09f, 12, 9);
+            spokes.Sphere(V(wx, -0.45f), 0.09f, 24, 17);
             for (int i = 0; i < 6; i++)
             {
                 float a = i * MathF.PI / 3;
-                spokes.Cylinder(V(wx, -0.45f), V(wx + 0.40f * MathF.Cos(a), -0.45f + 0.40f * MathF.Sin(a)), 0.022f, 0.022f, 6, caps: false);
+                spokes.Cylinder(V(wx, -0.45f), V(wx + 0.40f * MathF.Cos(a), -0.45f + 0.40f * MathF.Sin(a)), 0.022f, 0.022f, 18, caps: false);
             }
         }
         var frame = B("frame", Orange).Tube(new[]
@@ -688,22 +1301,22 @@ public static class MeshLibrary
         }, 0.045f).Tube(new[] { V(-0.25f,0.18f), V(0.05f,-0.42f), V(0.45f,0.22f) }, 0.045f)
          .Tube(new[] { V(0.05f,-0.42f), V(-0.85f,-0.45f) }, 0.04f);
         var seat = B("seat", Dark).Box(V(-0.32f, 0.30f), V(0.42f, 0.09f, 0.20f), rotZ: 0.06f);
-        var tank = B("tank", Red).Sphere(V(0.18f, 0.16f), 0.24f, 18, 12, V(1.5f, 0.75f, 0.8f));
+        var tank = B("tank", Red).Sphere(V(0.18f, 0.16f), 0.24f, 30, 20, V(1.5f, 0.75f, 0.8f));
         var engine = B("engine", Silver).Box(V(0.05f, -0.38f), V(0.45f, 0.34f, 0.30f));
         var bars = B("handlebar", Dark)
-            .Cylinder(V(0.45f, 0.22f), V(0.55f, 0.52f), 0.035f, 0.035f, 8)
-            .Cylinder(V(0.55f, 0.52f, -0.34f), V(0.55f, 0.52f, 0.34f), 0.03f, 0.03f, 8)
-            .Cylinder(V(0.55f, 0.52f), V(0.85f, -0.45f), 0.04f, 0.04f, 8);
-        var lamp = B("lamp", Amber).Sphere(V(0.66f, 0.38f), 0.10f, 14, 10);
+            .Cylinder(V(0.45f, 0.22f), V(0.55f, 0.52f), 0.035f, 0.035f, 20)
+            .Cylinder(V(0.55f, 0.52f, -0.34f), V(0.55f, 0.52f, 0.34f), 0.03f, 0.03f, 20)
+            .Cylinder(V(0.55f, 0.52f), V(0.85f, -0.45f), 0.04f, 0.04f, 20);
+        var lamp = B("lamp", Amber).Sphere(V(0.66f, 0.38f), 0.10f, 26, 18);
         return M("bike", wheels, spokes, frame, seat, tank, engine, bars, lamp);
     }
 
     static Vector2[] HeartPts(float s = 1)
     {
         var pts = new List<Vector2>();
-        for (int i = 0; i < 48; i++)
+        for (int i = 0; i < 96; i++)
         {
-            double t = i * Math.PI * 2 / 48;
+            double t = i * Math.PI * 2 / 96;
             double x = 16 * Math.Pow(Math.Sin(t), 3);
             double y = 13 * Math.Cos(t) - 5 * Math.Cos(2 * t) - 2 * Math.Cos(3 * t) - Math.Cos(4 * t);
             pts.Add(new Vector2((float)(x / 17 * s), (float)(y / 17 * s)));
@@ -713,41 +1326,199 @@ public static class MeshLibrary
     }
     static Mesh Heart() => M("heart",
         B("heart", Red).Extrude(HeartPts(), 0.55f, V(0, 0.05f)),
-        B("shine", Pink).Sphere(V(-0.38f, 0.42f, 0.30f), 0.16f, 14, 10, V(1, 1.4f, 0.4f)));
+        B("shine", Pink).Sphere(V(-0.38f, 0.42f, 0.30f), 0.16f, 26, 18, V(1, 1.4f, 0.4f)));
 
+    // Premium Earth: high-res UV sphere with the real NASA Blue
+    // Marble texture (Assets/earth.jpg; generated continent texture
+    // only as missing-asset fallback), Asia/India face at default
+    // camera, cloud alpha shell, fresnel atmosphere, small grey
+    // crater-textured moon, subtle orbit ring.
     static Mesh Earth()
     {
-        var ocean = B("ocean", Blue).Sphere(V(0, 0), 1.0f, 24, 17);
-        var land = B("land", C(38, 138, 68));
-        var rnd = new Random(5);
-        // continent patches: small flattened discs hugging the surface
-        var spots = new[]
+        var surface = B("earth surface", White).Material(0.0f, 0.42f)
+            .Texture(ProcTextures.Earth)
+            .UvSphere(V(0, 0), 1.0f, 128, 84, lonCentreDeg: 56f);
+        var clouds = B("clouds", White, 200, ds: true).Material(0.0f, 0.9f)
+            .Texture(ProcTextures.Clouds)
+            .UvSphere(V(0, 0), 1.018f, 72, 48, lonCentreDeg: 20f);
+        var atmo = B("atmosphere", C(70, 150, 255), 255, ds: true)
+            .Material(0.0f, 0.2f).Fresnel(0.85f)
+            .Sphere(V(0, 0), 1.07f, 56, 38);
+        var moon = B("moon surface", White).Material(0.0f, 0.85f)
+            .Texture(ProcTextures.Moon)
+            .UvSphere(V(1.18f, 0.62f, 0.28f), 0.16f, 40, 28, lonCentreDeg: 0f);
+        var ring = B("orbit ring", Amber, 120).Material(0.4f, 0.4f)
+            .Torus(V(0, 0), 1.26f, 0.010f, 96, 6, rotX: 1.25f, rotZ: 0.3f);
+        var mesh = M("earth", surface, clouds, atmo, moon, ring);
+        mesh.Source = ProcTextures.Earth.Name == "earth-nasa-blue-marble"
+            ? "Earth texture: NASA Blue Marble (public domain)"
+            : "Jarvis procedural premium (generated continent texture)";
+        return mesh;
+    }
+
+    // Black hole: true black event horizon, white-hot photon ring,
+    // tilted accretion disc (radial-gradient alpha texture, unlit),
+    // lensed disc arc over the top, faint outer glow shell.
+    static Mesh BlackHole()
+    {
+        var horizon = B("event horizon", Black).Material(0.0f, 1.0f)
+            .UnlitMat(0f)
+            .Sphere(V(0, 0), 0.52f, 72, 48);
+        var photon = B("photon ring glow", C(255, 236, 200), 255, ds: true)
+            .Material(0.0f, 0.2f).UnlitMat(1.1f)
+            .Torus(V(0, 0), 0.56f, 0.035f, 96, 14, rotX: 0.10f, rotZ: -0.10f);
+        var disc = B("accretion disc glow", White, 255, ds: true)
+            .Material(0.0f, 0.6f).Texture(ProcTextures.Disc).UnlitMat(0.35f)
+            .Disc(V(0, 0), 0.58f, 1.55f, 160, 14, rotX: 0.42f, rotZ: -0.10f);
+        // gravitational-lensing arc: disc light bent over the horizon
+        var lens = B("lensed arc glow", C(255, 190, 110), 190, ds: true)
+            .Material(0.0f, 0.4f).UnlitMat(0.8f)
+            .Torus(V(0, 0.06f), 0.66f, 0.045f, 96, 12, rotX: 0.18f, arc: MathF.PI);
+        var glow = B("outer glow", C(255, 150, 60), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(0.55f)
+            .Sphere(V(0, 0), 0.78f, 48, 32);
+        var mesh = M("black hole", horizon, photon, disc, lens, glow);
+        mesh.Source = "Jarvis procedural premium (accretion disc)";
+        return mesh;
+    }
+
+    static Mesh MoonObj()
+    {
+        var surface = B("moon surface", White).Material(0.0f, 0.88f)
+            .Texture(ProcTextures.Moon)
+            .UvSphere(V(0, 0), 1.0f, 96, 64, lonCentreDeg: 0f);
+        var glow = B("moon glow", C(190, 205, 230), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(0.35f)
+            .Sphere(V(0, 0), 1.05f, 48, 32);
+        return M("moon", surface, glow);
+    }
+
+    static Mesh SunObj()
+    {
+        var surface = B("sun surface", White).Material(0.0f, 0.7f)
+            .Texture(ProcTextures.Sun).UnlitMat(0.65f)
+            .UvSphere(V(0, 0), 0.92f, 96, 64, lonCentreDeg: 0f);
+        var corona = B("corona glow", C(255, 170, 60), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(1.0f)
+            .Sphere(V(0, 0), 1.10f, 56, 38);
+        var corona2 = B("corona outer glow", C(255, 120, 30), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(0.5f)
+            .Sphere(V(0, 0), 1.28f, 48, 32);
+        return M("sun", surface, corona, corona2);
+    }
+
+    static Mesh MarsObj()
+    {
+        var surface = B("mars surface", White).Material(0.0f, 0.8f)
+            .Texture(ProcTextures.Mars)
+            .UvSphere(V(0, 0), 1.0f, 96, 64, lonCentreDeg: 0f);
+        var atmo = B("mars atmosphere", C(230, 140, 90), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(0.4f)
+            .Sphere(V(0, 0), 1.05f, 48, 32);
+        return M("mars", surface, atmo);
+    }
+
+    static Mesh JupiterObj()
+    {
+        var surface = B("jupiter surface", White).Material(0.0f, 0.65f)
+            .Texture(ProcTextures.Jupiter)
+            .UvSphere(V(0, 0), 1.0f, 96, 64, lonCentreDeg: 65f);
+        var atmo = B("jupiter atmosphere", C(230, 200, 160), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(0.35f)
+            .Sphere(V(0, 0), 1.05f, 48, 32);
+        return M("jupiter", surface, atmo);
+    }
+
+    static Mesh SaturnObj()
+    {
+        var surface = B("saturn surface", White).Material(0.0f, 0.65f)
+            .Texture(ProcTextures.Saturn)
+            .UvSphere(V(0, 0), 0.72f, 96, 64, lonCentreDeg: 0f);
+        var rings = B("saturn rings", White, 255, ds: true)
+            .Material(0.1f, 0.55f).Texture(ProcTextures.Rings)
+            .Disc(V(0, 0), 0.92f, 1.62f, 160, 12, rotX: 0.38f, rotZ: -0.12f);
+        var atmo = B("saturn atmosphere", C(235, 215, 180), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(0.3f)
+            .Sphere(V(0, 0), 0.76f, 48, 32);
+        return M("saturn", surface, rings, atmo);
+    }
+
+    // Brain: two noise-displaced hemispheres with centre fissure,
+    // cerebellum + stem, wet-look pink material.
+    static Mesh BrainObj()
+    {
+        var cortex = B("brain cortex", C(232, 150, 158)).Material(0.0f, 0.38f)
+            .DisplacedSphere(V(0, 0.08f), 0.92f, V(0.86f, 0.78f, 1.05f),
+                             amp: 0.055f, freq: 7.5f, seed: 3,
+                             seg: 96, rings: 64, fissure: 0.16f);
+        var cerebellum = B("cerebellum", C(216, 128, 138)).Material(0.0f, 0.45f)
+            .DisplacedSphere(V(0, -0.52f, -0.55f), 0.42f, V(1.15f, 0.62f, 0.8f),
+                             amp: 0.04f, freq: 14f, seed: 8, seg: 56, rings: 38);
+        var stem = B("brain stem", C(226, 170, 160)).Material(0.0f, 0.5f)
+            .Cylinder(V(0, -0.55f, -0.25f), V(0, -1.05f, -0.38f),
+                      0.14f, 0.11f, 24);
+        var glow = B("brain glow", C(255, 160, 180), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(0.30f)
+            .Sphere(V(0, 0.05f), 1.02f, 48, 32, V(0.9f, 0.82f, 1.08f));
+        return M("brain", cortex, cerebellum, stem, glow);
+    }
+
+    static Mesh GalaxyObj()
+    {
+        var disc = B("galaxy disc", White, 255, ds: true)
+            .Material(0.0f, 0.8f).Texture(ProcTextures.Galaxy).UnlitMat(0.5f)
+            .Disc(V(0, 0), 0.02f, 1.45f, 128, 16, rotX: 0.55f, rotZ: -0.18f, planarUv: true);
+        var core = B("galaxy core glow", C(255, 226, 180))
+            .Material(0.0f, 0.4f).UnlitMat(0.9f)
+            .Sphere(V(0, 0), 0.20f, 40, 28, V(1, 0.55f, 1));
+        return M("galaxy", disc, core);
+    }
+
+    static Mesh SolarSystem()
+    {
+        var sun = B("sun surface", White).Material(0.0f, 0.7f)
+            .Texture(ProcTextures.Sun).UnlitMat(0.65f)
+            .UvSphere(V(0, 0), 0.42f, 56, 38);
+        var corona = B("corona glow", C(255, 170, 60), 255, ds: true)
+            .Material(0.0f, 0.3f).Fresnel(0.9f)
+            .Sphere(V(0, 0), 0.52f, 40, 28);
+        var parts = new List<PartBuilder> { sun, corona };
+        var orbits = B("orbit rings", Cyan, 110);
+        var planets = new (float r, float size, DecodedTexture tex, float ang)[]
         {
-            (0.5f,0.45f,0.75f), (-0.55f,0.25f,0.78f), (0.15f,-0.45f,0.85f),
-            (-0.25f,0.72f,0.55f), (0.85f,-0.15f,0.42f), (-0.85f,-0.35f,0.35f),
-            (0.35f,0.15f,-0.9f), (-0.45f,-0.55f,-0.65f), (0.7f,0.55f,-0.4f),
-            (-0.1f,-0.8f,0.5f), (0.9f,0.3f,-0.2f),
+            (0.68f, 0.055f, ProcTextures.Mars, 0.6f),
+            (0.88f, 0.085f, ProcTextures.Earth, 2.4f),
+            (1.10f, 0.07f, ProcTextures.Mars, 4.2f),
+            (1.38f, 0.16f, ProcTextures.Jupiter, 1.5f),
+            (1.72f, 0.13f, ProcTextures.Saturn, 5.3f),
         };
-        foreach (var (x, y, z) in spots)
+        int pi = 0;
+        foreach (var (r, size, tex, ang) in planets)
         {
-            var dir = Vector3.Normalize(V(x, y, z));
-            var tangent = Vector3.Normalize(Vector3.Cross(dir, Vector3.UnitY) + V(0.01f, 0.2f, 0));
-            var tangent2 = Vector3.Cross(dir, tangent);
-            for (int k = 0; k < 6; k++)
+            var ringPts = new Vector3[49];
+            for (int k = 0; k < ringPts.Length; k++)
             {
-                var off = tangent * (rnd.NextSingle() - 0.5f) * 0.55f
-                        + tangent2 * (rnd.NextSingle() - 0.5f) * 0.55f;
-                var d2 = Vector3.Normalize(dir + off);
-                float r = 0.13f + rnd.NextSingle() * 0.13f;
-                land.Cylinder(d2 * 0.93f, d2 * 1.005f, r, r * 0.90f, 10);
+                float aa = k * MathF.Tau / 48;
+                ringPts[k] = V(r * MathF.Cos(aa), r * MathF.Sin(aa) * 0.42f,
+                               r * MathF.Sin(aa) * 0.91f);
             }
+            orbits.Tube(ringPts, 0.006f, 6);
+            var pos = V(r * MathF.Cos(ang), r * MathF.Sin(ang) * 0.42f,
+                        r * MathF.Sin(ang) * 0.91f);
+            parts.Add(B($"planet {++pi} surface", White).Material(0.0f, 0.6f)
+                .Texture(tex).UvSphere(pos, size, 36, 24));
         }
-        var ice = B("ice", White)
-            .Sphere(V(0, 0.94f), 0.42f, 18, 10, V(1, 0.35f, 1))
-            .Sphere(V(0, -0.94f), 0.48f, 18, 10, V(1, 0.35f, 1));
-        var ring = B("orbit ring", Amber, 160).Torus(V(0, 0), 1.28f, 0.016f, 48, 6, rotX: 1.25f, rotZ: 0.3f);
-        var moon = B("moon", Silver).Sphere(V(1.15f, 0.62f, 0.35f), 0.17f, 16, 12);
-        return M("earth", ocean, land, ice, ring, moon);
+        parts.Add(orbits);
+        return M("solar system", parts.ToArray());
+    }
+
+    static Mesh AsteroidObj()
+    {
+        var rock = B("asteroid rock", C(128, 116, 104)).Material(0.05f, 0.92f)
+            .DisplacedSphere(V(0, 0), 0.95f, V(1.05f, 0.82f, 0.9f),
+                             amp: 0.16f, freq: 3.2f, seed: 17,
+                             seg: 80, rings: 54);
+        return M("asteroid", rock);
     }
 
     // v3.0 detailed house: framed windows+mullions, roof tile rows,
@@ -765,15 +1536,15 @@ public static class MeshLibrary
             tiles.Box(V(-x/1.0f,y,0),V(0.05f,0.035f,1.52f),rotZ:0.65f);
             tiles.Box(V(x/1.0f,y,0),V(0.05f,0.035f,1.52f),rotZ:-0.65f);
         }
-        var ridge = B("ridge", C(100,28,26)).Cylinder(V(0,1.05f,-0.76f),V(0,1.05f,0.76f),0.055f,0.055f,16);
+        var ridge = B("ridge", C(100,28,26)).Cylinder(V(0,1.05f,-0.76f),V(0,1.05f,0.76f),0.055f,0.055f,28);
         var gutters = B("gutters metal", Silver);
         foreach (float gx in new[]{-0.97f,0.97f})
-            gutters.Cylinder(V(gx,0.30f,-0.76f),V(gx,0.30f,0.76f),0.035f,0.035f,14);
+            gutters.Cylinder(V(gx,0.30f,-0.76f),V(gx,0.30f,0.76f),0.035f,0.035f,26);
         var door = B("door wood", Brown).RoundedBox(V(-0.34f,-0.45f,0.64f),V(0.38f,0.62f,0.07f),0.03f);
         var doorPanels = B("door panels", C(105,64,34));
         foreach (float py in new[]{-0.30f,-0.58f})
             doorPanels.Box(V(-0.34f,py,0.69f),V(0.26f,0.20f,0.02f));
-        var knob = B("knob gold", Gold).Sphere(V(-0.20f,-0.45f,0.70f),0.038f,14,10);
+        var knob = B("knob gold", Gold).Sphere(V(-0.20f,-0.45f,0.70f),0.038f,26, 18);
         var frames = B("window frames", White); var glass = B("windows glass", GlassBlue);
         void Window(Vector3 c, Vector3 size, bool side=false)
         {
@@ -796,7 +1567,7 @@ public static class MeshLibrary
         var porch = B("porch", C(210,198,178)).Box(V(-0.34f,0.02f,0.86f),V(0.85f,0.07f,0.55f),rotX:0.18f);
         var pillars = B("porch pillars", White);
         foreach (float px in new[]{-0.68f,0.0f})
-            pillars.Cylinder(V(px,-0.78f,1.05f),V(px,-0.02f,1.05f),0.045f,0.045f,16);
+            pillars.Cylinder(V(px,-0.78f,1.05f),V(px,-0.02f,1.05f),0.045f,0.045f,28);
         var steps = B("steps", C(150,148,140));
         for (int i=0;i<3;i++)
             steps.Box(V(-0.34f,-0.86f+i*0.09f,1.02f-i*0.13f),V(0.62f,0.09f,0.30f));
@@ -804,7 +1575,7 @@ public static class MeshLibrary
         var path = B("path", C(175,170,158)).Box(V(-0.34f,-0.87f,1.35f),V(0.42f,0.03f,0.75f));
         var bushes = B("bushes", Green);
         foreach (var bp in new[]{V(0.72f,-0.72f,0.72f),V(-0.85f,-0.74f,0.55f),V(0.85f,-0.74f,-0.5f)})
-            bushes.Sphere(bp,0.20f,24,16,V(1.2f,0.75f,1));
+            bushes.Sphere(bp,0.20f,36, 24,V(1.2f,0.75f,1));
         return M("house", walls, foundation, roof, tiles, ridge, gutters, door,
                  doorPanels, knob, frames, glass, chimney, chimneyCap, porch,
                  pillars, steps, basePart, path, bushes);
@@ -812,17 +1583,17 @@ public static class MeshLibrary
 
     static Mesh Tree()
     {
-        var trunk = B("trunk", Brown).Cylinder(V(0, -1.0f), V(0, -0.1f), 0.17f, 0.12f, 14)
-            .Cylinder(V(0, -0.35f), V(0.42f, 0.15f, 0.1f), 0.07f, 0.045f, 10)
-            .Cylinder(V(0, -0.25f), V(-0.40f, 0.22f, -0.08f), 0.07f, 0.045f, 10);
+        var trunk = B("trunk", Brown).Cylinder(V(0, -1.0f), V(0, -0.1f), 0.17f, 0.12f, 26)
+            .Cylinder(V(0, -0.35f), V(0.42f, 0.15f, 0.1f), 0.07f, 0.045f, 22)
+            .Cylinder(V(0, -0.25f), V(-0.40f, 0.22f, -0.08f), 0.07f, 0.045f, 22);
         var leaves = B("leaves", Green)
-            .Sphere(V(0, 0.55f), 0.72f, 18, 13)
-            .Sphere(V(0.52f, 0.28f, 0.18f), 0.48f, 18, 13)
-            .Sphere(V(-0.50f, 0.34f, -0.12f), 0.50f, 18, 13)
-            .Sphere(V(0.05f, 1.02f, -0.05f), 0.48f, 18, 13);
+            .Sphere(V(0, 0.55f), 0.72f, 30, 21)
+            .Sphere(V(0.52f, 0.28f, 0.18f), 0.48f, 30, 21)
+            .Sphere(V(-0.50f, 0.34f, -0.12f), 0.50f, 30, 21)
+            .Sphere(V(0.05f, 1.02f, -0.05f), 0.48f, 30, 21);
         var dark = B("leaves dark", DarkGreen)
-            .Sphere(V(-0.28f, 0.72f, 0.42f), 0.40f, 16, 12)
-            .Sphere(V(0.42f, 0.78f, -0.35f), 0.38f, 16, 12);
+            .Sphere(V(-0.28f, 0.72f, 0.42f), 0.40f, 28, 20)
+            .Sphere(V(0.42f, 0.78f, -0.35f), 0.38f, 28, 20);
         var apples = B("apples", Red);
         var rnd = new Random(9);
         for (int i = 0; i < 12; i++)
@@ -837,9 +1608,9 @@ public static class MeshLibrary
     static Mesh Phone() => M("phone",
         B("body", Dark).Box(V(0, 0), V(0.78f, 1.6f, 0.10f)),
         B("screen", Cyan).Box(V(0, 0.02f, 0.06f), V(0.68f, 1.42f, 0.03f)),
-        B("camera", Black).Sphere(V(0, 0.68f, 0.085f), 0.035f, 10, 8),
+        B("camera", Black).Sphere(V(0, 0.68f, 0.085f), 0.035f, 22, 16),
         B("bar", White).Box(V(0, -0.62f, 0.085f), V(0.30f, 0.035f, 0.02f)),
-        B("icon", Orange).Sphere(V(0, 0.25f, 0.085f), 0.13f, 16, 12, V(1, 1, 0.35f)));
+        B("icon", Orange).Sphere(V(0, 0.25f, 0.085f), 0.13f, 28, 20, V(1, 1, 0.35f)));
 
     static Mesh Laptop() => M("laptop",
         B("base", Silver).Box(V(0, -0.55f, 0.12f), V(1.7f, 0.09f, 1.15f)),
@@ -847,7 +1618,7 @@ public static class MeshLibrary
         B("pad", C(160, 165, 175)).Box(V(0, -0.50f, 0.48f), V(0.55f, 0.03f, 0.34f)),
         B("lid", Dark).Box(V(0, 0.12f, -0.52f), V(1.7f, 1.25f, 0.08f), rotX: -0.22f),
         B("screen", Cyan).Box(V(0, 0.14f, -0.46f), V(1.52f, 1.08f, 0.03f), rotX: -0.22f),
-        B("logo", Orange).Sphere(V(0, 0.18f, -0.42f), 0.14f, 16, 12, V(1, 1, 0.3f)));
+        B("logo", Orange).Sphere(V(0, 0.18f, -0.42f), 0.14f, 28, 20, V(1, 1, 0.3f)));
 
     static Mesh Chair()
     {
@@ -857,7 +1628,7 @@ public static class MeshLibrary
         var legs = B("legs", Dark);
         foreach (float lx in new[] { -0.4f, 0.4f })
             foreach (float lz in new[] { -0.32f, 0.42f })
-                legs.Cylinder(V(lx, -0.95f, lz), V(lx, -0.1f, lz), 0.05f, 0.05f, 10);
+                legs.Cylinder(V(lx, -0.95f, lz), V(lx, -0.1f, lz), 0.05f, 0.05f, 22);
         return M("chair", seat, back, cushion, legs);
     }
 
@@ -867,24 +1638,24 @@ public static class MeshLibrary
         var legs = B("legs", Dark);
         foreach (float lx in new[] { -0.82f, 0.82f })
             foreach (float lz in new[] { -0.42f, 0.42f })
-                legs.Cylinder(V(lx, -0.85f, lz), V(lx, 0.38f, lz), 0.06f, 0.06f, 10);
+                legs.Cylinder(V(lx, -0.85f, lz), V(lx, 0.38f, lz), 0.06f, 0.06f, 22);
         var shelf = B("shelf", C(105, 66, 38)).Box(V(0, -0.45f), V(1.65f, 0.07f, 0.9f));
         var book = B("book", Blue).Box(V(-0.45f, 0.56f, 0.1f), V(0.5f, 0.09f, 0.36f), rotY: 0.3f);
-        var mug = B("mug", Red).Cylinder(V(0.5f, 0.48f, -0.15f), V(0.5f, 0.72f, -0.15f), 0.11f, 0.095f, 16);
+        var mug = B("mug", Red).Cylinder(V(0.5f, 0.48f, -0.15f), V(0.5f, 0.72f, -0.15f), 0.11f, 0.095f, 28);
         return M("table", top, legs, shelf, book, mug);
     }
 
     static Mesh Cup() => M("cup",
         B("cup", White).Lathe(new[] { (0.02f,-0.55f), (0.34f,-0.55f), (0.42f,-0.2f), (0.46f,0.35f), (0.44f,0.42f), (0.38f,0.42f), (0.36f,0.1f) }, V(0, 0)),
-        B("coffee", Brown).Cylinder(V(0, 0.34f), V(0, 0.38f), 0.38f, 0.38f, 22),
+        B("coffee", Brown).Cylinder(V(0, 0.34f), V(0, 0.38f), 0.38f, 0.38f, 34),
         B("handle", White).Torus(V(0.58f, -0.02f), 0.27f, 0.055f, 24, 10),
         B("saucer", Silver).Lathe(new[] { (0.02f,-0.68f), (0.55f,-0.66f), (0.72f,-0.56f), (0.74f,-0.52f), (0.5f,-0.58f) }, V(0, 0)),
-        B("band", Orange).Cylinder(V(0, -0.12f), V(0, 0.08f), 0.445f, 0.455f, 24, caps: false));
+        B("band", Orange).Cylinder(V(0, -0.12f), V(0, 0.08f), 0.445f, 0.455f, 36, caps: false));
 
     static Mesh Key() => M("key",
         B("ring", Gold).Torus(V(-0.72f, 0.25f), 0.42f, 0.10f, 30, 12),
-        B("shaft", Gold).Cylinder(V(-0.35f, 0.25f), V(1.05f, 0.25f), 0.10f, 0.10f, 16),
-        B("collar", C(205, 150, 40)).Cylinder(V(-0.28f, 0.25f), V(-0.10f, 0.25f), 0.16f, 0.16f, 16),
+        B("shaft", Gold).Cylinder(V(-0.35f, 0.25f), V(1.05f, 0.25f), 0.10f, 0.10f, 28),
+        B("collar", C(205, 150, 40)).Cylinder(V(-0.28f, 0.25f), V(-0.10f, 0.25f), 0.16f, 0.16f, 28),
         B("teeth", Gold).Box(V(0.78f, -0.02f), V(0.14f, 0.42f, 0.12f))
             .Box(V(1.02f, 0.05f), V(0.14f, 0.28f, 0.12f)));
 
@@ -920,7 +1691,7 @@ public static class MeshLibrary
         B("star", Gold).Extrude(StarPts(0.42f), 0.34f, V(0, 0.18f)));
     static Mesh Star() => M("star",
         B("star", Gold).Extrude(StarPts(1.05f), 0.34f, V(0, 0)),
-        B("core", Amber).Sphere(V(0, 0, 0.2f), 0.16f, 14, 10));
+        B("core", Amber).Sphere(V(0, 0, 0.2f), 0.16f, 26, 18));
 
     static Mesh Clock()
     {
@@ -936,13 +1707,13 @@ public static class MeshLibrary
         var hands = B("hands", Dark)
             .Box(V(0.16f, 0.20f, 0.11f), V(0.07f, 0.55f, 0.035f), rotZ: -0.65f)   // hour ~2
             .Box(V(-0.20f, 0.28f, 0.12f), V(0.05f, 0.78f, 0.035f), rotZ: 0.55f); // minute
-        var pin = B("pin", Red).Sphere(V(0, 0, 0.14f), 0.07f, 12, 9);
+        var pin = B("pin", Red).Sphere(V(0, 0, 0.14f), 0.07f, 24, 17);
         return M("clock", rim, face, ticks, hands, pin);
     }
 
     static Mesh MusicNote() => M("music note",
-        B("head", Purple).Sphere(V(-0.35f, -0.62f), 0.34f, 20, 14, V(1.25f, 0.85f, 0.7f)),
-        B("stem", Purple).Cylinder(V(0.02f, -0.62f), V(0.02f, 0.85f), 0.07f, 0.07f, 12),
+        B("head", Purple).Sphere(V(-0.35f, -0.62f), 0.34f, 32, 22, V(1.25f, 0.85f, 0.7f)),
+        B("stem", Purple).Cylinder(V(0.02f, -0.62f), V(0.02f, 0.85f), 0.07f, 0.07f, 24),
         B("flag", Pink).Extrude(new[]
         {
             new Vector2(0, 0.85f), new Vector2(0.55f, 0.68f), new Vector2(0.58f, 0.30f),
@@ -958,8 +1729,8 @@ public static class MeshLibrary
         }, 0.07f, V(0, 0)),
         B("edge", Cyan).Box(V(0, 0.35f, 0.05f), V(0.035f, 1.25f, 0.03f)),
         B("guard", Gold).Box(V(0, -0.32f), V(0.78f, 0.11f, 0.16f)),
-        B("grip", Brown).Cylinder(V(0, -0.95f), V(0, -0.38f), 0.085f, 0.085f, 14),
-        B("pommel", Gold).Sphere(V(0, -1.05f), 0.14f, 16, 12));
+        B("grip", Brown).Cylinder(V(0, -0.95f), V(0, -0.38f), 0.085f, 0.085f, 26),
+        B("pommel", Gold).Sphere(V(0, -1.05f), 0.14f, 28, 20));
 
     // v3.0 detailed robot: rounded shell, visor, joint spheres,
     // articulated arms/fingers, chest panel, vents, backpack, toe feet.
@@ -967,40 +1738,40 @@ public static class MeshLibrary
     {
         var head = B("head paint", Silver).RoundedBox(V(0,0.74f),V(0.80f,0.64f,0.64f),0.14f);
         var visor = B("visor glass", Dark).RoundedBox(V(0,0.76f,0.30f),V(0.64f,0.40f,0.10f),0.05f);
-        var eyes = B("eyes led", Cyan).Sphere(V(-0.16f,0.84f,0.36f),0.075f,20,14)
-            .Sphere(V(0.16f,0.84f,0.36f),0.075f,20,14);
+        var eyes = B("eyes led", Cyan).Sphere(V(-0.16f,0.84f,0.36f),0.075f,32, 22)
+            .Sphere(V(0.16f,0.84f,0.36f),0.075f,32, 22);
         var mouth = B("mouth led", Cyan);
         for (int i=0;i<4;i++) mouth.Box(V(-0.12f+i*0.08f,0.64f,0.36f),V(0.045f,0.03f,0.02f));
-        var antenna = B("antenna metal", Dark).Cylinder(V(0,1.06f),V(0,1.34f),0.028f,0.028f,12);
-        var bulb = B("bulb led", Red).Sphere(V(0,1.40f),0.09f,20,14);
+        var antenna = B("antenna metal", Dark).Cylinder(V(0,1.06f),V(0,1.34f),0.028f,0.028f,24);
+        var bulb = B("bulb led", Red).Sphere(V(0,1.40f),0.09f,32, 22);
         var ears = B("ear discs", Orange);
         foreach (float ex in new[]{-0.44f,0.44f})
         {
-            ears.Cylinder(V(ex-0.06f*Math.Sign(ex),0.74f),V(ex+0.06f*Math.Sign(ex),0.74f),0.14f,0.14f,24);
+            ears.Cylinder(V(ex-0.06f*Math.Sign(ex),0.74f),V(ex+0.06f*Math.Sign(ex),0.74f),0.14f,0.14f,36);
             ears.Sphere(V(ex+0.07f*Math.Sign(ex),0.74f),0.055f,16,12);
         }
-        var neck = B("neck metal", Dark).Cylinder(V(0,0.34f),V(0,0.48f),0.16f,0.16f,24);
+        var neck = B("neck metal", Dark).Cylinder(V(0,0.34f),V(0,0.48f),0.16f,0.16f,36);
         var body = B("body paint", Blue).RoundedBox(V(0,-0.06f),V(0.94f,0.86f,0.64f),0.16f);
         var chestPanel = B("chest panel", DeepBlue).RoundedBox(V(0,0.02f,0.31f),V(0.62f,0.58f,0.08f),0.05f);
-        var chest = B("chest light led", Amber).Sphere(V(0,0.14f,0.37f),0.16f,24,16,V(1,1,0.45f));
+        var chest = B("chest light led", Amber).Sphere(V(0,0.14f,0.37f),0.16f,36, 24,V(1,1,0.45f));
         var buttons = B("buttons led", Cyan);
         foreach (float bx in new[]{-0.18f,0f,0.18f})
-            buttons.Sphere(V(bx,-0.16f,0.36f),0.045f,16,12);
+            buttons.Sphere(V(bx,-0.16f,0.36f),0.045f,28, 20);
         var vents = B("vents", Dark);
         for (int i=0;i<4;i++) vents.Box(V(0,-0.30f-i*0.055f,0.33f),V(0.44f,0.025f,0.03f));
         var backpack = B("backpack", Dark).RoundedBox(V(0,-0.02f,-0.42f),V(0.66f,0.72f,0.24f),0.08f);
         var packLights = B("pack lights led", Green);
         foreach (float py in new[]{0.16f,0f,-0.16f})
-            packLights.Sphere(V(0.20f,py,-0.55f),0.04f,14,10);
+            packLights.Sphere(V(0.20f,py,-0.55f),0.04f,26, 18);
         var arms = B("arms paint", Silver); var joints = B("joints metal", Dark);
         var hands = B("hands", Dark);
         foreach (float sx in new[]{-1f,1f})
         {
-            joints.Sphere(V(sx*0.52f,0.26f),0.17f,24,16);
+            joints.Sphere(V(sx*0.52f,0.26f),0.17f,36, 24);
             arms.Tube(new[]{V(sx*0.52f,0.26f),V(sx*0.72f,-0.08f)},0.115f);
-            joints.Sphere(V(sx*0.72f,-0.08f),0.13f,22,15);
+            joints.Sphere(V(sx*0.72f,-0.08f),0.13f,34, 23);
             arms.Tube(new[]{V(sx*0.72f,-0.08f),V(sx*0.80f,-0.42f)},0.10f);
-            hands.Sphere(V(sx*0.81f,-0.50f),0.13f,20,14,V(1,1.15f,1));
+            hands.Sphere(V(sx*0.81f,-0.50f),0.13f,32, 22,V(1,1.15f,1));
             for (int f=0;f<3;f++)
                 hands.Tube(new[]{V(sx*0.81f+(f-1)*0.07f,-0.60f,0.03f),
                                  V(sx*0.81f+(f-1)*0.09f,-0.74f,0.06f)},0.028f);
@@ -1009,7 +1780,7 @@ public static class MeshLibrary
         var legs = B("legs paint", Silver); var feet = B("feet", Dark);
         foreach (float sx in new[]{-0.26f,0.26f})
         {
-            joints.Sphere(V(sx,-0.62f),0.14f,22,15);
+            joints.Sphere(V(sx,-0.62f),0.14f,34, 23);
             legs.Tube(new[]{V(sx,-0.62f),V(sx,-0.88f)},0.115f);
             feet.RoundedBox(V(sx,-0.98f,0.10f),V(0.36f,0.13f,0.56f),0.05f);
             feet.RoundedBox(V(sx,-0.96f,0.40f),V(0.34f,0.10f,0.16f),0.04f);
@@ -1027,21 +1798,21 @@ public static class MeshLibrary
         var arch = B("arch", Dark).Box(V(0, -0.48f, 0.54f), V(0.42f, 0.68f, 0.05f))
             .Box(V(-0.45f, -0.48f, 0.54f), V(0.24f, 0.5f, 0.05f))
             .Box(V(0.45f, -0.48f, 0.54f), V(0.24f, 0.5f, 0.05f));
-        var dome = B("dome", White).Sphere(V(0, 0.28f), 0.52f, 26, 18, V(1, 1.25f, 1))
-            .Cylinder(V(0, 0.02f), V(0, 0.22f), 0.50f, 0.46f, 26);
-        var finial = B("finial", Gold).Cone(V(0, 0.88f), V(0, 1.22f), 0.07f, 12)
-            .Sphere(V(0, 0.92f), 0.07f, 12, 9);
+        var dome = B("dome", White).Sphere(V(0, 0.28f), 0.52f, 38, 26, V(1, 1.25f, 1))
+            .Cylinder(V(0, 0.02f), V(0, 0.22f), 0.50f, 0.46f, 38);
+        var finial = B("finial", Gold).Cone(V(0, 0.88f), V(0, 1.22f), 0.07f, 24)
+            .Sphere(V(0, 0.92f), 0.07f, 24, 17);
         var sideDomes = B("side domes", White)
-            .Sphere(V(-0.72f, 0.02f), 0.27f, 18, 13, V(1, 1.2f, 1))
-            .Sphere(V(0.72f, 0.02f), 0.27f, 18, 13, V(1, 1.2f, 1));
+            .Sphere(V(-0.72f, 0.02f), 0.27f, 30, 21, V(1, 1.2f, 1))
+            .Sphere(V(0.72f, 0.02f), 0.27f, 30, 21, V(1, 1.2f, 1));
         var minarets = B("minarets", marble);
         var minTops = B("minaret tops", White);
         foreach (float mx in new[] { -1.0f, 1.0f })
             foreach (float mz in new[] { -0.58f, 0.58f })
             {
-                minarets.Cylinder(V(mx, -0.78f, mz), V(mx, 0.55f, mz), 0.10f, 0.085f, 14);
-                minTops.Sphere(V(mx, 0.62f, mz), 0.15f, 14, 10, V(1, 1.25f, 1));
-                minTops.Cone(V(mx, 0.78f, mz), V(mx, 0.95f, mz), 0.045f, 10);
+                minarets.Cylinder(V(mx, -0.78f, mz), V(mx, 0.55f, mz), 0.10f, 0.085f, 26);
+                minTops.Sphere(V(mx, 0.62f, mz), 0.15f, 26, 18, V(1, 1.25f, 1));
+                minTops.Cone(V(mx, 0.78f, mz), V(mx, 0.95f, mz), 0.045f, 22);
             }
         return M("taj mahal", platform, hall, arch, dome, finial, sideDomes, minarets, minTops);
     }
@@ -1050,29 +1821,29 @@ public static class MeshLibrary
     {
         var strandA = B("strand a", Cyan); var strandB = B("strand b", Orange);
         var rungs = B("rungs", Purple);
-        const int n = 22;
+        const int n = 30;
         for (int i = 0; i < n; i++)
         {
             float t = i / (float)(n - 1);
             float y = -1.05f + t * 2.1f, a = t * MathF.Tau * 2.2f;
             var pa = V(0.45f * MathF.Cos(a), y, 0.45f * MathF.Sin(a));
             var pb = V(-0.45f * MathF.Cos(a), y, -0.45f * MathF.Sin(a));
-            strandA.Sphere(pa, 0.105f, 8, 6);
-            strandB.Sphere(pb, 0.105f, 8, 6);
-            if (i % 2 == 0) rungs.Cylinder(pa, pb, 0.035f, 0.035f, 8, caps: false);
+            strandA.Sphere(pa, 0.105f, 20, 14);
+            strandB.Sphere(pb, 0.105f, 20, 14);
+            if (i % 2 == 0) rungs.Cylinder(pa, pb, 0.035f, 0.035f, 20, caps: false);
         }
         return M("dna", strandA, strandB, rungs);
     }
 
     static Mesh Cube() => M("cube",
         B("cube", Blue).Box(V(0, 0), V(1.35f, 1.35f, 1.35f), rotY: 0.5f, rotX: 0.25f),
-        B("core", Amber).Sphere(V(0, 0), 0.30f, 18, 13));
+        B("core", Amber).Sphere(V(0, 0), 0.30f, 30, 21));
     static Mesh SphereObj() => M("sphere",
-        B("sphere", Purple).Sphere(V(0, 0), 1.0f, 24, 17),
+        B("sphere", Purple).Sphere(V(0, 0), 1.0f, 36, 25),
         B("ring", Amber, 180).Torus(V(0, 0), 1.3f, 0.03f, 48, 8, rotX: 1.35f, rotZ: 0.3f));
     static Mesh TorusObj() => M("torus",
         B("torus", Cyan).Torus(V(0, 0), 0.85f, 0.34f, 40, 20, rotX: 0.5f),
-        B("core", Orange).Sphere(V(0, 0), 0.22f, 16, 12));
+        B("core", Orange).Sphere(V(0, 0), 0.22f, 28, 20));
 
 
     // ---- v2.7 new objects ----
@@ -1086,13 +1857,13 @@ public static class MeshLibrary
             wins.Box(V(-0.88f + i * 0.35f, 0.22f, 0.41f), V(0.24f, 0.28f, 0.02f))
                 .Box(V(-0.88f + i * 0.35f, 0.22f, -0.41f), V(0.24f, 0.28f, 0.02f));
         var nose = B("nose", Silver).Box(V(1.22f, -0.02f), V(0.28f, 0.6f, 0.78f), rotZ: -0.25f);
-        var light = B("light", Amber).Sphere(V(1.38f, 0.05f, 0.22f), 0.07f, 12, 9)
-            .Sphere(V(1.38f, 0.05f, -0.22f), 0.07f, 12, 9);
+        var light = B("light", Amber).Sphere(V(1.38f, 0.05f, 0.22f), 0.07f, 24, 17)
+            .Sphere(V(1.38f, 0.05f, -0.22f), 0.07f, 24, 17);
         var wheels = B("wheels", Black); var hubs = B("hubs", Silver);
         foreach (float wx in new[] { -0.85f, -0.45f, 0.55f, 0.95f })
             foreach (float wz in new[] { -0.42f, 0.42f })
             { wheels.Torus(V(wx, -0.52f, wz), 0.14f, 0.055f, 14, 8);
-              hubs.Cylinder(V(wx, -0.52f, wz - 0.04f), V(wx, -0.52f, wz + 0.04f), 0.08f, 0.08f, 12); }
+              hubs.Cylinder(V(wx, -0.52f, wz - 0.04f), V(wx, -0.52f, wz + 0.04f), 0.08f, 0.08f, 24); }
         var roof = B("roof", Dark).Box(V(0, 0.48f), V(2.0f, 0.12f, 0.7f));
         var pant = B("pantograph", Silver).Tube(new[]{V(-0.3f,0.54f),V(0,0.85f),V(0.3f,0.54f)}, 0.03f);
         return M("train", body, stripe, wins, nose, light, wheels, hubs, roof, pant);
@@ -1104,33 +1875,33 @@ public static class MeshLibrary
         var deck = B("deck", Cream).Box(V(-0.1f, 0.42f), V(1.5f, 0.5f, 0.62f));
         var bridge = B("bridge", White).Box(V(0.35f, 0.82f), V(0.7f, 0.35f, 0.66f));
         var glass = B("glass", GlassBlue).Box(V(0.72f, 0.85f), V(0.04f, 0.22f, 0.55f));
-        var funnels = B("funnels", Dark).Cylinder(V(-0.45f,0.65f),V(-0.45f,1.05f),0.13f,0.15f,16)
-            .Cylinder(V(-0.05f,0.65f),V(-0.05f,1.05f),0.13f,0.15f,16);
-        var bands = B("bands", Red).Cylinder(V(-0.45f,0.95f),V(-0.45f,1.06f),0.155f,0.155f,16)
-            .Cylinder(V(-0.05f,0.95f),V(-0.05f,1.06f),0.155f,0.155f,16);
+        var funnels = B("funnels", Dark).Cylinder(V(-0.45f,0.65f),V(-0.45f,1.05f),0.13f,0.15f,28)
+            .Cylinder(V(-0.05f,0.65f),V(-0.05f,1.05f),0.13f,0.15f,28);
+        var bands = B("bands", Red).Cylinder(V(-0.45f,0.95f),V(-0.45f,1.06f),0.155f,0.155f,28)
+            .Cylinder(V(-0.05f,0.95f),V(-0.05f,1.06f),0.155f,0.155f,28);
         var ports = B("portholes", Amber);
-        for (int i=0;i<7;i++) ports.Sphere(V(-0.9f+i*0.3f,-0.05f,0.39f),0.05f,10,8);
-        var mast = B("mast", Silver).Cylinder(V(0.85f,0.15f),V(0.85f,1.1f),0.03f,0.03f,8);
+        for (int i=0;i<7;i++) ports.Sphere(V(-0.9f+i*0.3f,-0.05f,0.39f),0.05f,22, 16);
+        var mast = B("mast", Silver).Cylinder(V(0.85f,0.15f),V(0.85f,1.1f),0.03f,0.03f,20);
         var flag = B("flag", Cyan).Box(V(0.98f,1.0f),V(0.28f,0.16f,0.02f));
         return M("ship", hull, deck, bridge, glass, funnels, bands, ports, mast, flag);
     }
     static Mesh Helicopter()
     {
-        var body = B("body", Orange).Sphere(V(0,0), 0.55f, 22, 15, V(1.45f,0.85f,0.85f));
-        var glass = B("glass", GlassBlue).Sphere(V(0.45f,0.08f), 0.42f, 20, 13, V(1.0f,0.8f,0.82f));
-        var tail = B("tail", Dark).Cylinder(V(-1.45f,0.18f), V(-0.55f,0.08f), 0.09f, 0.16f, 14);
+        var body = B("body", Orange).Sphere(V(0,0), 0.55f, 34, 23, V(1.45f,0.85f,0.85f));
+        var glass = B("glass", GlassBlue).Sphere(V(0.45f,0.08f), 0.42f, 32, 21, V(1.0f,0.8f,0.82f));
+        var tail = B("tail", Dark).Cylinder(V(-1.45f,0.18f), V(-0.55f,0.08f), 0.09f, 0.16f, 26);
         var fin = B("fin", Red).Box(V(-1.5f,0.38f), V(0.08f,0.5f,0.05f), rotZ:0.2f);
         var tailRotor = B("tail rotor", Silver).Box(V(-1.52f,0.35f,0.08f), V(0.05f,0.55f,0.03f))
             .Box(V(-1.52f,0.35f,0.08f), V(0.5f,0.05f,0.03f));
-        var mast = B("mast", Dark).Cylinder(V(0,0.42f),V(0,0.68f),0.06f,0.06f,10);
+        var mast = B("mast", Dark).Cylinder(V(0,0.42f),V(0,0.68f),0.06f,0.06f,22);
         var rotor = B("rotor", Dark).Box(V(0,0.72f),V(2.6f,0.035f,0.16f),rotY:0.4f)
             .Box(V(0,0.72f),V(0.16f,0.035f,2.6f),rotY:0.4f);
-        var skids = B("skids", Silver).Cylinder(V(-0.65f,-0.72f,0.38f),V(0.75f,-0.72f,0.38f),0.035f,0.035f,8)
-            .Cylinder(V(-0.65f,-0.72f,-0.38f),V(0.75f,-0.72f,-0.38f),0.035f,0.035f,8)
-            .Cylinder(V(-0.4f,-0.72f,0.38f),V(-0.3f,-0.42f,0.25f),0.03f,0.03f,8)
-            .Cylinder(V(0.5f,-0.72f,0.38f),V(0.4f,-0.42f,0.25f),0.03f,0.03f,8)
-            .Cylinder(V(-0.4f,-0.72f,-0.38f),V(-0.3f,-0.42f,-0.25f),0.03f,0.03f,8)
-            .Cylinder(V(0.5f,-0.72f,-0.38f),V(0.4f,-0.42f,-0.25f),0.03f,0.03f,8);
+        var skids = B("skids", Silver).Cylinder(V(-0.65f,-0.72f,0.38f),V(0.75f,-0.72f,0.38f),0.035f,0.035f,20)
+            .Cylinder(V(-0.65f,-0.72f,-0.38f),V(0.75f,-0.72f,-0.38f),0.035f,0.035f,20)
+            .Cylinder(V(-0.4f,-0.72f,0.38f),V(-0.3f,-0.42f,0.25f),0.03f,0.03f,20)
+            .Cylinder(V(0.5f,-0.72f,0.38f),V(0.4f,-0.42f,0.25f),0.03f,0.03f,20)
+            .Cylinder(V(-0.4f,-0.72f,-0.38f),V(-0.3f,-0.42f,-0.25f),0.03f,0.03f,20)
+            .Cylinder(V(0.5f,-0.72f,-0.38f),V(0.4f,-0.42f,-0.25f),0.03f,0.03f,20);
         return M("helicopter", body, glass, tail, fin, tailRotor, mast, rotor, skids);
     }
     static Mesh Bus()
@@ -1144,9 +1915,9 @@ public static class MeshLibrary
         var wheels = B("wheels", Black); var hubs = B("hubs", Silver);
         foreach (float wx in new[]{-0.8f,0.8f}) foreach (float wz in new[]{-0.44f,0.44f})
         { wheels.Torus(V(wx,-0.55f,wz),0.17f,0.07f,16,8);
-          hubs.Cylinder(V(wx,-0.55f,wz-0.05f),V(wx,-0.55f,wz+0.05f),0.1f,0.1f,14); }
-        var lights = B("lights", Amber).Sphere(V(1.16f,-0.18f,0.28f),0.07f,12,9)
-            .Sphere(V(1.16f,-0.18f,-0.28f),0.07f,12,9);
+          hubs.Cylinder(V(wx,-0.55f,wz-0.05f),V(wx,-0.55f,wz+0.05f),0.1f,0.1f,26); }
+        var lights = B("lights", Amber).Sphere(V(1.16f,-0.18f,0.28f),0.07f,24, 17)
+            .Sphere(V(1.16f,-0.18f,-0.28f),0.07f,24, 17);
         return M("bus", body, wins, shield, stripe, wheels, hubs, lights);
     }
     static Mesh Truck()
@@ -1155,13 +1926,13 @@ public static class MeshLibrary
         var glass = B("glass", GlassBlue).Box(V(1.24f,0.22f),V(0.03f,0.38f,0.68f))
             .Box(V(0.9f,0.22f,0.44f),V(0.55f,0.36f,0.02f));
         var cargo = B("cargo", White).Box(V(-0.55f,0.18f),V(1.85f,1.15f,0.95f));
-        var logo = B("logo", Orange).Sphere(V(-0.55f,0.25f,0.49f),0.28f,18,12,V(1,1,0.25f));
+        var logo = B("logo", Orange).Sphere(V(-0.55f,0.25f,0.49f),0.28f,30, 20,V(1,1,0.25f));
         var wheels = B("wheels", Black); var hubs = B("hubs", Silver);
         foreach (float wx in new[]{-1.05f,-0.65f,0.85f}) foreach (float wz in new[]{-0.46f,0.46f})
         { wheels.Torus(V(wx,-0.62f,wz),0.18f,0.075f,16,8);
-          hubs.Cylinder(V(wx,-0.62f,wz-0.05f),V(wx,-0.62f,wz+0.05f),0.1f,0.1f,14); }
-        var lights = B("lights", Amber).Sphere(V(1.24f,-0.25f,0.3f),0.07f,12,9)
-            .Sphere(V(1.24f,-0.25f,-0.3f),0.07f,12,9);
+          hubs.Cylinder(V(wx,-0.62f,wz-0.05f),V(wx,-0.62f,wz+0.05f),0.1f,0.1f,26); }
+        var lights = B("lights", Amber).Sphere(V(1.24f,-0.25f,0.3f),0.07f,24, 17)
+            .Sphere(V(1.24f,-0.25f,-0.3f),0.07f,24, 17);
         return M("truck", cab, glass, cargo, logo, wheels, hubs, lights);
     }
     static Mesh CameraObj() => M("camera",
@@ -1170,11 +1941,11 @@ public static class MeshLibrary
         B("lens barrel", Black).Cylinder(V(0,0,0.25f),V(0,0,0.75f),0.34f,0.30f,26),
         B("lens ring", Silver).Cylinder(V(0,0,0.68f),V(0,0,0.80f),0.31f,0.31f,26),
         B("lens glass", DeepBlue).Cylinder(V(0,0,0.78f),V(0,0,0.84f),0.24f,0.24f,26),
-        B("lens shine", Cyan).Sphere(V(0.09f,0.1f,0.86f),0.07f,12,9),
+        B("lens shine", Cyan).Sphere(V(0.09f,0.1f,0.86f),0.07f,24, 17),
         B("prism", Dark).Box(V(0,0.58f),V(0.55f,0.28f,0.5f)),
         B("flash", Amber).Box(V(-0.55f,0.38f,0.29f),V(0.3f,0.18f,0.03f)),
-        B("dial", Silver).Cylinder(V(-0.6f,0.48f),V(-0.6f,0.62f),0.13f,0.13f,16),
-        B("button", Red).Cylinder(V(0.62f,0.48f),V(0.62f,0.60f),0.07f,0.07f,12));
+        B("dial", Silver).Cylinder(V(-0.6f,0.48f),V(-0.6f,0.62f),0.13f,0.13f,28),
+        B("button", Red).Cylinder(V(0.62f,0.48f),V(0.62f,0.60f),0.07f,0.07f,24));
     static Mesh Watch() => M("watch",
         B("strap top", Dark).Box(V(0,0.85f),V(0.42f,0.85f,0.10f)),
         B("strap bottom", Dark).Box(V(0,-0.85f),V(0.42f,0.85f,0.10f)),
@@ -1182,8 +1953,8 @@ public static class MeshLibrary
         B("face", DeepBlue).Cylinder(V(0,0,0.08f),V(0,0,0.13f),0.47f,0.47f,32),
         B("hands", White).Box(V(0.10f,0.14f,0.15f),V(0.05f,0.38f,0.02f),rotZ:-0.6f)
             .Box(V(-0.14f,0.18f,0.15f),V(0.04f,0.5f,0.02f),rotZ:0.55f),
-        B("crown", Gold).Cylinder(V(0.55f,0),V(0.68f,0),0.09f,0.09f,12),
-        B("dot", Cyan).Sphere(V(0,0,0.16f),0.05f,12,9));
+        B("crown", Gold).Cylinder(V(0.55f,0),V(0.68f,0),0.09f,0.09f,24),
+        B("dot", Cyan).Sphere(V(0,0,0.16f),0.05f,24, 17));
     static Mesh Glasses()
     {
         var frames = B("frames", Dark)
@@ -1211,41 +1982,41 @@ public static class MeshLibrary
             double r=0.62+0.18*Math.Sin(a*2+0.6);
             bodyPts.Add(new Vector2((float)(r*Math.Cos(a)*0.95),(float)(r*Math.Sin(a)-0.35))); }
         var body = B("body", Brown).Extrude(bodyPts.ToArray(),0.30f,V(0,0));
-        var hole = B("sound hole", Black).Cylinder(V(0,-0.25f,0.14f),V(0,-0.25f,0.18f),0.20f,0.20f,22);
+        var hole = B("sound hole", Black).Cylinder(V(0,-0.25f,0.14f),V(0,-0.25f,0.18f),0.20f,0.20f,34);
         var neck = B("neck", C(90,55,30)).Box(V(0.28f,0.72f),V(0.20f,1.15f,0.10f),rotZ:-0.28f);
         var head = B("head", Dark).Box(V(0.48f,1.32f),V(0.24f,0.38f,0.10f),rotZ:-0.28f);
         var strings = B("strings", Silver);
-        for (int i=-1;i<=1;i++) strings.Cylinder(V(i*0.05f,-0.75f,0.18f),V(0.48f+i*0.04f,1.35f,0.08f),0.012f,0.012f,6,caps:false);
+        for (int i=-1;i<=1;i++) strings.Cylinder(V(i*0.05f,-0.75f,0.18f),V(0.48f+i*0.04f,1.35f,0.08f),0.012f,0.012f,18,caps:false);
         var bridge = B("bridge", Dark).Box(V(0,-0.68f,0.17f),V(0.42f,0.09f,0.04f));
         return M("guitar", body, hole, neck, head, strings, bridge);
     }
     static Mesh Football()
     {
-        var ball = B("ball", White).Sphere(V(0,0),0.95f,26,18);
+        var ball = B("ball", White).Sphere(V(0,0),0.95f,38, 26);
         var patches = B("patches", Black);
         var rnd = new Random(7);
         for (int i=0;i<14;i++){ float a=rnd.NextSingle()*MathF.Tau, y=rnd.NextSingle()*1.6f-0.8f;
             float rr=MathF.Sqrt(Math.Max(0,1-y*y));
             var dir=Vector3.Normalize(V(rr*MathF.Cos(a),y,rr*MathF.Sin(a)));
-            patches.Cylinder(dir*0.88f,dir*0.97f,0.20f,0.17f,5); }
+            patches.Cylinder(dir*0.88f,dir*0.97f,0.20f,0.17f,17); }
         return M("football", ball, patches);
     }
     static Mesh Umbrella()
     {
-        var canopy = B("canopy", Red).Lathe(new[]{(0.02f,0.85f),(0.45f,0.72f),(0.95f,0.42f),(1.25f,0.05f),(1.28f,-0.02f),(0.95f,0.30f),(0.45f,0.58f)},V(0,0),26);
+        var canopy = B("canopy", Red).Lathe(new[]{(0.02f,0.85f),(0.45f,0.72f),(0.95f,0.42f),(1.25f,0.05f),(1.28f,-0.02f),(0.95f,0.30f),(0.45f,0.58f)},V(0,0),42);
         var ribs = B("ribs", Dark);
         for (int i=0;i<8;i++){ float a=i*MathF.Tau/8;
-            ribs.Cylinder(V(0,0.82f),V(1.24f*MathF.Cos(a),0.0f,1.24f*MathF.Sin(a)),0.018f,0.018f,6,caps:false); }
-        var shaft = B("shaft", Silver).Cylinder(V(0,-0.95f),V(0,0.95f),0.035f,0.035f,10);
-        var tip = B("tip", Gold).Cone(V(0,0.85f),V(0,1.15f),0.05f,10);
+            ribs.Cylinder(V(0,0.82f),V(1.24f*MathF.Cos(a),0.0f,1.24f*MathF.Sin(a)),0.018f,0.018f,18,caps:false); }
+        var shaft = B("shaft", Silver).Cylinder(V(0,-0.95f),V(0,0.95f),0.035f,0.035f,22);
+        var tip = B("tip", Gold).Cone(V(0,0.85f),V(0,1.15f),0.05f,22);
         var handle = B("handle", Brown).Torus(V(0.14f,-1.02f),0.14f,0.04f,18,8);
         return M("umbrella", canopy, ribs, shaft, tip, handle);
     }
     static Mesh Lamp() => M("lamp",
-        B("base", Dark).Cylinder(V(0,-0.95f),V(0,-0.82f),0.42f,0.34f,24),
-        B("stem", Silver).Cylinder(V(0,-0.85f),V(0,0.25f),0.045f,0.045f,12),
-        B("shade", Amber, 215).Lathe(new[]{(0.30f,0.85f),(0.62f,0.22f),(0.66f,0.16f),(0.58f,0.20f),(0.28f,0.78f)},V(0,0),26),
-        B("bulb", C(255,240,190)).Sphere(V(0,0.28f),0.17f,18,12),
+        B("base", Dark).Cylinder(V(0,-0.95f),V(0,-0.82f),0.42f,0.34f,36),
+        B("stem", Silver).Cylinder(V(0,-0.85f),V(0,0.25f),0.045f,0.045f,24),
+        B("shade", Amber, 215).Lathe(new[]{(0.30f,0.85f),(0.62f,0.22f),(0.66f,0.16f),(0.58f,0.20f),(0.28f,0.78f)},V(0,0),42),
+        B("bulb", C(255,240,190)).Sphere(V(0,0.28f),0.17f,30, 20),
         B("glow ring", Amber, 140).Torus(V(0,0.28f),0.85f,0.02f,40,6,rotX:1.35f));
     static Mesh Sofa() => M("sofa",
         B("seat", DeepBlue).Box(V(0,-0.35f,0.08f),V(1.9f,0.42f,0.95f)),
@@ -1256,10 +2027,10 @@ public static class MeshLibrary
             .Box(V(0.47f,-0.10f,0.14f),V(0.85f,0.18f,0.8f)),
         B("pillows", Orange).Box(V(-0.62f,0.22f,-0.18f),V(0.45f,0.45f,0.16f),rotZ:0.25f)
             .Box(V(0.62f,0.22f,-0.18f),V(0.45f,0.45f,0.16f),rotZ:-0.25f),
-        B("legs", Dark).Cylinder(V(-0.85f,-0.85f,0.4f),V(-0.85f,-0.56f,0.4f),0.05f,0.05f,10)
-            .Cylinder(V(0.85f,-0.85f,0.4f),V(0.85f,-0.56f,0.4f),0.05f,0.05f,10)
-            .Cylinder(V(-0.85f,-0.85f,-0.35f),V(-0.85f,-0.56f,-0.35f),0.05f,0.05f,10)
-            .Cylinder(V(0.85f,-0.85f,-0.35f),V(0.85f,-0.56f,-0.35f),0.05f,0.05f,10));
+        B("legs", Dark).Cylinder(V(-0.85f,-0.85f,0.4f),V(-0.85f,-0.56f,0.4f),0.05f,0.05f,22)
+            .Cylinder(V(0.85f,-0.85f,0.4f),V(0.85f,-0.56f,0.4f),0.05f,0.05f,22)
+            .Cylinder(V(-0.85f,-0.85f,-0.35f),V(-0.85f,-0.56f,-0.35f),0.05f,0.05f,22)
+            .Cylinder(V(0.85f,-0.85f,-0.35f),V(0.85f,-0.56f,-0.35f),0.05f,0.05f,22));
     static Mesh Bed() => M("bed",
         B("frame", Brown).Box(V(0,-0.55f),V(1.7f,0.30f,2.3f)),
         B("headboard", C(100,62,36)).Box(V(0,0.05f,-1.12f),V(1.7f,1.1f,0.14f)),
@@ -1267,8 +2038,8 @@ public static class MeshLibrary
         B("blanket", Blue).Box(V(0,-0.18f,0.45f),V(1.62f,0.16f,1.45f)),
         B("pillow", Cream).Box(V(-0.4f,-0.08f,-0.82f),V(0.65f,0.16f,0.45f))
             .Box(V(0.4f,-0.08f,-0.82f),V(0.65f,0.16f,0.45f)),
-        B("legs", Dark).Cylinder(V(-0.75f,-0.95f,1.0f),V(-0.75f,-0.7f,1.0f),0.05f,0.05f,10)
-            .Cylinder(V(0.75f,-0.95f,1.0f),V(0.75f,-0.7f,1.0f),0.05f,0.05f,10));
+        B("legs", Dark).Cylinder(V(-0.75f,-0.95f,1.0f),V(-0.75f,-0.7f,1.0f),0.05f,0.05f,22)
+            .Cylinder(V(0.75f,-0.95f,1.0f),V(0.75f,-0.7f,1.0f),0.05f,0.05f,22));
     static Mesh Bridge()
     {
         var deck = B("deck", Dark).Box(V(0,0),V(2.6f,0.14f,0.8f));
@@ -1287,7 +2058,7 @@ public static class MeshLibrary
             cables.Tube(pts.ToArray(),0.025f,7);
             for(int i=0;i<=8;i++){float x=-1.2f+i*0.3f;
                 float y=MathF.Abs(x)<0.85f? 0.18f+1.0f*(x/0.85f)*(x/0.85f):1.0f;
-                cables.Cylinder(V(x,0.07f,z),V(x,y,z),0.014f,0.014f,6,caps:false);}
+                cables.Cylinder(V(x,0.07f,z),V(x,y,z),0.014f,0.014f,18,caps:false);}
         }
         var water = B("water", Blue, 170).Box(V(0,-0.55f),V(2.7f,0.08f,1.3f));
         var piers = B("piers", Silver).Box(V(-0.85f,-0.35f),V(0.3f,0.6f,0.9f))
@@ -1300,72 +2071,72 @@ public static class MeshLibrary
         var towers = B("towers", C(160,155,150));
         var roofs = B("roofs", DeepBlue);
         foreach (float tx in new[]{-0.85f,0.85f}) foreach (float tz in new[]{-0.5f,0.5f})
-        { towers.Cylinder(V(tx,-0.85f,tz),V(tx,0.55f,tz),0.30f,0.27f,18);
-          roofs.Cone(V(tx,0.55f,tz),V(tx,1.15f,tz),0.38f,18); }
+        { towers.Cylinder(V(tx,-0.85f,tz),V(tx,0.55f,tz),0.30f,0.27f,30);
+          roofs.Cone(V(tx,0.55f,tz),V(tx,1.15f,tz),0.38f,30); }
         var keep = B("keep", C(185,180,175)).Box(V(0,0.25f,-0.1f),V(0.8f,0.9f,0.8f));
-        var keepRoof = B("keep roof", Red).Cone(V(0,0.7f,-0.1f),V(0,1.35f,-0.1f),0.62f,4);
+        var keepRoof = B("keep roof", Red).Cone(V(0,0.7f,-0.1f),V(0,1.35f,-0.1f),0.62f,16);
         var gate = B("gate", Dark).Box(V(0,-0.58f,0.57f),V(0.45f,0.62f,0.05f));
         var wins = B("windows", Amber).Box(V(-0.5f,-0.1f,0.57f),V(0.14f,0.26f,0.04f))
             .Box(V(0.5f,-0.1f,0.57f),V(0.14f,0.26f,0.04f))
             .Box(V(0,0.35f,0.32f),V(0.16f,0.3f,0.04f));
         var flag = B("flag", Red).Box(V(0.18f,1.28f,-0.1f),V(0.38f,0.2f,0.02f));
-        var pole = B("pole", Dark).Cylinder(V(0,1.1f,-0.1f),V(0,1.45f,-0.1f),0.025f,0.025f,8);
+        var pole = B("pole", Dark).Cylinder(V(0,1.1f,-0.1f),V(0,1.45f,-0.1f),0.025f,0.025f,20);
         return M("castle", walls, towers, roofs, keep, keepRoof, gate, wins, flag, pole);
     }
     static Mesh Lighthouse()
     {
-        var tower = B("tower", White).Lathe(new[]{(0.42f,-1.0f),(0.34f,-0.3f),(0.28f,0.45f),(0.30f,0.55f)},V(0,0),24);
-        var stripes = B("stripes", Red).Cylinder(V(0,-0.72f),V(0,-0.42f),0.395f,0.365f,24,caps:false)
-            .Cylinder(V(0,-0.08f),V(0,0.22f),0.325f,0.30f,24,caps:false);
-        var gallery = B("gallery", Dark).Cylinder(V(0,0.55f),V(0,0.65f),0.42f,0.42f,24);
-        var lampRoom = B("lamp room", Amber).Cylinder(V(0,0.65f),V(0,0.98f),0.27f,0.27f,18);
-        var roof = B("roof", Dark).Cone(V(0,0.98f),V(0,1.30f),0.36f,18);
+        var tower = B("tower", White).Lathe(new[]{(0.42f,-1.0f),(0.34f,-0.3f),(0.28f,0.45f),(0.30f,0.55f)},V(0,0),40);
+        var stripes = B("stripes", Red).Cylinder(V(0,-0.72f),V(0,-0.42f),0.395f,0.365f,36,caps:false)
+            .Cylinder(V(0,-0.08f),V(0,0.22f),0.325f,0.30f,36,caps:false);
+        var gallery = B("gallery", Dark).Cylinder(V(0,0.55f),V(0,0.65f),0.42f,0.42f,36);
+        var lampRoom = B("lamp room", Amber).Cylinder(V(0,0.65f),V(0,0.98f),0.27f,0.27f,30);
+        var roof = B("roof", Dark).Cone(V(0,0.98f),V(0,1.30f),0.36f,30);
         var door = B("door", Brown).Box(V(0,-0.78f,0.40f),V(0.24f,0.42f,0.05f));
-        var beam = B("beam", Amber, 90).Cone(V(1.45f,0.82f),V(0.28f,0.82f),0.34f,18);
-        var rocks = B("rocks", C(110,110,115)).Sphere(V(-0.45f,-1.05f,0.2f),0.34f,12,9,V(1.3f,0.55f,1))
-            .Sphere(V(0.5f,-1.05f,-0.1f),0.30f,12,9,V(1.2f,0.5f,1));
+        var beam = B("beam", Amber, 90).Cone(V(1.45f,0.82f),V(0.28f,0.82f),0.34f,30);
+        var rocks = B("rocks", C(110,110,115)).Sphere(V(-0.45f,-1.05f,0.2f),0.34f,24, 17,V(1.3f,0.55f,1))
+            .Sphere(V(0.5f,-1.05f,-0.1f),0.30f,24, 17,V(1.2f,0.5f,1));
         return M("lighthouse", tower, stripes, gallery, lampRoom, roof, door, beam, rocks);
     }
     static Mesh Windmill()
     {
-        var tower = B("tower", Cream).Lathe(new[]{(0.48f,-1.0f),(0.36f,0.2f),(0.30f,0.55f)},V(0,0),20);
-        var cap = B("cap", Brown).Cone(V(0,0.55f),V(0,1.05f),0.40f,20);
+        var tower = B("tower", Cream).Lathe(new[]{(0.48f,-1.0f),(0.36f,0.2f),(0.30f,0.55f)},V(0,0),36);
+        var cap = B("cap", Brown).Cone(V(0,0.55f),V(0,1.05f),0.40f,32);
         var door = B("door", Brown).Box(V(0,-0.72f,0.44f),V(0.26f,0.5f,0.05f));
         var win = B("window", GlassBlue).Box(V(0,0.05f,0.38f),V(0.22f,0.28f,0.04f));
         var blades = B("blades", White);
         for (int i=0;i<4;i++){ float a=i*MathF.PI/2+0.4f;
             var dir=V(MathF.Cos(a),MathF.Sin(a),0);
             blades.Box(dir*0.62f+V(0,0.62f,0.42f),V(1.05f,0.20f,0.04f),rotZ:a); }
-        var hub = B("hub", Dark).Sphere(V(0,0.62f,0.45f),0.11f,14,10);
+        var hub = B("hub", Dark).Sphere(V(0,0.62f,0.45f),0.11f,26, 18);
         return M("windmill", tower, cap, door, win, blades, hub);
     }
     static Mesh Satellite()
     {
         var bus = B("bus", Gold).Box(V(0,0),V(0.65f,0.8f,0.65f));
-        var dish = B("dish", White).Lathe(new[]{(0.02f,0),(0.25f,0.06f),(0.45f,0.20f)},V(0,-0.62f),22);
+        var dish = B("dish", White).Lathe(new[]{(0.02f,0),(0.25f,0.06f),(0.45f,0.20f)},V(0,-0.62f),38);
         var panels = B("solar panels", DeepBlue).Box(V(-1.05f,0),V(1.25f,0.65f,0.05f))
             .Box(V(1.05f,0),V(1.25f,0.65f,0.05f));
         var grid = B("panel grid", Cyan);
         for (int i=-2;i<=2;i++){ grid.Box(V(-1.05f+i*0.25f,0,0.035f),V(0.025f,0.65f,0.01f));
             grid.Box(V(1.05f+i*0.25f,0,0.035f),V(0.025f,0.65f,0.01f)); }
-        var arms = B("arms", Silver).Cylinder(V(-0.45f,0),V(-0.32f,0),0.04f,0.04f,8)
-            .Cylinder(V(0.32f,0),V(0.45f,0),0.04f,0.04f,8)
-            .Cylinder(V(0,0.4f),V(0,0.85f),0.03f,0.03f,8);
-        var beacon = B("beacon", Red).Sphere(V(0,0.92f),0.07f,12,9);
-        var cam = B("camera", Dark).Cylinder(V(0,-0.4f,0.2f),V(0,-0.62f,0.2f),0.12f,0.16f,14);
+        var arms = B("arms", Silver).Cylinder(V(-0.45f,0),V(-0.32f,0),0.04f,0.04f,20)
+            .Cylinder(V(0.32f,0),V(0.45f,0),0.04f,0.04f,20)
+            .Cylinder(V(0,0.4f),V(0,0.85f),0.03f,0.03f,20);
+        var beacon = B("beacon", Red).Sphere(V(0,0.92f),0.07f,24, 17);
+        var cam = B("camera", Dark).Cylinder(V(0,-0.4f,0.2f),V(0,-0.62f,0.2f),0.12f,0.16f,26);
         return M("satellite", bus, dish, panels, grid, arms, beacon, cam);
     }
     static Mesh Telescope()
     {
-        var tube = B("tube", DeepBlue).Cylinder(V(-0.75f,-0.35f),V(0.65f,0.75f),0.20f,0.24f,22);
-        var rim = B("rim", Silver).Cylinder(V(0.58f,0.68f),V(0.72f,0.82f),0.26f,0.26f,22);
-        var lens = B("lens", Cyan).Cylinder(V(0.70f,0.80f),V(0.76f,0.86f),0.20f,0.20f,22);
-        var finder = B("finder", Dark).Cylinder(V(-0.45f,0.02f,0.22f),V(0.35f,0.62f,0.22f),0.06f,0.07f,12);
-        var mount = B("mount", Dark).Sphere(V(-0.15f,-0.42f),0.16f,16,12);
+        var tube = B("tube", DeepBlue).Cylinder(V(-0.75f,-0.35f),V(0.65f,0.75f),0.20f,0.24f,34);
+        var rim = B("rim", Silver).Cylinder(V(0.58f,0.68f),V(0.72f,0.82f),0.26f,0.26f,34);
+        var lens = B("lens", Cyan).Cylinder(V(0.70f,0.80f),V(0.76f,0.86f),0.20f,0.20f,34);
+        var finder = B("finder", Dark).Cylinder(V(-0.45f,0.02f,0.22f),V(0.35f,0.62f,0.22f),0.06f,0.07f,24);
+        var mount = B("mount", Dark).Sphere(V(-0.15f,-0.42f),0.16f,28, 20);
         var legs = B("tripod", Silver);
         foreach (float a in new[]{0.4f,2.5f,4.6f})
-            legs.Cylinder(V(-0.15f,-0.45f),V(-0.15f+0.65f*MathF.Cos(a),-1.15f,0.65f*MathF.Sin(a)),0.04f,0.035f,10);
-        var eye = B("eyepiece", Black).Cylinder(V(-0.85f,-0.42f),V(-0.72f,-0.32f),0.06f,0.08f,12);
+            legs.Cylinder(V(-0.15f,-0.45f),V(-0.15f+0.65f*MathF.Cos(a),-1.15f,0.65f*MathF.Sin(a)),0.04f,0.035f,22);
+        var eye = B("eyepiece", Black).Cylinder(V(-0.85f,-0.42f),V(-0.72f,-0.32f),0.06f,0.08f,24);
         return M("telescope", tube, rim, lens, finder, mount, legs, eye);
     }
     static Mesh Microscope() => M("microscope",
@@ -1373,53 +2144,53 @@ public static class MeshLibrary
         B("stage", Silver).Box(V(0,-0.35f,0.18f),V(0.85f,0.08f,0.85f)),
         B("slide", GlassBlue,150).Box(V(0,-0.29f,0.18f),V(0.55f,0.025f,0.30f)),
         B("arm", Dark).Box(V(0,0.15f,-0.42f),V(0.22f,1.25f,0.22f),rotX:0.12f),
-        B("tube", Silver).Cylinder(V(0,-0.05f,0.18f),V(0,0.78f,-0.08f),0.13f,0.15f,18),
-        B("eyepiece", Black).Cylinder(V(0,0.78f,-0.08f),V(0,0.98f,-0.15f),0.10f,0.12f,16),
-        B("objective", Gold).Cone(V(0,-0.22f,0.20f),V(0,0.02f,0.15f),0.09f,14),
-        B("knobs", Black).Cylinder(V(-0.30f,0.05f,-0.42f),V(-0.16f,0.05f,-0.42f),0.11f,0.11f,14)
-            .Cylinder(V(0.16f,0.05f,-0.42f),V(0.30f,0.05f,-0.42f),0.11f,0.11f,14),
-        B("light", Amber).Sphere(V(0,-0.72f,0.18f),0.11f,14,10));
+        B("tube", Silver).Cylinder(V(0,-0.05f,0.18f),V(0,0.78f,-0.08f),0.13f,0.15f,30),
+        B("eyepiece", Black).Cylinder(V(0,0.78f,-0.08f),V(0,0.98f,-0.15f),0.10f,0.12f,28),
+        B("objective", Gold).Cone(V(0,-0.22f,0.20f),V(0,0.02f,0.15f),0.09f,26),
+        B("knobs", Black).Cylinder(V(-0.30f,0.05f,-0.42f),V(-0.16f,0.05f,-0.42f),0.11f,0.11f,26)
+            .Cylinder(V(0.16f,0.05f,-0.42f),V(0.30f,0.05f,-0.42f),0.11f,0.11f,26),
+        B("light", Amber).Sphere(V(0,-0.72f,0.18f),0.11f,26, 18));
     static Mesh Atom()
     {
-        var nucleus = B("nucleus", Red).Sphere(V(-0.14f,0.1f),0.30f,20,14)
-            .Sphere(V(0.18f,-0.08f,0.1f),0.27f,20,14);
-        var protons = B("protons", Blue).Sphere(V(0.05f,0.24f,-0.12f),0.24f,18,12)
-            .Sphere(V(-0.05f,-0.22f,-0.05f),0.24f,18,12);
+        var nucleus = B("nucleus", Red).Sphere(V(-0.14f,0.1f),0.30f,32, 22)
+            .Sphere(V(0.18f,-0.08f,0.1f),0.27f,32, 22);
+        var protons = B("protons", Blue).Sphere(V(0.05f,0.24f,-0.12f),0.24f,30, 20)
+            .Sphere(V(-0.05f,-0.22f,-0.05f),0.24f,30, 20);
         var orbits = B("orbits", Cyan, 190).Torus(V(0,0),1.05f,0.022f,48,7,rotX:1.15f)
             .Torus(V(0,0),1.05f,0.022f,48,7,rotX:1.15f,rotZ:1.05f)
             .Torus(V(0,0),1.05f,0.022f,48,7,rotX:1.15f,rotZ:2.1f);
-        var electrons = B("electrons", Amber).Sphere(V(1.0f,0.35f,0.25f),0.11f,14,10)
-            .Sphere(V(-0.75f,0.72f,-0.3f),0.11f,14,10).Sphere(V(-0.3f,-0.95f,0.4f),0.11f,14,10);
+        var electrons = B("electrons", Amber).Sphere(V(1.0f,0.35f,0.25f),0.11f,26, 18)
+            .Sphere(V(-0.75f,0.72f,-0.3f),0.11f,26, 18).Sphere(V(-0.3f,-0.95f,0.4f),0.11f,26, 18);
         return M("atom", nucleus, protons, orbits, electrons);
     }
     static Mesh Snowman() => M("snowman",
-        B("body", White).Sphere(V(0,-0.62f),0.62f,24,17)
-            .Sphere(V(0,0.18f),0.45f,22,15).Sphere(V(0,0.82f),0.33f,20,14),
-        B("hat", Black).Cylinder(V(0,1.05f),V(0,1.42f),0.30f,0.30f,22)
-            .Cylinder(V(0,1.02f),V(0,1.08f),0.46f,0.46f,24),
-        B("carrot", Orange).Cone(V(0,0.80f,0.30f),V(0,0.80f,0.72f),0.07f,12),
-        B("eyes", Black).Sphere(V(-0.12f,0.95f,0.29f),0.04f,10,8)
-            .Sphere(V(0.12f,0.95f,0.29f),0.04f,10,8)
-            .Sphere(V(0,0.32f,0.44f),0.05f,10,8).Sphere(V(0,0.08f,0.46f),0.05f,10,8),
+        B("body", White).Sphere(V(0,-0.62f),0.62f,36, 25)
+            .Sphere(V(0,0.18f),0.45f,34, 23).Sphere(V(0,0.82f),0.33f,32, 22),
+        B("hat", Black).Cylinder(V(0,1.05f),V(0,1.42f),0.30f,0.30f,34)
+            .Cylinder(V(0,1.02f),V(0,1.08f),0.46f,0.46f,36),
+        B("carrot", Orange).Cone(V(0,0.80f,0.30f),V(0,0.80f,0.72f),0.07f,24),
+        B("eyes", Black).Sphere(V(-0.12f,0.95f,0.29f),0.04f,22, 16)
+            .Sphere(V(0.12f,0.95f,0.29f),0.04f,22, 16)
+            .Sphere(V(0,0.32f,0.44f),0.05f,22, 16).Sphere(V(0,0.08f,0.46f),0.05f,22, 16),
         B("scarf", Red).Torus(V(0,0.55f),0.30f,0.09f,24,10,rotX:1.35f)
             .Box(V(0.28f,0.22f,0.30f),V(0.18f,0.5f,0.06f),rotZ:0.15f),
-        B("arms", Brown).Cylinder(V(-0.4f,0.25f),V(-1.0f,0.65f),0.035f,0.025f,8)
-            .Cylinder(V(0.4f,0.25f),V(1.0f,0.55f),0.035f,0.025f,8));
+        B("arms", Brown).Cylinder(V(-0.4f,0.25f),V(-1.0f,0.65f),0.035f,0.025f,20)
+            .Cylinder(V(0.4f,0.25f),V(1.0f,0.55f),0.035f,0.025f,20));
     static Mesh Penguin() => M("penguin",
-        B("body", Dark).Sphere(V(0,-0.05f),0.62f,24,17,V(0.82f,1.25f,0.78f)),
-        B("belly", White).Sphere(V(0,-0.18f,0.30f),0.48f,22,15,V(0.72f,1.15f,0.55f)),
-        B("face", White).Sphere(V(0,0.62f,0.34f),0.30f,20,14,V(0.9f,0.85f,0.55f)),
-        B("eyes", Black).Sphere(V(-0.13f,0.72f,0.55f),0.045f,10,8)
-            .Sphere(V(0.13f,0.72f,0.55f),0.045f,10,8),
-        B("beak", Orange).Cone(V(0,0.58f,0.52f),V(0,0.58f,0.78f),0.08f,12),
-        B("flippers", Dark).Sphere(V(-0.58f,0.02f),0.34f,16,11,V(0.35f,1.25f,0.55f))
-            .Sphere(V(0.58f,0.02f),0.34f,16,11,V(0.35f,1.25f,0.55f)),
+        B("body", Dark).Sphere(V(0,-0.05f),0.62f,36, 25,V(0.82f,1.25f,0.78f)),
+        B("belly", White).Sphere(V(0,-0.18f,0.30f),0.48f,34, 23,V(0.72f,1.15f,0.55f)),
+        B("face", White).Sphere(V(0,0.62f,0.34f),0.30f,32, 22,V(0.9f,0.85f,0.55f)),
+        B("eyes", Black).Sphere(V(-0.13f,0.72f,0.55f),0.045f,22, 16)
+            .Sphere(V(0.13f,0.72f,0.55f),0.045f,22, 16),
+        B("beak", Orange).Cone(V(0,0.58f,0.52f),V(0,0.58f,0.78f),0.08f,24),
+        B("flippers", Dark).Sphere(V(-0.58f,0.02f),0.34f,28, 19,V(0.35f,1.25f,0.55f))
+            .Sphere(V(0.58f,0.02f),0.34f,28, 19,V(0.35f,1.25f,0.55f)),
         B("feet", Orange).Box(V(-0.24f,-0.88f,0.22f),V(0.34f,0.09f,0.52f))
             .Box(V(0.24f,-0.88f,0.22f),V(0.34f,0.09f,0.52f)),
         B("scarf", Cyan).Torus(V(0,0.42f),0.34f,0.08f,24,10,rotX:1.35f));
 
     public static Mesh Placeholder(string name) => M("placeholder:" + name,
-        B("orb", Orange, 150).Sphere(V(0, 0), 0.85f, 24, 17),
+        B("orb", Orange, 150).Sphere(V(0, 0), 0.85f, 36, 25),
         B("ring1", Amber, 190).Torus(V(0, 0), 1.15f, 0.03f, 44, 8, rotX: 1.2f),
         B("ring2", Cyan, 190).Torus(V(0, 0), 1.15f, 0.03f, 44, 8, rotY: 1.2f, rotX: 0.4f));
 }
@@ -1625,11 +2396,17 @@ public static class GltfLoader
                 {
                     using var image = SixLabors.ImageSharp.Image
                         .Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(bytes);
-                    // cap decode size for integrated-GPU/CPU sampling
-                    if (image.Width > 1024 || image.Height > 1024)
+                    // cap decode size for CPU sampling, keep aspect
+                    // (2048 keeps human face/shirt texture detail)
+                    if (image.Width > 2048 || image.Height > 2048)
+                    {
+                        float k = Math.Min(2048f / image.Width,
+                                           2048f / image.Height);
                         image.Mutate(x => x.Resize(
                             new SixLabors.ImageSharp.Size(
-                                Math.Min(1024, image.Width), Math.Min(1024, image.Height))));
+                                Math.Max(1, (int)(image.Width * k)),
+                                Math.Max(1, (int)(image.Height * k)))));
+                    }
                     var rgba = new byte[image.Width * image.Height * 4];
                     image.CopyPixelDataTo(rgba);
                     result = new DecodedTexture
@@ -1721,9 +2498,31 @@ public static class GltfLoader
                     part.Roughness = 0.85f; part.Metallic = 0f; }
                 else if (mn2 == "trousers")
                 { part.Base = Color.FromArgb(255, 45, 55, 85); part.Roughness = 0.9f; part.Metallic = 0f; }
+                else if (mn2.Contains("skin") || mn2.Contains("face") ||
+                         mn2.Contains("body") && part.BaseTexture != null)
+                { part.Metallic = 0f; part.Roughness = 0.62f; }
+                else if (mn2.Contains("hair"))
+                { part.Metallic = 0f; part.Roughness = 0.82f; }
+                else if (mn2.Contains("shirt") || mn2.Contains("cloth") ||
+                         mn2.Contains("fabric") || mn2.Contains("dress") ||
+                         mn2.Contains("pants") || mn2.Contains("jeans"))
+                { part.Metallic = 0f; part.Roughness = 0.92f; }
+                else if (mn2.Contains("shoe") || mn2.Contains("boot"))
+                { part.Metallic = 0f; part.Roughness = 0.7f; }
+                else if (mn2.Contains("eye"))
+                { part.Metallic = 0f; part.Roughness = 0.15f; }
                 else if (mn2.Contains("interior") || mn2.Contains("leather")
                          || mn2.Contains("dashboard") || mn2.Contains("floormat"))
                 { part.Metallic = 0f; part.Roughness = 0.85f; }
+                // own procedural GLB round-trip flags (WriteGlb)
+                var fres = System.Text.RegularExpressions.Regex.Match(
+                    part.MaterialName, @"\|fresnel=([0-9.]+)");
+                if (fres.Success && float.TryParse(fres.Groups[1].Value,
+                        System.Globalization.NumberStyles.Float,
+                        System.Globalization.CultureInfo.InvariantCulture,
+                        out float fv))
+                { part.FresnelGlow = fv; part.DoubleSided = true; }
+                if (part.MaterialName.Contains("|unlit=1")) part.Unlit = true;
             }
             catch { }
         }
@@ -2004,36 +2803,149 @@ public static class GltfLoader
         return mesh.Normalized().DecimateIfNeeded();
     }
 
-    // Minimal GLB writer (own sample models + selftest round-trip).
+    // GLB writer: multi-part primitives with normals, UVs, PBR
+    // materials and embedded PNG textures, so procedural premium
+    // meshes (earth/black hole/...) survive a library round-trip
+    // with their quality intact (was: one orange untextured blob).
     public static void WriteGlb(Mesh mesh, string path)
     {
-        var pos = new List<float>(); var idx = new List<uint>();
+        var bin = new MemoryStream();
+        var views = new List<string>();
+        var accessors = new List<string>();
+        int AddView(byte[] bytes, int? target = null)
+        {
+            while (bin.Length % 4 != 0) bin.WriteByte(0);
+            int off = (int)bin.Length;
+            bin.Write(bytes, 0, bytes.Length);
+            views.Add("{\"buffer\":0,\"byteOffset\":" + off +
+                      ",\"byteLength\":" + bytes.Length +
+                      (target != null ? ",\"target\":" + target : "") + "}");
+            return views.Count - 1;
+        }
+        string F(float v) => v.ToString("R",
+            System.Globalization.CultureInfo.InvariantCulture);
+        string Esc(string s) => s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        int AddVec3(IReadOnlyList<Vector3> vs, bool withMinMax)
+        {
+            var bytes = new byte[vs.Count * 12];
+            for (int i = 0; i < vs.Count; i++)
+            {
+                BitConverter.GetBytes(vs[i].X).CopyTo(bytes, i * 12);
+                BitConverter.GetBytes(vs[i].Y).CopyTo(bytes, i * 12 + 4);
+                BitConverter.GetBytes(vs[i].Z).CopyTo(bytes, i * 12 + 8);
+            }
+            int view = AddView(bytes, 34962);
+            string mm = "";
+            if (withMinMax && vs.Count > 0)
+                mm = ",\"min\":[" + F(vs.Min(v => v.X)) + "," +
+                     F(vs.Min(v => v.Y)) + "," + F(vs.Min(v => v.Z)) +
+                     "],\"max\":[" + F(vs.Max(v => v.X)) + "," +
+                     F(vs.Max(v => v.Y)) + "," + F(vs.Max(v => v.Z)) + "]";
+            accessors.Add("{\"bufferView\":" + view +
+                ",\"componentType\":5126,\"count\":" + vs.Count +
+                ",\"type\":\"VEC3\"" + mm + "}");
+            return accessors.Count - 1;
+        }
+        // textures (dedupe by reference)
+        var texIndex = new Dictionary<DecodedTexture, int>();
+        var images = new List<string>(); var textures = new List<string>();
+        int? TextureIdx(DecodedTexture? tex)
+        {
+            if (tex == null || tex.Width == 0) return null;
+            if (texIndex.TryGetValue(tex, out int hit)) return hit;
+            using var img = SixLabors.ImageSharp.Image.LoadPixelData<
+                SixLabors.ImageSharp.PixelFormats.Rgba32>(
+                tex.Rgba, tex.Width, tex.Height);
+            using var ms = new MemoryStream();
+            img.SaveAsPng(ms);
+            int view = AddView(ms.ToArray());
+            images.Add("{\"bufferView\":" + view +
+                       ",\"mimeType\":\"image/png\",\"name\":\"" +
+                       Esc(tex.Name) + "\"}");
+            textures.Add("{\"source\":" + (images.Count - 1) + "}");
+            texIndex[tex] = textures.Count - 1;
+            return textures.Count - 1;
+        }
+        var materials = new List<string>();
+        var primitives = new List<string>();
         foreach (var part in mesh.Parts)
         {
-            uint baseIdx = (uint)(pos.Count / 3);
-            foreach (var v in part.V) { pos.Add(v.X); pos.Add(v.Y); pos.Add(v.Z); }
-            foreach (var t in part.T)
-            { idx.Add(baseIdx + (uint)t.a); idx.Add(baseIdx + (uint)t.b); idx.Add(baseIdx + (uint)t.c); }
+            if (part.V.Count == 0 || part.T.Count == 0) continue;
+            int posAcc = AddVec3(part.V, withMinMax: true);
+            int normAcc = part.N.Count == part.V.Count
+                ? AddVec3(part.N, withMinMax: false) : -1;
+            int uvAcc = -1;
+            if (part.UV.Count == part.V.Count && part.BaseTexture != null)
+            {
+                var bytes = new byte[part.UV.Count * 8];
+                for (int i = 0; i < part.UV.Count; i++)
+                {
+                    BitConverter.GetBytes(part.UV[i].X).CopyTo(bytes, i * 8);
+                    BitConverter.GetBytes(part.UV[i].Y).CopyTo(bytes, i * 8 + 4);
+                }
+                int view = AddView(bytes, 34962);
+                accessors.Add("{\"bufferView\":" + view +
+                    ",\"componentType\":5126,\"count\":" + part.UV.Count +
+                    ",\"type\":\"VEC2\"}");
+                uvAcc = accessors.Count - 1;
+            }
+            var idxBytes = new byte[part.T.Count * 12];
+            for (int i = 0; i < part.T.Count; i++)
+            {
+                BitConverter.GetBytes((uint)part.T[i].a).CopyTo(idxBytes, i * 12);
+                BitConverter.GetBytes((uint)part.T[i].b).CopyTo(idxBytes, i * 12 + 4);
+                BitConverter.GetBytes((uint)part.T[i].c).CopyTo(idxBytes, i * 12 + 8);
+            }
+            int idxView = AddView(idxBytes, 34963);
+            accessors.Add("{\"bufferView\":" + idxView +
+                ",\"componentType\":5125,\"count\":" + part.T.Count * 3 +
+                ",\"type\":\"SCALAR\"}");
+            int idxAcc = accessors.Count - 1;
+            // baseColorFactor stored linear (loader gamma-decodes back)
+            double Lin(byte c) => Math.Pow(c / 255.0, 2.2);
+            string matName = part.Name +
+                (part.FresnelGlow > 0
+                    ? "|fresnel=" + F(part.FresnelGlow) : "") +
+                (part.Unlit ? "|unlit=1" : "");
+            int? texIdx = TextureIdx(part.BaseTexture);
+            string mat = "{\"name\":\"" + Esc(matName) + "\"" +
+                (part.DoubleSided ? ",\"doubleSided\":true" : "") +
+                (part.Alpha < 250 ? ",\"alphaMode\":\"BLEND\"" : "") +
+                ",\"pbrMetallicRoughness\":{\"baseColorFactor\":[" +
+                F((float)Lin(part.Base.R)) + "," + F((float)Lin(part.Base.G)) +
+                "," + F((float)Lin(part.Base.B)) + "," + F(part.Alpha / 255f) +
+                "],\"metallicFactor\":" + F(part.Metallic) +
+                ",\"roughnessFactor\":" + F(part.Roughness) +
+                (texIdx != null
+                    ? ",\"baseColorTexture\":{\"index\":" + texIdx + "}" : "") +
+                "}" +
+                (part.EmissiveStrength > 0
+                    ? ",\"emissiveFactor\":[" +
+                      F(part.Emissive.R / 255f * Math.Min(1f, part.EmissiveStrength)) + "," +
+                      F(part.Emissive.G / 255f * Math.Min(1f, part.EmissiveStrength)) + "," +
+                      F(part.Emissive.B / 255f * Math.Min(1f, part.EmissiveStrength)) + "]"
+                    : "") + "}";
+            materials.Add(mat);
+            primitives.Add("{\"attributes\":{\"POSITION\":" + posAcc +
+                (normAcc >= 0 ? ",\"NORMAL\":" + normAcc : "") +
+                (uvAcc >= 0 ? ",\"TEXCOORD_0\":" + uvAcc : "") +
+                "},\"indices\":" + idxAcc +
+                ",\"material\":" + (materials.Count - 1) + "}");
         }
-        var bin = new MemoryStream();
-        foreach (float f in pos) bin.Write(BitConverter.GetBytes(f));
-        int posBytes = (int)bin.Length;
-        foreach (uint i in idx) bin.Write(BitConverter.GetBytes(i));
         var binBytes = bin.ToArray();
-        float[] mn = { pos.Where((_, i) => i % 3 == 0).Min(), pos.Where((_, i) => i % 3 == 1).Min(), pos.Where((_, i) => i % 3 == 2).Min() };
-        float[] mx = { pos.Where((_, i) => i % 3 == 0).Max(), pos.Where((_, i) => i % 3 == 1).Max(), pos.Where((_, i) => i % 3 == 2).Max() };
-        string F(float v) => v.ToString("R", System.Globalization.CultureInfo.InvariantCulture);
         string json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"JarvisNew\"}," +
-            "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0,\"name\":\"" + mesh.Name + "\"}]," +
-            "\"meshes\":[{\"name\":\"" + mesh.Name + "\",\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1,\"material\":0}]}]," +
-            "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorFactor\":[1,0.55,0.15,1]}}]," +
+            "\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," +
+            "\"nodes\":[{\"mesh\":0,\"name\":\"" + Esc(mesh.Name) + "\"}]," +
+            "\"meshes\":[{\"name\":\"" + Esc(mesh.Name) +
+            "\",\"primitives\":[" + string.Join(",", primitives) + "]}]," +
+            "\"materials\":[" + string.Join(",", materials) + "]," +
+            (images.Count > 0
+                ? "\"images\":[" + string.Join(",", images) +
+                  "],\"textures\":[" + string.Join(",", textures) + "],"
+                : "") +
             "\"buffers\":[{\"byteLength\":" + binBytes.Length + "}]," +
-            "\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":" + posBytes + "}," +
-            "{\"buffer\":0,\"byteOffset\":" + posBytes + ",\"byteLength\":" + (binBytes.Length - posBytes) + "}]," +
-            "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":" + (pos.Count / 3) +
-            ",\"type\":\"VEC3\",\"min\":[" + F(mn[0]) + "," + F(mn[1]) + "," + F(mn[2]) +
-            "],\"max\":[" + F(mx[0]) + "," + F(mx[1]) + "," + F(mx[2]) + "]}," +
-            "{\"bufferView\":1,\"componentType\":5125,\"count\":" + idx.Count + ",\"type\":\"SCALAR\"}]}";
+            "\"bufferViews\":[" + string.Join(",", views) + "]," +
+            "\"accessors\":[" + string.Join(",", accessors) + "]}";
         var jsonBytes = Encoding.UTF8.GetBytes(json);
         int jsonPad = (4 - jsonBytes.Length % 4) % 4;
         int binPad = (4 - binBytes.Length % 4) % 4;
@@ -2071,7 +2983,8 @@ public sealed class ModelStore
         foreach (var name in new[] { "rocket", "car", "heart" })
         {
             string p = Path.Combine(Dir, "sample-" + name + ".glb");
-            if (!File.Exists(p))
+            // regenerate old single-colour samples with new writer
+            if (!File.Exists(p) || new FileInfo(p).Length < 30000)
                 try { GltfLoader.WriteGlb(MeshLibrary.Build(name), p); } catch { }
         }
     }

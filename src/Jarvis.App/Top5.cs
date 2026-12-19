@@ -10,12 +10,12 @@ namespace Jarvis.App;
 // v2.7 Top 5: wake-word policy, tray + Ctrl+Space hotkey + single
 // instance, drop file/photo/PDF reading, screen-see (approval + OCR /
 // Gemini vision), hologram drag math. Everything local except optional
-// Gemini vision when the user saved a key. Dropped files are READ ONLY,
+// Gemini vision when dynamo saved a key. Dropped files are READ ONLY,
 // never executed.
 
 public static class WakePolicy
 {
-    // Default ON (the user ordered wake word); pause on low battery.
+    // Default ON (dynamo ordered wake word); pause on low battery.
     public static bool ShouldRun(bool enabled, bool safeMode, int batteryPct, bool charging) =>
         enabled && !safeMode && (charging || batteryPct < 0 || batteryPct >= 30);
 
@@ -242,7 +242,7 @@ public static class FileIngest
     }
 }
 
-// Gemini vision (only if the user saved a key in Settings; image goes to
+// Gemini vision (only if dynamo saved a key in Settings; image goes to
 // Google then — caller must have approval for screen shots).
 public static class GeminiVision
 {

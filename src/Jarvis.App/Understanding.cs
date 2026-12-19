@@ -39,6 +39,7 @@ public static class Router
         "safe mode", "window mode", "full screen", "fullscreen", "minimize",
         "quit", "chat", "show chat", "hide chat", "theme", "setup", "version",
         "about", "update check", "restore", "explain phishing", // cyber tutor intents
+        "brain status", "ollama status", "check brain",
     };
 
     public static bool IsCommandLike(string q)
@@ -283,6 +284,60 @@ public static class WebSearch
 
     static string Strip(string s) => Regex.Replace(
         WebUtility.HtmlDecode(Regex.Replace(s, "<[^>]+>", " ")), @"\s+", " ").Trim();
+
+    // Extractive summary for the dead-brain web fallback: when Gemini and
+    // Ollama are both down, pick the snippet sentences that best match the
+    // question (keyword overlap, original order kept) and cite sources.
+    // Pure function of the hits — unit-tested with mock results.
+    public static string SummarizeExtract(string query, List<WebResult> hits)
+    {
+        var stop = new HashSet<string>
+        {
+            "what", "is", "are", "the", "a", "an", "how", "why", "when",
+            "where", "who", "does", "do", "can", "you", "tell", "me",
+            "explain", "please", "sir", "jarvis",
+        };
+        var keywords = Regex.Split(query.ToLowerInvariant(), @"[^a-z0-9]+")
+            .Where(w => w.Length > 2 && !stop.Contains(w))
+            .Distinct().ToList();
+        var sentences = new List<(int order, int score, string text)>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        int order = 0;
+        foreach (var hit in hits.Take(5))
+        {
+            foreach (string raw in Regex.Split(hit.Snippet ?? "", @"(?<=[.!?])\s+"))
+            {
+                string s = Regex.Replace(raw, @"\s+", " ").Trim();
+                if (s.Length is < 25 or > 280 || !seen.Add(s)) continue;
+                string low = s.ToLowerInvariant();
+                int score = keywords.Count(k =>
+                    Regex.IsMatch(low, @"\b" + Regex.Escape(k) + @"\b"));
+                sentences.Add((order++, score, s));
+            }
+        }
+        var picked = sentences.Where(s => s.score > 0)
+            .OrderByDescending(s => s.score).ThenBy(s => s.order)
+            .Take(3).OrderBy(s => s.order).Select(s => s.text).ToList();
+        if (picked.Count == 0)
+            picked = sentences.Take(2).Select(s => s.text).ToList();
+        string extract = string.Join(" ", picked);
+        if (extract.Length == 0 && hits.Count > 0)
+            extract = hits[0].Title + ".";
+        if (extract.Length > 650)
+        {
+            int cut = extract.LastIndexOf(' ', 650);
+            extract = extract[..(cut > 200 ? cut : 650)].TrimEnd() + "…";
+        }
+        var lines = new List<string>
+        {
+            "Sir, my main brain is offline, so I searched online.",
+            "Short answer from the web: " + extract,
+            "Sources:",
+        };
+        for (int i = 0; i < Math.Min(3, hits.Count); i++)
+            lines.Add($"{i + 1}. {hits[i].Title} — {hits[i].Url}");
+        return string.Join("\n", lines);
+    }
 
     public static string Format(string query, List<WebResult> hits)
     {

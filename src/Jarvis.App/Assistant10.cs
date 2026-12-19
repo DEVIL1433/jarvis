@@ -13,7 +13,7 @@ using Microsoft.Win32;
 
 namespace Jarvis.App;
 
-// v4.0.0 — all-10 assistant upgrade. Defensive/safe defaults:
+// v4.1.0 — all-10 assistant upgrade. Defensive/safe defaults:
 // approval for PC control writes, code run/save, phone risky, smart-home
 // control, connector writes, update download/launch. No shell. No secrets
 // in chat/logs. Connectors/smart-home honest "not connected" until user

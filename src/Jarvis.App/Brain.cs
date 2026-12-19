@@ -1,16 +1,23 @@
+using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace Jarvis.App;
 
 // Milestone 2 — hybrid brain: Gemini main, Ollama backup, local intents first.
+// Dead-brain fix: known definition questions answer from built-in offline
+// knowledge first (instant, works with no key/Ollama/internet), Ollama is
+// auto-started hidden when installed, and when Gemini+Ollama both fail a
+// web-search extract answers instead. The user never sees a raw connection
+// error or a dead end — worst case is a short fix-it guide.
 // Key rule: Gemini key is pasted by dynamo in Settings only, stored DPAPI
 // (CurrentUser) in JarvisNew folder, never logged/printed/returned.
 
 public sealed record ChatTurn(string Role, string Text); // role: user | jarvis
-public sealed record BrainReply(string Text, string Brain); // Brain: Gemini | Ollama | Local
+public sealed record BrainReply(string Text, string Brain); // Brain: Gemini | Ollama | Offline | Web | Local
 
 public interface IAIProvider
 {
@@ -173,9 +180,12 @@ public sealed class OllamaProvider : IAIProvider
     {
         try
         {
-            using var resp = await Http.GetAsync(_s.OllamaUrl + "/api/tags", ct);
+            // Short probe: a dead Ollama must fail fast, never hang the ask.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            using var resp = await Http.GetAsync(_s.OllamaUrl + "/api/tags", timeout.Token);
             if (!resp.IsSuccessStatusCode) return (false, $"HTTP {(int)resp.StatusCode}");
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(timeout.Token));
             var names = new List<string>();
             if (doc.RootElement.TryGetProperty("models", out var m))
                 foreach (var x in m.EnumerateArray())
@@ -186,15 +196,455 @@ public sealed class OllamaProvider : IAIProvider
     }
 }
 
+// Result of trying to make Ollama usable. TryProvider=false means the
+// caller should skip the chat call (not installed / did not start / model
+// missing) and go straight to the next fallback instead of waiting on a
+// connection error. Status is always user-safe plain words.
+public sealed record OllamaEnsureResult(
+    bool Up, bool ModelPresent, bool TryProvider, string Status, string? ExePath);
+
+// Auto-start Ollama when it is installed but not running. Finds ollama.exe
+// in the normal Windows install places + PATH, starts `ollama serve`
+// hidden (tray app `ollama app.exe` as second try), then health-checks
+// /api/tags with backoff. Never downloads/installs anything, never pulls
+// a model, never starts anything for a non-local Ollama URL.
+public static class OllamaLauncher
+{
+    static readonly SemaphoreSlim Gate = new(1, 1);
+    static DateTime _lastFailUtc = DateTime.MinValue;
+    static string _lastFailStatus = "";
+    public static string LastStatus { get; private set; } = "Ollama not checked yet";
+    public static void ResetCooldownForTests()
+    { _lastFailUtc = DateTime.MinValue; _lastFailStatus = ""; }
+
+    // Pure/testable: candidate ollama.exe paths in priority order.
+    public static List<string> CandidatePaths(string? localAppData,
+        string? programFiles, string? programFilesX86, string? userProfile,
+        string? pathEnv)
+    {
+        var list = new List<string>();
+        void Add(string? dir, params string[] parts)
+        {
+            if (string.IsNullOrWhiteSpace(dir)) return;
+            string p = dir;
+            foreach (string part in parts) p = Path.Combine(p, part);
+            if (!list.Contains(p, StringComparer.OrdinalIgnoreCase)) list.Add(p);
+        }
+        Add(localAppData, "Programs", "Ollama", "ollama.exe"); // default per-user install
+        Add(localAppData, "Ollama", "ollama.exe");
+        Add(programFiles, "Ollama", "ollama.exe");
+        Add(programFilesX86, "Ollama", "ollama.exe");
+        Add(userProfile, ".ollama", "ollama.exe");
+        if (!string.IsNullOrWhiteSpace(pathEnv))
+            foreach (string dir in pathEnv.Split(';',
+                         StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                Add(dir, "ollama.exe");
+        return list;
+    }
+
+    public static string? FindExe(Func<string, bool>? exists = null)
+    {
+        exists ??= File.Exists;
+        var candidates = CandidatePaths(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86),
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            Environment.GetEnvironmentVariable("PATH"));
+        return candidates.FirstOrDefault(c =>
+        { try { return exists(c); } catch { return false; } });
+    }
+
+    public static bool IsLocalUrl(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+        uri.Host is "localhost" or "127.0.0.1" or "::1" or "[::1]";
+
+    static bool ModelInList(string model, string modelsCsv)
+    {
+        if (string.IsNullOrWhiteSpace(modelsCsv) || modelsCsv == "(no models)")
+            return false;
+        string wanted = model.Trim();
+        string family = wanted.Split(':')[0];
+        return modelsCsv.Split(',').Select(m => m.Trim()).Any(m =>
+            m.Equals(wanted, StringComparison.OrdinalIgnoreCase) ||
+            (!wanted.Contains(':') &&
+             m.StartsWith(family + ":", StringComparison.OrdinalIgnoreCase)));
+    }
+
+    static OllamaEnsureResult UpResult(BrainSettings s, string models, string? exe)
+    {
+        bool present = ModelInList(s.OllamaModel, models);
+        string status = present
+            ? $"Ollama running, model {s.OllamaModel} ready"
+            : $"Ollama running, but model {s.OllamaModel} is not downloaded";
+        LastStatus = status;
+        return new OllamaEnsureResult(true, present, present, status, exe);
+    }
+
+    static bool StartHidden(ProcessStartInfo psi)
+    {
+        try
+        {
+            using var proc = Process.Start(psi);
+            return proc != null; // disposing the handle never kills Ollama
+        }
+        catch { return false; }
+    }
+
+    static ProcessStartInfo ServeInfo(BrainSettings s, string exe)
+    {
+        var psi = new ProcessStartInfo(exe, "serve")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden,
+            WorkingDirectory = Path.GetDirectoryName(exe) ?? "",
+        };
+        // Bind exactly where Jarvis will look (custom port in Settings).
+        if (Uri.TryCreate(s.OllamaUrl, UriKind.Absolute, out var uri))
+            psi.Environment["OLLAMA_HOST"] = $"127.0.0.1:{uri.Port}";
+        return psi;
+    }
+
+    // Fire-and-forget warm-up on Jarvis start; result only logged.
+    public static void WarmUp(BrainSettings s)
+    {
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                var r = await EnsureRunningAsync(s);
+                JarvisCore.Log("ollama warmup: " + r.Status);
+            }
+            catch (Exception ex) { JarvisCore.Log("ollama warmup: " + ex.GetType().Name); }
+        });
+    }
+
+    public static Task<OllamaEnsureResult> EnsureRunningAsync(
+        BrainSettings s, CancellationToken ct = default) =>
+        EnsureCoreAsync(s,
+            c => new OllamaProvider(s).HealthAsync(c),
+            () => FindExe(), StartHidden,
+            new[]
+            {
+                TimeSpan.FromMilliseconds(300), TimeSpan.FromMilliseconds(600),
+                TimeSpan.FromSeconds(1), TimeSpan.FromMilliseconds(1500),
+                TimeSpan.FromMilliseconds(2500), TimeSpan.FromSeconds(4),
+            }, ct, useCooldown: true);
+
+    // Test seam: health/find/start/delays injected, no real process/network.
+    public static Task<OllamaEnsureResult> EnsureRunningAsync(
+        BrainSettings s,
+        Func<CancellationToken, Task<(bool up, string models)>> health,
+        Func<string?> findExe,
+        Func<ProcessStartInfo, bool> starter,
+        IReadOnlyList<TimeSpan> delays,
+        CancellationToken ct = default) =>
+        EnsureCoreAsync(s, health, findExe, starter, delays, ct, useCooldown: false);
+
+    static async Task<OllamaEnsureResult> EnsureCoreAsync(
+        BrainSettings s,
+        Func<CancellationToken, Task<(bool up, string models)>> health,
+        Func<string?> findExe,
+        Func<ProcessStartInfo, bool> starter,
+        IReadOnlyList<TimeSpan> delays,
+        CancellationToken ct, bool useCooldown)
+    {
+        var (up, models) = await health(ct);
+        if (up) return UpResult(s, models, findExe());
+        if (!IsLocalUrl(s.OllamaUrl))
+        {
+            // Remote Ollama is someone else's machine: let the provider
+            // call decide, never start a local copy behind its back.
+            LastStatus = "Ollama URL is not local, auto-start skipped";
+            return new OllamaEnsureResult(false, false, true, LastStatus, null);
+        }
+        string? exe = findExe();
+        if (exe == null)
+        {
+            LastStatus = "Ollama not found on this PC";
+            return new OllamaEnsureResult(false, false, false, LastStatus, null);
+        }
+        await Gate.WaitAsync(ct);
+        try
+        {
+            // Another ask/warm-up may have started it while we waited.
+            (up, models) = await health(ct);
+            if (up) return UpResult(s, models, exe);
+            if (useCooldown && DateTime.UtcNow - _lastFailUtc < TimeSpan.FromSeconds(20))
+            {
+                LastStatus = _lastFailStatus;
+                return new OllamaEnsureResult(false, false, false, LastStatus, exe);
+            }
+            bool started = starter(ServeInfo(s, exe));
+            if (!started)
+            {
+                // Tray app build: `ollama app.exe` beside ollama.exe
+                // starts the same local server.
+                string appExe = Path.Combine(
+                    Path.GetDirectoryName(exe) ?? "", "ollama app.exe");
+                var psi = new ProcessStartInfo(appExe)
+                {
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    WorkingDirectory = Path.GetDirectoryName(exe) ?? "",
+                };
+                started = starter(psi);
+            }
+            if (started)
+            {
+                foreach (var delay in delays) // backoff health retry
+                {
+                    if (delay > TimeSpan.Zero) await Task.Delay(delay, ct);
+                    (up, models) = await health(ct);
+                    if (up) return UpResult(s, models, exe);
+                }
+            }
+            LastStatus = started
+                ? "Ollama found, but it did not start in time"
+                : "Ollama found, but Jarvis could not start it";
+            _lastFailUtc = DateTime.UtcNow;
+            _lastFailStatus = LastStatus;
+            return new OllamaEnsureResult(false, false, false, LastStatus, exe);
+        }
+        finally { Gate.Release(); }
+    }
+}
+
+// Built-in offline knowledge: common cyber + general definition questions
+// answered instantly with no Gemini key, no Ollama and no internet.
+// Cyber topics reuse CyberTutor (single source, defence-first, no attack
+// steps/payloads). Only question/explain phrasing or a bare topic matches,
+// so commands like 'hash file x', 'show me earth' or 'open python' are
+// never hijacked. 'How to attack...' gets the defence, never instructions.
+public static class OfflineKnowledge
+{
+    static readonly Dictionary<string, string> Answers = new()
+    {
+        ["virus"] = "A virus is malware that copies itself into other files or programs and spreads when they run. Defence: Defender on, updates on, download only from official sites, and keep an offline backup.",
+        ["trojan"] = "A trojan is malware hiding inside something that looks useful, like a fake free app or game cheat. It can steal passwords or open a back door. Defence: official downloads only, check the publisher, keep Defender on.",
+        ["ddos"] = "DDoS means many machines flood one site or server with traffic so real users cannot reach it. Defence for owners: rate limiting, a CDN/anti-DDoS service, and enough bandwidth headroom.",
+        ["social engineering"] = "Social engineering tricks people, not computers: fake calls, messages or emails that push you to share a password, OTP or money. Defence: slow down, verify through a known number/site yourself, never share OTPs.",
+        ["brute force"] = "Brute force is guessing a password again and again until one works. Defence: long unique passwords, 2FA, and login rate limiting / lockout on your own systems.",
+        ["vulnerability"] = "A vulnerability is a weakness in software or settings that an attacker could misuse, like an unpatched bug or a weak password. Defence: update fast, remove what you do not use, least privilege.",
+        ["antivirus"] = "Antivirus (like Windows Defender) watches files and behaviour for known and suspicious malware and blocks it. Keep it on and updated, Sir. It helps a lot, but it cannot stop every phishing trick, so careful clicks still matter.",
+        ["backup"] = "A backup is a spare copy of your files. The safe rule is 3-2-1: 3 copies, 2 different places, 1 offline. Offline copy is what saves you from ransomware. Test restore sometimes, Sir.",
+        ["https"] = "HTTPS is HTTP with TLS encryption. Your browser and the site scramble data, so people on the network cannot read or change it. The padlock means encrypted, not that the site is honest. Still check the domain name.",
+        ["http"] = "HTTP is how browsers ask websites for pages. Plain HTTP is not encrypted, so others on the network can read it. Prefer HTTPS sites, especially for login and payment.",
+        ["dns"] = "DNS is the internet phone book. It changes a name like example.com into an IP address your computer can connect to. Fake DNS answers can send you to a fake site, so use trusted DNS and HTTPS.",
+        ["ip address"] = "An IP address is the number address of a device on a network, like 192.168.1.5 at home. Your router gives private IPs inside home, and your internet provider gives one public IP outside.",
+        ["wifi"] = "WiFi connects devices to your router by radio. Use WPA2 or WPA3 with a long password, change the router admin password, and update router firmware. Open WiFi with no password is risky for everyone on it.",
+        ["internet"] = "The internet is a huge network of networks. Your device asks your router, the router asks your provider, and data travels in small packets to servers around the world and back, usually in milliseconds.",
+        ["cookie"] = "A web cookie is a small file a site saves in your browser to remember you, like staying logged in. Some cookies track you across sites. You can clear cookies in browser settings; HttpOnly cookies are safer for sessions.",
+        ["browser"] = "A browser (Chrome, Edge, Firefox) shows websites. It runs HTML, CSS and JavaScript from sites, so keep it updated, use few trusted extensions, and check the domain before typing a password.",
+        ["server"] = "A server is a computer or program that gives a service to others, like a website, files or email. Your PC can be a server too. Fewer open ports and strong updates keep a server safer.",
+        ["database"] = "A database stores data in an organised way so apps can search and update it fast, like user accounts or orders. Protect it with strong passwords, least privilege, backups and parameterised queries.",
+        ["api"] = "An API is a fixed way for two programs to talk. Example: a weather app asks a weather API and gets temperature data back. API keys are like passwords, Sir. Never share or post them.",
+        ["cloud"] = "Cloud means computers and storage in a data centre that you use over the internet, instead of only your own PC. It is convenient, but your account password and 2FA protect everything there.",
+        ["operating system"] = "An operating system (Windows, Linux, Android) runs the computer: it starts apps, manages files, memory and devices, and shows the screen you use. Keep it updated, Sir. Updates fix security holes.",
+        ["linux"] = "Linux is a free, open-source operating system family used on servers, phones (Android is based on it) and desktops. It is popular for security labs because tools and permissions are transparent.",
+        ["cpu"] = "The CPU is the brain chip of a computer. It does calculations and runs program instructions, billions of steps per second. More cores help it do more jobs at the same time.",
+        ["ram"] = "RAM is fast short-term memory. Apps you open live in RAM, so more RAM means smoother multitasking. RAM clears when power goes off; files stay on the SSD/HDD.",
+        ["ai"] = "AI (artificial intelligence) is software that learns patterns from data and uses them to answer, recognise images, write text or predict. It is powerful but can be wrong, so check important answers, Sir.",
+        ["machine learning"] = "Machine learning is a part of AI. Instead of only fixed rules, the program learns from many examples, like thousands of photos, then guesses for new ones. Good data in, good guesses out; bad data, bad guesses.",
+        ["python"] = "Python is a popular, easy-to-read programming language used for automation, websites, data and security tools. Example: print(\"Hello, Sir\") shows text on screen. It is a great first language to learn.",
+        ["javascript"] = "JavaScript is the programming language of web pages. It runs in your browser to make buttons, menus and live updates work. Because it runs in the browser, XSS bugs misuse it, so sites must encode output safely.",
+        ["html"] = "HTML is the structure language of web pages. Tags for paragraph, heading and link tell the browser what each part is. CSS makes it look good, JavaScript makes it move.",
+        ["computer"] = "A computer is a machine that takes input, processes it with a CPU and memory, stores data, and gives output on screen or speaker. Your laptop and phone are both computers, Sir.",
+        ["email"] = "Email is electronic mail sent over the internet between addresses like name@example.com. Phishing often comes by email, so check the sender domain carefully and never login from an email link.",
+        ["website"] = "A website is a set of pages on a server that your browser loads using an address like example.com. The browser reads HTML, CSS and JavaScript to show the page.",
+        ["programming"] = "Programming means writing step-by-step instructions a computer follows. You write code, test it, fix errors, and repeat. Start small, Sir: one tiny program that works beats a big broken one.",
+        ["gravity"] = "Gravity is the pull between things with mass. Earth pulls you down, so you stay on the ground, and the Sun's gravity keeps Earth in orbit. Bigger mass means stronger pull; more distance means weaker pull.",
+        ["black hole"] = "A black hole is a place where huge mass is squeezed into a tiny space, so gravity is extreme. Inside its edge (the event horizon) even light cannot escape. It is not a cosmic vacuum cleaner; far away, its gravity acts like any other mass.",
+        ["earth"] = "Earth is our planet, third from the Sun. About 71% of its surface is water, it has one Moon, it spins once in about 24 hours, and it goes around the Sun in about 365 days. It is the only planet known to have life.",
+        ["moon"] = "The Moon is Earth's natural satellite. It circles Earth in about 27 days, its gravity helps cause ocean tides, and we always see nearly the same side of it. Moonlight is reflected sunlight.",
+        ["sun"] = "The Sun is a star, a huge ball of hot gas. Its light and heat power almost all life on Earth, and its gravity holds the solar system together. Never look straight at it, Sir; it can damage eyes.",
+        ["solar system"] = "The solar system is the Sun plus everything its gravity holds: 8 planets (Mercury to Neptune), moons, asteroids and comets. Earth is the third planet from the Sun.",
+        ["photosynthesis"] = "Photosynthesis is how green plants make food. Using sunlight, water and carbon dioxide, they make sugar for energy and release oxygen. That oxygen is most of what we breathe.",
+        ["evolution"] = "Evolution is how living things change slowly over many generations. Small inherited differences that help survival get passed on more often, so species adapt over very long time.",
+        ["dna"] = "DNA is the instruction molecule inside cells. Its code (A, C, G, T letters) tells the body how to build and run itself, and children inherit DNA from their parents.",
+        ["cell"] = "A cell is the smallest living unit. Your body has trillions of them. Each cell takes in energy, does a job, and carries DNA instructions in its nucleus (most cells).",
+        ["heart"] = "The heart is a muscle pump in your chest. It pushes blood around the body, carrying oxygen and food to every part and taking waste away. Exercise, sleep and less smoking keep it strong.",
+        ["human brain"] = "The human brain is the control centre of the body: thinking, memory, feelings and movement. It has about 86 billion neurons sending electrical and chemical signals. Sleep helps it store memories, Sir.",
+        ["electricity"] = "Electricity is moving electric charge, usually electrons flowing in a wire. Voltage pushes, current flows, resistance slows it. It powers lights and computers, but mains electricity can kill, so treat it with respect.",
+        ["atom"] = "An atom is the smallest unit of an element, like hydrogen or iron. It has a nucleus (protons and neutrons) with electrons around it. Everything around you is made of atoms.",
+        ["climate change"] = "Climate change is the long-term warming of Earth, mainly from greenhouse gases like carbon dioxide from burning coal, oil and gas. It brings hotter days, stronger rain and rising seas. Using less fossil fuel slows it.",
+        ["sex"] = "Sex, in biology, is how many living things reproduce and pass genes to children. In humans it is a private activity between consenting adults. It can lead to pregnancy, and infections can spread without protection, so contraception and condoms matter. Consent means both adults freely say yes, and either person can stop at any time.",
+        ["quantum computing"] = "A quantum computer uses qubits, which can hold a mix of 0 and 1, to solve some special problems much faster than normal computers. They are rare and delicate today, and normal computers are still better for everyday work.",
+        ["blockchain"] = "A blockchain is a shared record book copied on many computers. New entries are added in blocks linked by hashes, so quietly changing old entries is very hard. Bitcoin uses one, but blockchain itself is just the record system.",
+        ["bitcoin"] = "Bitcoin is a digital currency with no central bank. Transactions are recorded on a public blockchain, and owning bitcoin means holding a private key. Lose the key or get phished, and the coins are gone, so wallet security matters most.",
+    };
+
+    // alias (normalised) -> canonical answer key / CyberTutor topic
+    static readonly Dictionary<string, string> Aliases = new()
+    {
+        ["xss"] = "xss", ["cross site scripting"] = "xss",
+        ["sqli"] = "sqli", ["sql injection"] = "sqli",
+        ["csrf"] = "csrf", ["cross site request forgery"] = "csrf",
+        ["phishing"] = "phishing", ["malware"] = "malware",
+        ["ransomware"] = "ransomware", ["2fa"] = "2fa",
+        ["two factor authentication"] = "2fa", ["two factor"] = "2fa",
+        ["totp"] = "2fa", ["vpn"] = "vpn",
+        ["virtual private network"] = "vpn", ["firewall"] = "firewall",
+        ["hash"] = "hash", ["hashing"] = "hash", ["hash function"] = "hash",
+        ["encryption"] = "encryption", ["encrypt"] = "encryption",
+        ["password"] = "password", ["strong password"] = "password",
+        ["port scan"] = "port scan", ["port scanning"] = "port scan",
+        ["virus"] = "virus", ["trojan"] = "trojan", ["ddos"] = "ddos",
+        ["denial of service"] = "ddos",
+        ["distributed denial of service"] = "ddos",
+        ["social engineering"] = "social engineering",
+        ["brute force"] = "brute force", ["vulnerability"] = "vulnerability",
+        ["antivirus"] = "antivirus", ["backup"] = "backup",
+        ["https"] = "https", ["http"] = "http", ["dns"] = "dns",
+        ["domain name system"] = "dns", ["ip address"] = "ip address",
+        ["ip"] = "ip address", ["wifi"] = "wifi", ["wi fi"] = "wifi",
+        ["internet"] = "internet", ["cookie"] = "cookie",
+        ["cookies"] = "cookie", ["browser"] = "browser",
+        ["server"] = "server", ["database"] = "database",
+        ["api"] = "api", ["cloud"] = "cloud",
+        ["operating system"] = "operating system", ["os"] = "operating system",
+        ["linux"] = "linux", ["cpu"] = "cpu", ["ram"] = "ram",
+        ["ai"] = "ai", ["artificial intelligence"] = "ai",
+        ["machine learning"] = "machine learning", ["python"] = "python",
+        ["javascript"] = "javascript", ["js"] = "javascript",
+        ["html"] = "html", ["computer"] = "computer", ["email"] = "email",
+        ["website"] = "website", ["programming"] = "programming",
+        ["coding"] = "programming", ["gravity"] = "gravity",
+        ["black hole"] = "black hole", ["blackhole"] = "black hole",
+        ["earth"] = "earth", ["planet earth"] = "earth",
+        ["moon"] = "moon", ["sun"] = "sun",
+        ["solar system"] = "solar system",
+        ["photosynthesis"] = "photosynthesis", ["evolution"] = "evolution",
+        ["dna"] = "dna", ["cell"] = "cell", ["heart"] = "heart",
+        ["human brain"] = "human brain", ["electricity"] = "electricity",
+        ["atom"] = "atom", ["climate change"] = "climate change",
+        ["sex"] = "sex", ["quantum computing"] = "quantum computing",
+        ["quantum computer"] = "quantum computing",
+        ["blockchain"] = "blockchain", ["bitcoin"] = "bitcoin",
+    };
+
+    static readonly HashSet<string> CyberKeys = new()
+    {
+        "xss", "sqli", "csrf", "phishing", "malware", "ransomware", "2fa",
+        "vpn", "firewall", "hash", "encryption", "password", "port scan",
+        "virus", "trojan", "ddos", "social engineering", "brute force",
+        "vulnerability",
+    };
+
+    public static string? AnswerForKey(string key) =>
+        CyberTutor.Explain(key) ??
+        (Answers.TryGetValue(key, out var text) ? text : null);
+
+    static string Norm(string q)
+    {
+        string t = Fuzzy.Fix(q.Trim()).ToLowerInvariant();
+        t = Regex.Replace(t, @"[^a-z0-9+# ]", " ");
+        return Regex.Replace(t, @"\s+", " ").Trim();
+    }
+
+    static string StripQuestion(string t)
+    {
+        string s = t;
+        for (int i = 0; i < 4; i++)
+        {
+            string before = s;
+            s = Regex.Replace(s, @"^(jarvis|please|sir)\s+", "");
+            s = Regex.Replace(s,
+                @"^how (to|do i|can i) (protect|prevent|defend|secure|stop|fix|learn|use)( from| against)?\s+",
+                "");
+            s = Regex.Replace(s,
+                @"^(what is|what are|what was|what does|explain|tell me about|tell me|define|definition of|meaning of|describe|how does|how do|how is|why is|why does|give me info about|info about|about)\s+",
+                "");
+            s = Regex.Replace(s, @"^(a|an|the)\s+", "");
+            s = Regex.Replace(s,
+                @"\s+(attack|attacks|meaning|in simple words|simply|please|sir|work|works|used for)$",
+                "");
+            if (s == before) break;
+        }
+        return s.Trim();
+    }
+
+    static string? FindKey(string stripped, bool containsOk)
+    {
+        if (Aliases.TryGetValue(stripped, out var exact)) return exact;
+        if (!containsOk) return null;
+        int words = stripped.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length;
+        foreach (var alias in Aliases.Keys
+                     .Where(a => a.Length >= 3)
+                     .OrderByDescending(a => a.Length))
+        {
+            int aliasWords = alias.Split(' ').Length;
+            if (words > aliasWords + 3) continue; // long sentence: not a definition ask
+            if (Regex.IsMatch(stripped, @"\b" + Regex.Escape(alias) + @"\b"))
+                return Aliases[alias];
+        }
+        return null;
+    }
+
+    public static string? TryAnswer(string question)
+    {
+        if (string.IsNullOrWhiteSpace(question)) return null;
+        string t = Norm(question);
+        if (t.Length == 0) return null;
+        // Commands and live-info asks are never offline definitions.
+        if (Regex.IsMatch(t,
+                @"^(open|show|list|search|find|hash file|check file|generate|scan|run|create|delete|volume|brightness|lock|remind|set|add|download|install|buy|play|close|import|export|remember|forget|google|price|weather|news)\b") ||
+            Regex.IsMatch(t, @"\b(price|weather|latest|news today|score)\b"))
+            return null;
+        bool questionLike =
+            Regex.IsMatch(t,
+                @"^(what|explain|tell me|define|definition of|meaning of|describe|how|why|who)\b") ||
+            question.Trim().EndsWith("?");
+        string stripped = StripQuestion(t);
+        // 'how to attack/hack...' -> defence only, never instructions.
+        // 'how to protect/stop/learn...' falls through to the topic answer.
+        if (Regex.IsMatch(t, @"^how (to|do i|can i)\b") &&
+            !Regex.IsMatch(t, @"\b(protect|prevent|stop|defend|secure|fix|learn|use|make|create)\b"))
+        {
+            string? key = FindKey(stripped, containsOk: true);
+            if (key != null && CyberKeys.Contains(key))
+                return "I cannot help with attacking, Sir. I can explain the defence: " +
+                       AnswerForKey(key);
+            if (Regex.IsMatch(t, @"\b(hack|attack|exploit|bypass|steal|crack)\b"))
+                return "I cannot help with attacking or stealing, Sir. " +
+                       "I can explain how to defend: ask 'explain phishing', 'what is XSS' or 'security status'.";
+            return null; // other how-to: brain/web answers, not a definition
+        }
+        if (!questionLike)
+        {
+            // Bare topic only ('xss', 'gravity', 'xss attack').
+            string? bare = FindKey(stripped, containsOk: false);
+            return bare == null ? null : AnswerForKey(bare);
+        }
+        string? found = FindKey(stripped, containsOk: true);
+        return found == null ? null : AnswerForKey(found);
+    }
+}
+
 public sealed class BrainRouter
 {
     readonly BrainSettings _s;
     readonly IAIProvider _gemini, _ollama;
-    public BrainRouter(BrainSettings? s = null, IAIProvider? gemini = null, IAIProvider? ollama = null)
+    readonly Func<BrainSettings, CancellationToken, Task<OllamaEnsureResult>> _ensureOllama;
+    readonly Func<string, CancellationToken, Task<List<WebResult>>> _webSearch;
+    // ensureOllama/webSearch are test seams (selftest injects stubs so no
+    // real process or network is touched); production uses the real ones.
+    public BrainRouter(BrainSettings? s = null, IAIProvider? gemini = null,
+        IAIProvider? ollama = null,
+        Func<BrainSettings, CancellationToken, Task<OllamaEnsureResult>>? ensureOllama = null,
+        Func<string, CancellationToken, Task<List<WebResult>>>? webSearch = null)
     {
         _s = s ?? BrainSettings.Load();
         _gemini = gemini ?? new GeminiProvider(_s);
         _ollama = ollama ?? new OllamaProvider(_s);
+        _ensureOllama = ensureOllama ??
+            ((settings, ct) => OllamaLauncher.EnsureRunningAsync(settings, ct));
+        _webSearch = webSearch ?? (async (query, ct) =>
+            WebSettings.Load().WebSearchEnabled
+                ? await WebSearch.SearchAsync(query, ct)
+                : new List<WebResult>());
     }
     public BrainSettings Settings => _s;
 
@@ -217,7 +667,8 @@ public sealed class BrainRouter
                    "remind me to call mom in 30 minutes, show me a car, make it red, wireframe, list objects, core, settings. " +
                    "Memory: remember that I like tea, what do you remember, search memory tea, forget tea. " +
                    "Agents: morning briefing, system checkup, agent: check my pc and list downloads, list skills, list tasks. " +
-                   "Type 'tools' for Windows tools. Gemini is main brain, Ollama is local backup.";
+                   "Type 'tools' for Windows tools. Gemini is main brain, Ollama is local backup. " +
+                   "Say 'brain status' to check both. Offline answers work too: try 'what is XSS'.";
         if (t is "settings" or "open settings" or "setting")
             return "Opening settings, Sir. Paste Gemini key there only, never in chat.";
         if (t is "who are you" or "your name")
@@ -241,34 +692,136 @@ public sealed class BrainRouter
         catch { return question; }
     }
 
+    string GeminiReminder() => _s.HasKey
+        ? ""
+        : " Tip: add a Gemini key in Settings for full answers.";
+
+    static bool IsBrainStatusAsk(string q)
+    {
+        string t = Fuzzy.Fix(q).Trim().ToLowerInvariant().TrimEnd('.', '!', '?').Trim();
+        return t is "brain status" or "ollama status" or "check brain" or
+               "brain health" or "is ollama running" or "is brain working";
+    }
+
+    // 'brain status': auto-starts Ollama if needed, then plain-words state.
+    public async Task<BrainReply> BrainStatusAsync(CancellationToken ct = default)
+    {
+        string ollama;
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(20));
+            ollama = (await _ensureOllama(_s, timeout.Token)).Status;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch { ollama = OllamaLauncher.LastStatus; }
+        string web;
+        try { web = WebSettings.Load().WebSearchEnabled ? "on" : "off in Settings"; }
+        catch { web = "on"; }
+        return new BrainReply(
+            "Brain status, Sir:\n" +
+            "- Gemini (main): " + (_s.HasKey
+                ? $"key saved, model {_s.GeminiModel}."
+                : "no key saved yet. Type settings and paste your key there, never in chat.") + "\n" +
+            $"- Ollama (local backup): {ollama}.\n" +
+            "- Offline knowledge: ready (XSS, phishing, gravity, Python and more, no internet needed).\n" +
+            $"- Web fallback: {web} (answers from online results if both brains are down).",
+            "Local");
+    }
+
+    // Web fallback only for real user questions: never internal prompts
+    // (web-summary/file-summary/planner), commands, or secret-looking text.
+    static bool WebFallbackEligible(string q)
+    {
+        string t = q.Trim();
+        if (t.Length is < 3 or > 220) return false;
+        string low = t.ToLowerInvariant();
+        if (low.StartsWith("answer in simple") || low.StartsWith("summarise") ||
+            low.StartsWith("summarize") || low.StartsWith("explain this") ||
+            low.Contains("using only these web results") ||
+            low.Contains("[known facts") || low.Contains("return only") ||
+            low.Contains("password") || low.Contains("api key") ||
+            low.Contains("secret") || low.Contains("token"))
+            return false;
+        return Router.IsQuestion(t) || !Router.IsCommandLike(t);
+    }
+
+    // Answer chain: local intent -> brain status -> offline knowledge ->
+    // Gemini -> Ollama (auto-started) -> web extract -> short fix-it guide.
+    // Raw provider/connection errors are logged by type only, never shown.
     public async Task<BrainReply> AskAsync(string question, IReadOnlyList<ChatTurn> history, CancellationToken ct = default)
     {
         if (LocalIntent(question) is string local) return new BrainReply(local, "Local");
-        question = SmartBrain.ContextFor(question);
-        var errors = new List<string>();
+        if (IsBrainStatusAsk(question)) return await BrainStatusAsync(ct);
+        // Known definition ('what is xss attack ?') answers offline first:
+        // instant and correct even with no key, Ollama down, no internet.
+        if (OfflineKnowledge.TryAnswer(question) is string offline)
+            return new BrainReply(offline + GeminiReminder(), "Offline");
+        string providerQuestion = SmartBrain.ContextFor(question);
         if (_s.HasKey)
         {
             try
             {
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 timeout.CancelAfter(TimeSpan.FromSeconds(30));
-                return new BrainReply(await _gemini.GenerateAsync(history, question, timeout.Token), "Gemini");
+                return new BrainReply(
+                    await _gemini.GenerateAsync(history, providerQuestion, timeout.Token), "Gemini");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { errors.Add("Gemini failed (" + Short(ex) + ")"); }
+            catch (Exception ex) { JarvisCore.Log("brain gemini failed: " + ex.GetType().Name); }
         }
-        else errors.Add("no Gemini key saved (type settings to add)");
+        OllamaEnsureResult? ensure = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(90));
-            return new BrainReply(await _ollama.GenerateAsync(history, question, timeout.Token), "Ollama");
+            timeout.CancelAfter(TimeSpan.FromSeconds(25));
+            ensure = await _ensureOllama(_s, timeout.Token);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) { errors.Add("Ollama failed (" + Short(ex) + ")"); }
+        catch (Exception ex) { JarvisCore.Log("brain ollama ensure failed: " + ex.GetType().Name); }
+        if (ensure?.TryProvider == true)
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(90));
+                return new BrainReply(
+                    await _ollama.GenerateAsync(history, providerQuestion, timeout.Token), "Ollama");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { JarvisCore.Log("brain ollama failed: " + ex.GetType().Name); }
+        }
+        if (WebFallbackEligible(question))
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(20));
+                var hits = await _webSearch(question.Trim(), timeout.Token);
+                if (hits.Count > 0)
+                    return new BrainReply(
+                        WebSearch.SummarizeExtract(question.Trim(), hits) + GeminiReminder(),
+                        "Web");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { JarvisCore.Log("brain web fallback failed: " + ex.GetType().Name); }
+        }
+        string ollamaNote =
+            ensure is { Up: true, ModelPresent: false }
+                ? $" Ollama is running, but model {_s.OllamaModel} is not downloaded yet."
+            : ensure != null && ensure.Status.Contains("not found")
+                ? " Ollama was not found on this PC."
+            : "";
         return new BrainReply(
-            "Sir, no brain could answer. " + string.Join("; ", errors) +
-            ". Add Gemini key in settings, or start Ollama with model " + _s.OllamaModel + ".", "Local");
+            "Sir, I could not answer that one yet. My main brain is offline right now." +
+            (_s.HasKey
+                ? " Short fix: check internet, or check the Gemini key in Settings."
+                : " Short fix: type settings and paste your Gemini key there, never in chat.") +
+            ollamaNote +
+            " I can still answer offline topics like 'what is XSS', 'explain phishing' " +
+            "and 'what is gravity', run commands like 'system status', " +
+            "or try 'search online <topic>'. Say 'brain status' to check.",
+            "Local");
     }
 
     // Agent planner: ask brain for a JSON plan (validated by AgentPlanner).
@@ -292,17 +845,32 @@ public sealed class BrainRouter
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch (Exception ex) { errors.Add("Gemini " + Short(ex)); }
         }
+        // Auto-start Ollama for the planner too; skip the call (and its
+        // connection wait) when it is absent/down/model-missing.
+        OllamaEnsureResult? ensure = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(90));
-            string reply = await _ollama.GenerateAsync(new List<ChatTurn>(), prompt, timeout.Token);
-            var plan = AgentPlanner.ParsePlanJson(reply, task, out string? err);
-            if (plan != null) return plan;
-            errors.Add("Ollama plan invalid: " + err);
+            timeout.CancelAfter(TimeSpan.FromSeconds(25));
+            ensure = await _ensureOllama(_s, timeout.Token);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) { errors.Add("Ollama " + Short(ex)); }
+        catch (Exception ex) { errors.Add("Ollama ensure " + ex.GetType().Name); }
+        if (ensure?.TryProvider == true)
+        {
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                timeout.CancelAfter(TimeSpan.FromSeconds(90));
+                string reply = await _ollama.GenerateAsync(new List<ChatTurn>(), prompt, timeout.Token);
+                var plan = AgentPlanner.ParsePlanJson(reply, task, out string? err);
+                if (plan != null) return plan;
+                errors.Add("Ollama plan invalid: " + err);
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch (Exception ex) { errors.Add("Ollama " + Short(ex)); }
+        }
+        else errors.Add("Ollama unavailable: " + (ensure?.Status ?? "check failed"));
         JarvisCore.Log("agent plan failed: " + string.Join("; ", errors));
         return null;
     }

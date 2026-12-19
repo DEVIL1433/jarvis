@@ -78,26 +78,43 @@ public sealed class HologramState
     public bool Moving => Dragging || Spin360 > 0 || Build < 0.98f ||
         Math.Abs(ExplodeTarget - Explode) > 0.01f || StillTime < 0.35f;
 
+    // Default camera per object kind. Human = front 3/4 (face and
+    // shirt+pant readable, not side/back), Earth faces Asia/India,
+    // black hole disc tilted toward viewer, car = 3/4 front.
+    (float rotY, float rotX, float scale) DefaultCamera()
+    {
+        string n = Name.ToLowerInvariant();
+        bool human = n.Contains("human") || n.Contains("man") ||
+                     n.Contains("woman") || n.Contains("soldier") ||
+                     n.Contains("michelle") || n.Contains("person") ||
+                     (Mesh != null && Mesh.Dimensions.Y >
+                      Mesh.Dimensions.X * 1.9f &&
+                      Mesh.Dimensions.Y > Mesh.Dimensions.Z * 2.2f);
+        if (human) return (-0.38f, 0.10f, 1.14f);
+        if (n.Contains("black hole")) return (-0.30f, 0.34f, 1.05f);
+        if (n.Contains("earth")) return (-0.45f, 0.16f, 1.02f);
+        if (n.Contains("galaxy")) return (-0.35f, 0.30f, 1.0f);
+        if (n.Contains("brain")) return (-0.48f, 0.22f, 1.05f);
+        if (n.Contains("saturn") || n.Contains("planet"))
+            return (-0.42f, 0.24f, 1.0f);
+        bool lengthZ = Mesh != null &&
+            Mesh.Dimensions.Z > Mesh.Dimensions.X * 1.25f;
+        return lengthZ ? (-0.82f, 0.24f, 1f) : (-0.55f, 0.18f, 1f);
+    }
     public void Show(Mesh mesh, string name)
     {
         Mesh = mesh; Name = name; Build = 0; StillTime = 0;
         mesh.PrebuildLodsAsync();
-        // v3.1: real car GLB length runs along Z -> 3/4 front view,
-        // not the flat side wagon view the user rejected.
-        bool lengthZ = mesh.Dimensions.Z > mesh.Dimensions.X * 1.25f;
-        RotY = lengthZ ? -0.82f : -0.55f; RotX = lengthZ ? 0.24f : 0.18f;
+        (RotY, RotX, ScaleFactor) = DefaultCamera();
         Explode = ExplodeTarget = 0;
         Wireframe = false; SpinPaused = false;
         PanX = 0; PanY = 0; TargetY = 0; Spin360 = 0; ViewName = "orbit";
-        Tint = null; TintName = ""; ScaleFactor = 1f;
+        Tint = null; TintName = "";
     }
     public void Clear() { Mesh = null; Name = ""; Build = 0; Tint = null; TintName = ""; }
     public void ResetCamera()
     {
-        bool lengthZ = Mesh != null &&
-            Mesh.Dimensions.Z > Mesh.Dimensions.X * 1.25f;
-        RotY = lengthZ ? -0.82f : -0.55f; RotX = lengthZ ? 0.24f : 0.18f;
-        ScaleFactor = 1f;
+        (RotY, RotX, ScaleFactor) = DefaultCamera();
         PanX = 0; PanY = 0; TargetY = 0; Spin360 = 0;
         ViewName = "orbit"; SpinPaused = false;
     }
@@ -137,7 +154,9 @@ public static class HologramCommands
         ["motorbike"] = "bike", ["motorcycle"] = "bike", ["bicycle"] = "bike",
         ["airplane"] = "plane", ["aeroplane"] = "plane", ["aircraft"] = "plane",
         ["mobile"] = "phone", ["smartphone"] = "phone", ["cellphone"] = "phone",
-        ["globe"] = "earth", ["planet"] = "earth", ["world"] = "earth",
+        ["globe"] = "earth", ["world"] = "earth", ["blackhole"] = "black hole",
+        ["human brain"] = "brain", ["milky way"] = "galaxy",
+        ["lunar"] = "moon", ["solar"] = "solar system",
         ["home"] = "house", ["building"] = "house", ["mug"] = "cup", ["coffee"] = "cup",
         ["note"] = "music note", ["music"] = "music note", ["song"] = "music note",
         ["taj"] = "taj mahal", ["dna helix"] = "dna", ["helix"] = "dna",
@@ -231,7 +250,8 @@ public static class HologramCommands
         var rest = tokens.Where(tok => !ShowVerbs.Contains(tok) &&
             !Filler.Contains(tok) && !Colors.ContainsKey(tok) &&
             tok is not ("bigger" or "smaller" or "big" or "small" or
-                        "large" or "wireframe" or "solid")).ToList();
+                        "large" or "wireframe" or "solid" or "realistic" or
+                        "premium" or "detailed" or "professional")).ToList();
         string candidate = string.Join(" ", rest.Take(3)).Trim();
         var notObject = new HashSet<string>
         {
@@ -387,7 +407,7 @@ public static class HologramCommands
             { holo.Tint = null; holo.TintName = ""; return "Original colours, Sir."; }
         }
 
-        // v2.7.1 hologram understanding (the user photos): find a known
+        // v2.7.1 hologram understanding (dynamo photos): find a known
         // object ANYWHERE in the sentence, ignore filler. 'show a car
         // lock like' (look like) -> car; 'car' alone -> car; 'red car
         // bigger' -> red, bigger car. First object wins.
@@ -399,7 +419,8 @@ public static class HologramCommands
             bool onlyModifiers = tokens.All(tok =>
                 ShowVerbs.Contains(tok) || Filler.Contains(tok) ||
                 Colors.ContainsKey(tok) || tok is "bigger" or "smaller" or
-                "large" or "big" or "small" ||
+                "large" or "big" or "small" or "realistic" or "premium" or
+                "detailed" or "professional" or "real" ||
                 MeshLibrary.Builders.ContainsKey(tok) || Aliases.ContainsKey(tok) ||
                 MeshLibrary.Builders.Keys.Any(k => k.Split(' ').Contains(tok)) ||
                 tok == "care");
@@ -409,6 +430,9 @@ public static class HologramCommands
             if (hasVerb || tokens.Length == 1 ||
                 (tokens.Length <= 5 && onlyModifiers))
             {
+                if (tokens.Any(tok => tok is "realistic" or "premium" or
+                        "detailed" or "professional"))
+                    holo.Mode = HoloMode.Realistic;
                 holo.Show(MeshLibrary.Build(f.key), f.key);
                 string? colorName = tokens.FirstOrDefault(tok => Colors.ContainsKey(tok));
                 if (colorName != null)
@@ -609,9 +633,9 @@ public static class HologramRenderer
         if (!realistic && quality != "Low" && solidAlpha > 0.3f && !holo.Wireframe && effectsFrame)
         {
             float half = 300 * holo.ScaleFactor;
-            float step = bigModel && moving ? 16f : 7f;
+            float step = bigModel && moving ? 18f : 10f;
             for (float y = cy - half; y < cy + half; y += step)
-                ds.DrawLine(cx - half * 0.92f, y + bob, cx + half * 0.92f, y + bob, C(9, 140, 230, 255), 1.4f);
+                ds.DrawLine(cx - half * 0.92f, y + bob, cx + half * 0.92f, y + bob, C(5, 140, 230, 255), 1.2f);
         }
         if (build > 0.5f && !holo.SuppressLabel)
         {
@@ -665,18 +689,38 @@ public static class HologramRenderer
         }
     }
 
-    // PBR-approx vertex shading: smooth normals, metallic/roughness,
-    // env gradient reflection, fresnel, AO, emissive, texture sampling.
-    static (float r, float g, float b) ShadeVertex(MeshPart part, Color baseCol,
-        Vector3 normal, Vector2 uv, float worldY, bool realistic)
+    // PBR-approx vertex shading: smooth normals, wrap diffuse (soft
+    // terminator on skin/planets), hemisphere ambient, key+fill+rim
+    // lights, GGX-ish specular, fresnel env, gentle AO, emissive,
+    // bilinear texture + texture alpha, fresnel-glow shells, unlit
+    // self-lit surfaces (disc/sun/horizon stays true black).
+    static (float r, float g, float b, float a) ShadeVertex(MeshPart part,
+        Color baseCol, Vector3 normal, Vector2 uv, float worldY,
+        bool realistic)
     {
-        float ar = baseCol.R, ag = baseCol.G, ab = baseCol.B;
+        float ar = baseCol.R, ag = baseCol.G, ab = baseCol.B, texA = 1f;
         if (part.BaseTexture != null)
         {
             var t = part.BaseTexture.Sample(uv.X, uv.Y);
-            ar = t.r * baseCol.R; ag = t.g * baseCol.G; ab = t.b * baseCol.B;
+            texA = t.a;
             if (baseCol.R > 200 && baseCol.G > 200 && baseCol.B > 200)
             { ar = t.r * 255; ag = t.g * 255; ab = t.b * 255; }
+            else
+            { ar = t.r * baseCol.R; ag = t.g * baseCol.G; ab = t.b * baseCol.B; }
+        }
+        if (part.Unlit)
+        {
+            float e = 0.55f + part.EmissiveStrength * 0.45f;
+            float r0 = ar * e + part.Emissive.R * part.EmissiveStrength * 0.22f;
+            float g0 = ag * e + part.Emissive.G * part.EmissiveStrength * 0.22f;
+            float b0 = ab * e + part.Emissive.B * part.EmissiveStrength * 0.22f;
+            if (!realistic && part.EmissiveStrength > 0)
+            {
+                var acc0 = JarvisTheme.Accent;
+                r0 += acc0.R * 0.05f; g0 += acc0.G * 0.05f; b0 += acc0.B * 0.05f;
+            }
+            return (Math.Clamp(r0, 0, 255), Math.Clamp(g0, 0, 255),
+                    Math.Clamp(b0, 0, 255), texA);
         }
         float metallic = part.Metallic, roughness = part.Roughness;
         if (part.MetalRoughTexture != null)
@@ -688,41 +732,73 @@ public static class HologramRenderer
         {
             var nm = part.NormalTexture.Sample(uv.X, uv.Y);
             normal = Vector3.Normalize(normal + new Vector3(
-                (nm.r - 0.5f) * 0.7f, (nm.g - 0.5f) * 0.7f, 0));
+                (nm.r - 0.5f) * 0.55f, (nm.g - 0.5f) * 0.55f, 0));
         }
         var light = Vector3.Normalize(new Vector3(-0.45f, 0.8f, 0.65f));
-        var light2 = Vector3.Normalize(new Vector3(0.6f, 0.25f, 0.45f));
-        float ndl = Math.Max(0, Vector3.Dot(normal, light));
-        float ndl2 = Math.Max(0, Vector3.Dot(normal, light2)) * 0.35f;
+        var fill = Vector3.Normalize(new Vector3(0.65f, 0.15f, 0.55f));
+        var rim = Vector3.Normalize(new Vector3(0.25f, 0.45f, -0.85f));
+        // wrap diffuse: light wraps softly around curved forms
+        float wrap = 0.38f;
+        float ndl = Math.Clamp((Vector3.Dot(normal, light) + wrap) /
+                               (1 + wrap), 0, 1);
+        ndl = ndl * ndl * (3 - 2 * ndl);
+        float ndf = Math.Max(0, Vector3.Dot(normal, fill)) * 0.32f;
+        float fresnel = MathF.Pow(1 - Math.Abs(normal.Z), 2.6f);
+        float rimLight = MathF.Pow(Math.Max(0, Vector3.Dot(normal, rim)), 2f)
+                         * fresnel * 0.85f;
         var half = Vector3.Normalize(light + Vector3.UnitZ);
-        float shininess = 8 + (1 - roughness) * (1 - roughness) * 220;
-        float spec = MathF.Pow(Math.Max(0, Vector3.Dot(normal, half)), shininess)
-                     * (0.25f + 0.75f * metallic) * (1 - roughness * 0.75f);
-        float fresnel = MathF.Pow(1 - Math.Abs(normal.Z), 2.4f);
+        float ndh = Math.Max(0, Vector3.Dot(normal, half));
+        float shininess = 10 + (1 - roughness) * (1 - roughness) * 260;
+        float spec = MathF.Pow(ndh, shininess) *
+                     (0.16f + 0.84f * metallic) * (1 - roughness * 0.72f);
         float env = 0.5f + 0.5f * normal.Y;
-        float envR = (36 + 120 * env) * (0.30f + metallic);
-        float envG = (54 + 140 * env) * (0.30f + metallic);
-        float envB = (84 + 165 * env) * (0.30f + metallic);
-        float ao = 0.72f + 0.28f * Math.Clamp(normal.Y * 0.5f + 0.5f, 0, 1);
-        ao *= 0.88f + 0.12f * Math.Clamp(worldY + 0.8f, 0, 1.6f) / 1.6f;
-        float diffuse = (0.30f + 0.85f * ndl + 0.30f * ndl2) * (1 - metallic * 0.72f) * ao;
-        float r = ar * diffuse + envR * fresnel + spec * 255;
-        float g = ag * diffuse + envG * fresnel + spec * 250;
-        float b = ab * diffuse + envB * fresnel + spec * 240;
+        float envK = (0.10f + metallic * 0.85f) * (1 - roughness * 0.45f);
+        float envR = (40 + 125 * env) * envK;
+        float envG = (58 + 145 * env) * envK;
+        float envB = (88 + 170 * env) * envK;
+        // hemisphere ambient: sky above, ground bounce below
+        float hemi = 0.30f + 0.14f * (normal.Y * 0.5f + 0.5f);
+        float ao = 0.80f + 0.20f * Math.Clamp(normal.Y * 0.5f + 0.5f, 0, 1);
+        ao *= 0.92f + 0.08f * Math.Clamp(worldY + 0.8f, 0, 1.6f) / 1.6f;
+        float diffuse = (hemi + 0.92f * ndl + ndf) *
+                        (1 - metallic * 0.70f) * ao;
+        float r = ar * diffuse + envR * fresnel + spec * 255 +
+                  rimLight * 150;
+        float g = ag * diffuse + envG * fresnel + spec * 248 +
+                  rimLight * 190;
+        float b = ab * diffuse + envB * fresnel + spec * 238 +
+                  rimLight * 255;
         if (part.EmissiveStrength > 0)
         {
             r += part.Emissive.R * part.EmissiveStrength * 0.55f;
             g += part.Emissive.G * part.EmissiveStrength * 0.55f;
             b += part.Emissive.B * part.EmissiveStrength * 0.55f;
         }
+        if (part.FresnelGlow > 0)
+        {
+            // atmosphere/corona shell: only the rim glows
+            float glow = MathF.Pow(fresnel, 1.35f) * part.FresnelGlow;
+            return (Math.Clamp(baseCol.R * glow * 1.5f, 0, 255),
+                    Math.Clamp(baseCol.G * glow * 1.5f, 0, 255),
+                    Math.Clamp(baseCol.B * glow * 1.5f, 0, 255),
+                    Math.Clamp(glow, 0, 1) * texA);
+        }
         if (!realistic)
         {
+            // hologram tint kept subtle so textures/skin stay readable
             var acc = JarvisTheme.Accent;
-            r = r * 0.88f + acc.R * 0.12f * (0.4f + ndl) + fresnel * acc.R * 0.5f;
-            g = g * 0.88f + acc.G * 0.12f * (0.4f + ndl) + fresnel * acc.G * 0.5f;
-            b = b * 0.88f + acc.B * 0.12f * (0.4f + ndl) + fresnel * acc.B * 0.5f;
+            r = r * 0.93f + acc.R * 0.07f * (0.4f + ndl) +
+                fresnel * acc.R * 0.34f;
+            g = g * 0.93f + acc.G * 0.07f * (0.4f + ndl) +
+                fresnel * acc.G * 0.34f;
+            b = b * 0.93f + acc.B * 0.07f * (0.4f + ndl) +
+                fresnel * acc.B * 0.34f;
         }
-        return (Math.Clamp(r, 0, 255), Math.Clamp(g, 0, 255), Math.Clamp(b, 0, 255));
+        // gentle highlight rolloff instead of hard clipping
+        static float Roll(float v) => v <= 235 ? v
+            : 235 + (v - 235) * 20f / (20f + (v - 235));
+        return (Roll(Math.Clamp(r, 0, 420)), Roll(Math.Clamp(g, 0, 420)),
+                Roll(Math.Clamp(b, 0, 420)), texA);
     }
 
     static void EnsureFaceCapacity(int n)
@@ -764,7 +840,7 @@ public static class HologramRenderer
     static CanvasRenderTarget? _rasterBmp;
     static byte[]? _rasterBuf;
     const float RasterX = 320f, RasterY = 90f, RasterW = 1280f, RasterH = 720f;
-    const float RasterSS = 1.25f;
+    const float RasterSS = 1.4f;
 
     static bool RasterizeFaces(CanvasDrawingSession ds, int count)
     {
@@ -852,16 +928,25 @@ public static class HologramRenderer
         bool realistic = holo.Mode == HoloMode.Realistic;
         var rot = Matrix4x4.CreateRotationX(holo.RotX) * Matrix4x4.CreateRotationY(holo.RotY);
         float yFlip = reflection ? -0.34f : 1f;
-        bool subdivide = !reflection && quality == "High" && mesh.TriangleCount <= 4000
-                         && !holo.Wireframe && !moving;
         int totalTris = mesh.TriangleCount;
-        EnsureFaceCapacity(subdivide ? totalTris * 4 : totalTris);
-        float cullArea2 = reflection ? 6f : moving ? 2.4f : 0.7f;
+        // Adaptive subdivision with RE-SHADED midpoints (interpolated
+        // normal+UV), so texture/lighting gradients are smooth inside
+        // each triangle (Gouraud), not flat per-face colour. Still
+        // frame is static-cached, so it can afford 16x on small meshes
+        // and 4x up to ~26k tris (human/earth); moving keeps LOD speed.
+        int subLevel = reflection || holo.Wireframe ? 0
+            : moving ? (quality == "High" && totalTris <= 7000 ? 1 : 0)
+            : quality == "High" ? (totalTris <= 9000 ? 2
+                                   : totalTris <= 45000 ? 1 : 0)
+            : quality == "Medium" && totalTris <= 8000 ? 1 : 0;
+        int subMul = 1 << (2 * subLevel);
+        EnsureFaceCapacity(totalTris * subMul);
+        float cullArea2 = reflection ? 5f : moving ? 1.6f : 0.16f;
 
         // per-part face segment offsets for parallel fill
         var offsets = new int[mesh.Parts.Count + 1];
         for (int i = 0; i < mesh.Parts.Count; i++)
-            offsets[i + 1] = offsets[i] + mesh.Parts[i].T.Count * (subdivide ? 4 : 1);
+            offsets[i + 1] = offsets[i] + mesh.Parts[i].T.Count * subMul;
 
         void ProcessPart(int pi)
         {
@@ -876,7 +961,7 @@ public static class HologramRenderer
             {
                 part.RTVerts = new Vector3[vc]; part.RTNorms = new Vector3[vc];
                 part.RTPos = new Vector2[vc];
-                part.RTCols = new (float, float, float)[vc];
+                part.RTCols = new (float, float, float, float)[vc];
             }
             var verts = part.RTVerts; var norms = part.RTNorms!;
             var vpos = part.RTPos!; var vcol = part.RTCols!;
@@ -887,7 +972,8 @@ public static class HologramRenderer
                 norms[i] = Vector3.Normalize(Vector3.TransformNormal(n, rot));
             }
             Color baseCol = part.Base;
-            if (holo.Tint is Color tint && part.BaseTexture == null)
+            if (holo.Tint is Color tint && part.BaseTexture == null &&
+                !part.Unlit && part.FresnelGlow == 0)
             {
                 float lum = (baseCol.R + baseCol.G + baseCol.B) / 765f;
                 float k = lum < 0.16f ? 0.35f : 0.74f;
@@ -896,8 +982,8 @@ public static class HologramRenderer
                     (byte)(baseCol.G + (tint.G - baseCol.G) * k),
                     (byte)(baseCol.B + (tint.B - baseCol.B) * k));
             }
-            byte alpha = (byte)Math.Clamp(part.Alpha * alphaMul *
-                (realistic ? 1f : 0.88f), 0, 255);
+            float alphaF = Math.Clamp(part.Alpha * alphaMul *
+                (realistic ? 1f : 0.94f), 0, 255);
             for (int i = 0; i < vc; i++)
             {
                 var uv = i < part.UV.Count ? part.UV[i] : Vector2.Zero;
@@ -906,7 +992,59 @@ public static class HologramRenderer
                 vpos[i] = new Vector2(cx + verts[i].X * scale * persp,
                                       cy - verts[i].Y * scale * persp * yFlip);
             }
-            bool keepTiny = part.Alpha < 200 || part.EmissiveStrength > 0;
+            bool keepTiny = part.Alpha < 210 || part.EmissiveStrength > 0 ||
+                            part.FresnelGlow > 0 || part.Unlit;
+            // corner carries everything needed to re-shade midpoints
+            (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
+             (float r, float g, float b, float a) col) Corner(int vi) =>
+                (vpos[vi], verts[vi].Z, norms[vi],
+                 vi < part.UV.Count ? part.UV[vi] : Vector2.Zero,
+                 verts[vi].Y, vcol[vi]);
+            (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
+             (float r, float g, float b, float a) col) Mid(
+                (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
+                 (float r, float g, float b, float a) col) x,
+                (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
+                 (float r, float g, float b, float a) col) y2)
+            {
+                var n = x.n + y2.n;
+                n = n.LengthSquared() > 1e-12f
+                    ? Vector3.Normalize(n) : x.n;
+                var uv = (x.uv + y2.uv) / 2;
+                float wy = (x.y + y2.y) / 2;
+                return ((x.p + y2.p) / 2, (x.depth + y2.depth) / 2, n, uv,
+                        wy, ShadeVertex(part, baseCol, n, uv, wy, realistic));
+            }
+            void Emit(
+                (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
+                 (float r, float g, float b, float a) col) x,
+                (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
+                 (float r, float g, float b, float a) col) y2,
+                (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
+                 (float r, float g, float b, float a) col) z,
+                int level)
+            {
+                if (level == 0)
+                {
+                    float aAvg = (x.col.a + y2.col.a + z.col.a) / 3;
+                    _faces[outIdx++] = new Face
+                    {
+                        A = x.p, B = y2.p, Cc = z.p,
+                        Depth = (x.depth + y2.depth + z.depth) / 3,
+                        Fill = Color.FromArgb(
+                            (byte)Math.Clamp(alphaF * aAvg, 0, 255),
+                            (byte)((x.col.r + y2.col.r + z.col.r) / 3),
+                            (byte)((x.col.g + y2.col.g + z.col.g) / 3),
+                            (byte)((x.col.b + y2.col.b + z.col.b) / 3)),
+                    };
+                    return;
+                }
+                var mxy = Mid(x, y2); var myz = Mid(y2, z); var mzx = Mid(z, x);
+                Emit(x, mxy, mzx, level - 1);
+                Emit(mxy, y2, myz, level - 1);
+                Emit(mzx, myz, z, level - 1);
+                Emit(mxy, myz, mzx, level - 1);
+            }
             foreach (var (ia, ib, ic) in part.T)
             {
                 var a = verts[ia]; var b = verts[ib]; var c = verts[ic];
@@ -920,34 +1058,11 @@ public static class HologramRenderer
                     || (!keepTiny && area2 < cullArea2);
                 if (cull)
                 {
-                    int slots = subdivide ? 4 : 1;
-                    for (int s = 0; s < slots; s++)
+                    for (int sIdx = 0; sIdx < subMul; sIdx++)
                         _faces[outIdx++] = new Face { Depth = float.NaN };
                     continue;
                 }
-                var ca = vcol[ia]; var cb = vcol[ib]; var cc = vcol[ic];
-                float depth = (a.Z + b.Z + c.Z) / 3;
-                Color Mix((float r, float g, float b) x, (float r, float g, float b) y,
-                          (float r, float g, float b) z) => Color.FromArgb(alpha,
-                    (byte)((x.r + y.r + z.r) / 3), (byte)((x.g + y.g + z.g) / 3),
-                    (byte)((x.b + y.b + z.b) / 3));
-                if (subdivide)
-                {
-                    var mab = (pa + pb) / 2; var mbc = (pb + pc) / 2; var mca = (pc + pa) / 2;
-                    (float, float, float) Avg((float r, float g, float b) x,
-                        (float r, float g, float b) y) =>
-                        ((x.r + y.r) / 2, (x.g + y.g) / 2, (x.b + y.b) / 2);
-                    var cab = Avg(ca, cb); var cbc = Avg(cb, cc); var cca = Avg(cc, ca);
-                    _faces[outIdx++] = new Face { A = pa, B = mab, Cc = mca, Depth = depth, Fill = Mix(ca, cab, cca) };
-                    _faces[outIdx++] = new Face { A = mab, B = pb, Cc = mbc, Depth = depth, Fill = Mix(cab, cb, cbc) };
-                    _faces[outIdx++] = new Face { A = mca, B = mbc, Cc = pc, Depth = depth, Fill = Mix(cca, cbc, cc) };
-                    _faces[outIdx++] = new Face { A = mab, B = mbc, Cc = mca, Depth = depth, Fill = Mix(cab, cbc, cca) };
-                }
-                else
-                {
-                    _faces[outIdx++] = new Face { A = pa, B = pb, Cc = pc, Depth = depth,
-                        Fill = Mix(ca, cb, cc) };
-                }
+                Emit(Corner(ia), Corner(ib), Corner(ic), subLevel);
             }
         }
 
@@ -984,7 +1099,7 @@ public static class HologramRenderer
             return;
         }
         // Run-merge consecutive similar-colour faces (painter order kept).
-        int tol = moving ? 26 : 16;
+        int tol = moving ? 22 : 7; // still: keep texture gradients
         int runs = 0, i0 = 0;
         while (i0 < count)
         {
@@ -1007,16 +1122,20 @@ public static class HologramRenderer
             i0 += run; runs++;
         }
         LastRuns = runs;
-        if (!reflection && count < 6000 && (!moving || (_frame & 1) == 0))
+        // Edge overlay is OFF by default (it drew a visible wireframe
+        // net over the human/earth). Only a whisper of edge definition
+        // on small hologram-mode meshes; realistic/textured = none.
+        // Explicit 'wireframe' command still shows the full net above.
+        if (!reflection && !realistic && !moving && count < 2200 &&
+            mesh.Parts.All(pt => pt.BaseTexture == null))
         {
-            var overlay = realistic ? Color.FromArgb(26, 255, 255, 255)
-                : (JarvisTheme.Blue ? Color.FromArgb(38, 90, 220, 255)
-                                    : Color.FromArgb(38, 255, 190, 110));
+            var overlay = JarvisTheme.Blue
+                ? Color.FromArgb(13, 90, 220, 255)
+                : Color.FromArgb(13, 255, 190, 110);
             for (int i = 0; i < count; i++)
             {
                 var f = _faces[i];
-                ds.DrawLine(f.A, f.B, overlay, 0.55f);
-                ds.DrawLine(f.B, f.Cc, overlay, 0.55f);
+                ds.DrawLine(f.A, f.B, overlay, 0.4f);
             }
         }
     }

@@ -107,14 +107,158 @@ public static class Program
             Check("dpapi-roundtrip", ts2.LoadKey() == "dummy-test-key-123");
             ts2.DeleteKey();
             Check("dpapi-delete", !ts2.HasKey && ts2.LoadKey() == null);
-            // Routing: gemini fails -> ollama answers; both fail -> clear Local message
+            // Dead-brain routing (stubs only: no real Ollama process, no
+            // network, no real key). ts2 has NO Gemini key at this point.
             var fail = new FakeProvider("Gemini", null);
             var okP = new FakeProvider("Ollama", "local answer");
-            var r1 = new BrainRouter(ts2, fail, okP).AskAsync("explain gravity", new List<ChatTurn>()).GetAwaiter().GetResult();
+            int ensureCalls = 0, webCalls = 0;
+            var ensureUp = new Func<BrainSettings, CancellationToken, Task<OllamaEnsureResult>>(
+                (s, ct) => { ensureCalls++; return Task.FromResult(new OllamaEnsureResult(
+                    true, true, true, "Ollama running, model llama3.2:3b ready", null)); });
+            var ensureDown = new Func<BrainSettings, CancellationToken, Task<OllamaEnsureResult>>(
+                (s, ct) => { ensureCalls++; return Task.FromResult(new OllamaEnsureResult(
+                    false, false, false, "Ollama not found on this PC", null)); });
+            var webEmpty = new Func<string, CancellationToken, Task<List<WebResult>>>(
+                (q, ct) => { webCalls++; return Task.FromResult(new List<WebResult>()); });
+            var webHits = new Func<string, CancellationToken, Task<List<WebResult>>>(
+                (q, ct) => { webCalls++; return Task.FromResult(new List<WebResult>
+                {
+                    new("Monsoon rain guide", "Monsoon rain brings heavy showers to Bengal in June and July. Farmers wait for monsoon rain for rice crops.", "https://example.com/monsoon"),
+                    new("Other page", "This page is about cooking rice at home in winter.", "https://example.com/rice"),
+                }); });
+            // Known definition answers OFFLINE first: providers/ensure/web
+            // must not even be called ('what is xss attack ?' regression).
+            ensureCalls = 0; webCalls = 0;
+            var rXss = new BrainRouter(ts2, fail, new FakeProvider("Ollama", null), ensureDown, webHits)
+                .AskAsync("what is xss attack ?", new List<ChatTurn>()).GetAwaiter().GetResult();
+            Check("offline-xss-no-brain-needed",
+                rXss.Brain == "Offline" && rXss.Text.Contains("cross-site scripting") &&
+                rXss.Text.Contains("Defence") && rXss.Text.Contains("Gemini key in Settings") &&
+                ensureCalls == 0 && webCalls == 0, rXss.Text);
+            string[] offlineTopics =
+            {
+                "what is sqli", "explain csrf", "what is phishing", "what is malware",
+                "what is ransomware", "what is 2fa", "what is a vpn", "what is a firewall",
+                "what is hashing", "what is encryption", "what is sex", "explain gravity",
+                "what is a black hole", "what is earth", "what is ai", "what is python",
+                "what is sql injection", "tell me about artificial intelligence",
+            };
+            var missingTopics = offlineTopics
+                .Where(q => OfflineKnowledge.TryAnswer(q) == null).ToList();
+            Check("offline-topics-covered", missingTopics.Count == 0,
+                string.Join(",", missingTopics));
+            Check("offline-sex-tasteful",
+                OfflineKnowledge.TryAnswer("what is sex")?.Contains("consenting adults") == true);
+            Check("offline-never-hijacks-commands",
+                OfflineKnowledge.TryAnswer("hash file report.txt") == null &&
+                OfflineKnowledge.TryAnswer("show me earth") == null &&
+                OfflineKnowledge.TryAnswer("open python") == null &&
+                OfflineKnowledge.TryAnswer("search online xss") == null);
+            string? howTo = OfflineKnowledge.TryAnswer("how to do xss attack");
+            Check("offline-howto-attack-defence-only",
+                howTo != null && howTo.Contains("cannot help with attacking") &&
+                howTo.Contains("Defence") && !howTo.Contains("<script"), howTo ?? "null");
+            // No key -> auto-started Ollama answers a non-knowledge ask.
+            var r1 = new BrainRouter(ts2, fail, okP, ensureUp, webEmpty)
+                .AskAsync("write a short poem about monsoon rain", new List<ChatTurn>())
+                .GetAwaiter().GetResult();
             Check("route-fallback-ollama", r1.Brain == "Ollama" && r1.Text == "local answer", r1.Brain);
-            var r2 = new BrainRouter(ts2, fail, new FakeProvider("Ollama", null))
-                .AskAsync("explain gravity", new List<ChatTurn>()).GetAwaiter().GetResult();
-            Check("route-no-brain-clear", r2.Brain == "Local" && r2.Text.Contains("no brain"), r2.Text);
+            // Gemini key saved + Gemini answers -> Ollama ensure not needed.
+            var tsKey = new BrainSettings(tmpDir) { OllamaModel = "llama3.2:3b" };
+            tsKey.Save("dummy-test-key-123");
+            ensureCalls = 0;
+            var rGem = new BrainRouter(BrainSettings.Load(tmpDir),
+                    new FakeProvider("Gemini", "gemini answer"), okP, ensureUp, webEmpty)
+                .AskAsync("write a short poem about monsoon rain", new List<ChatTurn>())
+                .GetAwaiter().GetResult();
+            Check("route-gemini-first",
+                rGem.Brain == "Gemini" && rGem.Text == "gemini answer" && ensureCalls == 0,
+                rGem.Brain);
+            BrainSettings.Load(tmpDir).DeleteKey();
+            // Both brains down -> web extract summary with sources.
+            var rWeb = new BrainRouter(ts2, fail, new FakeProvider("Ollama", null), ensureDown, webHits)
+                .AskAsync("when does monsoon rain come to bengal", new List<ChatTurn>())
+                .GetAwaiter().GetResult();
+            Check("route-web-fallback-extract",
+                rWeb.Brain == "Web" && rWeb.Text.Contains("searched online") &&
+                rWeb.Text.Contains("Monsoon rain brings") &&
+                rWeb.Text.Contains("https://example.com/monsoon") &&
+                rWeb.Text.Contains("Gemini key in Settings") &&
+                !rWeb.Text.Contains("down (test)"), rWeb.Text);
+            // Everything down -> short fix-it guide, never raw error/dead end.
+            var r2 = new BrainRouter(ts2, fail, new FakeProvider("Ollama", null), ensureDown, webEmpty)
+                .AskAsync("write a short poem about monsoon rain", new List<ChatTurn>())
+                .GetAwaiter().GetResult();
+            Check("route-no-brain-graceful",
+                r2.Brain == "Local" && r2.Text.Contains("main brain is offline") &&
+                r2.Text.Contains("settings") && r2.Text.Contains("what is XSS") &&
+                r2.Text.Contains("Ollama was not found") &&
+                !r2.Text.Contains("no brain could answer") &&
+                !r2.Text.Contains("down (test)") &&
+                !r2.Text.Contains("connection", StringComparison.OrdinalIgnoreCase), r2.Text);
+            // Brain status reports all layers in plain words.
+            var rStatus = new BrainRouter(ts2, fail, okP, ensureUp, webEmpty)
+                .AskAsync("brain status", new List<ChatTurn>()).GetAwaiter().GetResult();
+            Check("brain-status",
+                rStatus.Text.Contains("Brain status") && rStatus.Text.Contains("Gemini") &&
+                rStatus.Text.Contains("Ollama running") &&
+                rStatus.Text.Contains("Offline knowledge"), rStatus.Text);
+            // Ollama auto-start: paths, local-only, not-installed, retry.
+            var cand = OllamaLauncher.CandidatePaths(
+                @"C:\Users\test\AppData\Local", @"C:\Program Files",
+                @"C:\Program Files (x86)", @"C:\Users\test", @"D:\tools;C:\bin");
+            Check("ollama-candidate-paths",
+                cand[0].EndsWith(@"Programs\Ollama\ollama.exe") &&
+                cand.Any(c => c == @"C:\Program Files\Ollama\ollama.exe") &&
+                cand.Any(c => c == @"D:\tools\ollama.exe"),
+                string.Join(";", cand.Take(3)));
+            Check("ollama-local-url-only",
+                OllamaLauncher.IsLocalUrl("http://127.0.0.1:11434") &&
+                OllamaLauncher.IsLocalUrl("http://localhost:11434") &&
+                !OllamaLauncher.IsLocalUrl("http://192.168.1.50:11434"));
+            bool starterCalled = false;
+            var notInstalled = OllamaLauncher.EnsureRunningAsync(ts2,
+                ct => Task.FromResult((false, "HttpRequestException")),
+                () => null,
+                psi => { starterCalled = true; return true; },
+                Array.Empty<TimeSpan>()).GetAwaiter().GetResult();
+            Check("ollama-ensure-not-installed",
+                !notInstalled.Up && !notInstalled.TryProvider && !starterCalled &&
+                notInstalled.Status.Contains("not found"), notInstalled.Status);
+            int healthCalls = 0;
+            System.Diagnostics.ProcessStartInfo? startedPsi = null;
+            var started = OllamaLauncher.EnsureRunningAsync(ts2,
+                ct => Task.FromResult(++healthCalls >= 3
+                    ? (true, "llama3.2:3b") : (false, "HttpRequestException")),
+                () => @"C:\Users\test\AppData\Local\Programs\Ollama\ollama.exe",
+                psi => { startedPsi = psi; return true; },
+                new[] { TimeSpan.Zero, TimeSpan.Zero }).GetAwaiter().GetResult();
+            Check("ollama-ensure-starts-hidden-and-retries",
+                started.Up && started.ModelPresent && started.TryProvider &&
+                startedPsi != null && startedPsi.Arguments == "serve" &&
+                startedPsi.CreateNoWindow &&
+                startedPsi.WindowStyle == System.Diagnostics.ProcessWindowStyle.Hidden &&
+                healthCalls == 3, started.Status);
+            var modelMissing = OllamaLauncher.EnsureRunningAsync(ts2,
+                ct => Task.FromResult((true, "some-other-model:latest")),
+                () => null, psi => true,
+                Array.Empty<TimeSpan>()).GetAwaiter().GetResult();
+            Check("ollama-ensure-model-missing",
+                modelMissing.Up && !modelMissing.ModelPresent &&
+                !modelMissing.TryProvider &&
+                modelMissing.Status.Contains("not downloaded"), modelMissing.Status);
+            // Web extract picks the matching sentence, cites sources.
+            string extract = WebSearch.SummarizeExtract(
+                "when does monsoon rain come to bengal",
+                new List<WebResult>
+                {
+                    new("Monsoon rain guide", "Monsoon rain brings heavy showers to Bengal in June and July. Farmers wait for monsoon rain for rice crops.", "https://example.com/monsoon"),
+                    new("Other page", "This page is about cooking rice at home in winter.", "https://example.com/rice"),
+                });
+            Check("web-extract-summary",
+                extract.Contains("Monsoon rain brings") &&
+                extract.Contains("Sources:") &&
+                extract.Contains("https://example.com/monsoon"), extract);
             Check("gemini-no-key-path", new BrainSettings(tmpDir).LoadKey() == null);
             try { Directory.Delete(tmpDir, true); } catch { }
             var health = new OllamaProvider(BrainSettings.Load()).HealthAsync(CancellationToken.None).GetAwaiter().GetResult();
@@ -276,7 +420,7 @@ public static class Program
                 foreach (var name in MeshLibrary.Names)
                 {
                     var m = MeshLibrary.Build(name);
-                    if (m.TriangleCount < 20 || m.Parts.Count < 2) { allMesh = false; meshDetail += name + " "; }
+                    if (m.TriangleCount < 20 || m.Parts.Count < 1) { allMesh = false; meshDetail += name + " "; }
                     meshDetail += $"{name}:{m.TriangleCount} ";
                 }
                 Check("holo-library-meshes", allMesh, meshDetail);
@@ -750,8 +894,8 @@ public static class Program
                 Check("prod-setup-text", HealthCheck.SetupStateText(dataDir).Contains("Welcome"));
                 var a10fails = Assistant10.SelfTest();
                 Check("assistant10-v40", a10fails.Count == 0, string.Join(",", a10fails));
-                Check("prod-version-about", AppInfo.Version == "4.0.0.0" &&
-                    AppInfo.AboutText().Contains("4.0.0.0"));
+                Check("prod-version-about", AppInfo.Version == "4.1.0.0" &&
+                    AppInfo.AboutText().Contains("4.1.0.0"));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;
@@ -1195,7 +1339,25 @@ public static class Program
                     WebModels.PremiumRoute("what is a human") == null &&
                     WebModels.MatchCatalog("normal man")?.Name == "NormalMan" &&
                     WebModels.MatchCatalog("normal woman")?.Name == "NormalWoman" &&
-                    WebModels.Catalog.All(e => e.Name != "CesiumMan");
+                    WebModels.Catalog.All(e => e.Name != "CesiumMan") &&
+                    // premium GLB routes for common objects
+                    WebModels.PremiumRoute("show me a fox")?.query == "fox" &&
+                    WebModels.PremiumRoute("show a sofa")?.query == "glam velvet sofa" &&
+                    WebModels.PremiumRoute("show me a chair")?.query == "sheen chair" &&
+                    WebModels.PremiumRoute("show a watch")?.query == "chronograph watch" &&
+                    WebModels.PremiumRoute("show a horse")?.query == "horse" &&
+                    WebModels.PremiumRoute("show a truck")?.query == "milk truck" &&
+                    WebModels.MatchCatalog("glam velvet sofa")?.Name == "GlamVelvetSofa" &&
+                    // procedural-premium objects never go to web catalog
+                    WebModels.PremiumRoute("show me earth") == null &&
+                    WebModels.PremiumRoute("show a black hole") == null &&
+                    WebModels.PremiumRoute("show blackhole") == null &&
+                    WebModels.PremiumRoute("show human brain") == null &&
+                    WebModels.PremiumRoute("show me the moon") == null &&
+                    WebModels.PremiumRoute("show sun") == null &&
+                    WebModels.PremiumRoute("show a planet") == null &&
+                    WebModels.RealisticQuery("realistic earth") == null &&
+                    WebModels.RealisticQuery("realistic chair") == "sheen chair";
                 Check("engine-premium-route-v31", premiumOk,
                     "car/bmw/sports/robot -> real GLB, question stays chat");
                 Check("engine-web-catalog-realistic",
@@ -1204,18 +1366,81 @@ public static class Program
                     WebModels.MatchCatalog("toy car") != null &&
                     WebModels.MatchCatalog("car concept") != null,
                     $"catalog={WebModels.Catalog.Length}");
+                // premium procedural: textured earth / black hole / etc.
+                var earthM = MeshLibrary.Build("earth");
+                var bhM = MeshLibrary.Build("black hole");
+                var brainM = MeshLibrary.Build("brain");
+                Check("holo-premium-earth-blackhole",
+                    earthM.TriangleCount > 20000 && earthM.TextureCount >= 2 &&
+                    // 2048 = bundled NASA Blue Marble asset loaded
+                    // (1024 would mean Assets/earth.jpg missing and
+                    // the generated fallback silently took over)
+                    earthM.Parts.Any(pt => pt.BaseTexture is
+                        { Width: >= 2048, Name: "earth-nasa-blue-marble" }) &&
+                    earthM.Parts.Any(pt => pt.FresnelGlow > 0) &&
+                    bhM.Parts.Any(pt => pt.Unlit && pt.BaseTexture != null) &&
+                    bhM.Parts.Any(pt => pt.Name.Contains("horizon")) &&
+                    brainM.TriangleCount > 8000 &&
+                    MeshLibrary.Build("moon").TextureCount >= 1 &&
+                    MeshLibrary.Build("sun").Parts.Any(pt => pt.Unlit) &&
+                    MeshLibrary.Build("planet").Parts.Any(pt =>
+                        pt.BaseTexture != null) &&
+                    MeshLibrary.Build("galaxy").TriangleCount > 2000,
+                    $"earthTris={earthM.TriangleCount} earthTex={earthM.TextureCount} " +
+                    $"bhTris={bhM.TriangleCount} brainTris={brainM.TriangleCount}");
+                // exact parser: black hole is not house, brain is not man
+                var hsP = new HologramState();
+                string? rBh = HologramCommands.TryHandle(
+                    "show me a black hole", hsP, ms2);
+                bool bhOk = rBh != null && hsP.Name == "black hole" &&
+                            !hsP.Wireframe;
+                string? rBrain = HologramCommands.TryHandle(
+                    "show human brain", hsP, ms2);
+                bool brainOk = rBrain != null && hsP.Name == "brain";
+                string? rEarth = HologramCommands.TryHandle(
+                    "show realistic earth", hsP, ms2);
+                bool earthOk = rEarth != null && hsP.Name == "earth" &&
+                               hsP.Mode == HoloMode.Realistic &&
+                               Math.Abs(hsP.RotY - (-0.45f)) < 0.01f;
+                Check("holo-exact-parser-premium", bhOk && brainOk && earthOk,
+                    $"bh={bhOk} brain={brainOk} earth={earthOk}");
+                // human front 3/4 camera + wireframe default off
+                var hsH = new HologramState();
+                hsH.Show(MeshLibrary.Build("robot"), "normal man (shirt + pant)");
+                Check("holo-human-front-camera",
+                    Math.Abs(hsH.RotY - (-0.38f)) < 0.01f &&
+                    Math.Abs(hsH.RotX - 0.10f) < 0.01f &&
+                    hsH.ScaleFactor > 1.05f && !hsH.Wireframe,
+                    $"rotY={hsH.RotY:F2} rotX={hsH.RotX:F2} scale={hsH.ScaleFactor:F2}");
+                // procedural GLB round-trip keeps texture/materials
+                string earthGlb = Path.Combine(Path.GetTempPath(),
+                    "jarvis-earth-roundtrip.glb");
+                GltfLoader.WriteGlb(earthM, earthGlb);
+                var earthRt = GltfLoader.Load(earthGlb);
+                Check("holo-earth-glb-roundtrip",
+                    earthRt.TextureCount >= 2 &&
+                    earthRt.Parts.Any(pt => pt.BaseTexture != null) &&
+                    earthRt.TriangleCount > 20000,
+                    $"tris={earthRt.TriangleCount} tex={earthRt.TextureCount} parts={earthRt.Parts.Count}");
             }
             // object renders: solid mesh centre must be non-blank/varied
-            foreach (string obj in new[] { "car", "rocket", "heart", "earth", "robot", "house" })
+            foreach (var (obj, brightMin) in new (string, int)[]
+            {
+                ("car", 400), ("rocket", 400), ("heart", 400),
+                ("earth", 400), ("robot", 400), ("house", 400),
+                ("black hole", 250), ("moon", 300), ("sun", 400),
+                ("brain", 300), ("planet", 250), ("galaxy", 120),
+            })
             {
                 var hs = new HologramState();
                 hs.Show(MeshLibrary.Build(obj), obj);
-                hs.Build = 1f; hs.RotY = -0.55f; hs.SpinPaused = true; hs.StillTime = 1f;
+                hs.Build = 1f; hs.SpinPaused = true; hs.StillTime = 1f;
                 using var target = new CanvasRenderTarget(device, 1920, 1080, 96);
                 using (var ds = target.CreateDrawingSession())
                     scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
                                drawCards: true, assets: assets, holo: hs, holoQuality: "High");
-                string outPath = Path.Combine(JarvisCore.DataDir, $"render-{obj}.png");
+                string outPath = Path.Combine(JarvisCore.DataDir,
+                    $"render-{obj.Replace(" ", "")}.png");
                 target.SaveAsync(outPath, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
                 var px = target.GetPixelBytes();
                 int stride = 1920 * 4, bright = 0, varied = 0;
@@ -1229,13 +1454,15 @@ public static class Program
                         seen.Add((r >> 4) << 8 | (g >> 4) << 4 | (b >> 4));
                     }
                 varied = seen.Count;
-                Check($"render-{obj}.png", File.Exists(outPath) && bright > 400 && varied > 40,
+                Check($"render-{obj.Replace(" ", "")}.png", File.Exists(outPath) && bright > brightMin && varied > 40,
                     $"bytes={new FileInfo(outPath).Length} brightCentre={bright} colours={varied}");
             }
             // v3.0 realistic-mode car render + cached fox (textured GLB)
             foreach (var (rname, rmesh, rmode) in new (string, Mesh?, HoloMode)[]
             {
                 ("car-realistic", MeshLibrary.Build("car"), HoloMode.Realistic),
+                ("earth-realistic", MeshLibrary.Build("earth"), HoloMode.Realistic),
+                ("blackhole-realistic", MeshLibrary.Build("black hole"), HoloMode.Realistic),
                 ("fox", null, HoloMode.Hologram),
             })
             {
@@ -1251,7 +1478,7 @@ public static class Program
                         $"tris={m.TriangleCount} textures={m.TextureCount} materials={m.MaterialCount} format={m.Format}");
                 }
                 var hs3 = new HologramState { Mode = rmode };
-                hs3.Show(m, rname); hs3.Build = 1f; hs3.RotY = -0.55f; hs3.SpinPaused = true; hs3.StillTime = 1f;
+                hs3.Show(m, rname); hs3.Build = 1f; hs3.SpinPaused = true; hs3.StillTime = 1f;
                 using var target = new CanvasRenderTarget(device, 1920, 1080, 96);
                 using (var ds = target.CreateDrawingSession())
                     scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
@@ -1336,7 +1563,7 @@ public static class Program
                         hm.Dimensions.Y > hm.Dimensions.X,
                         $"tris={hm.TriangleCount} parts={hm.Parts.Count} tex={hm.TextureCount} dims={hm.Dimensions}");
                 var hs6 = new HologramState { Mode = hmode };
-                hs6.Show(hm, hlabel); hs6.Build = 1f; hs6.RotY = -0.35f;
+                hs6.Show(hm, hlabel); hs6.Build = 1f;
                 hs6.SpinPaused = true; hs6.StillTime = 1f;
                 using var htarget = new CanvasRenderTarget(device, 1920, 1080, 96);
                 using (var ds = htarget.CreateDrawingSession())

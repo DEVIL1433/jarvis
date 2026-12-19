@@ -121,6 +121,9 @@ public sealed partial class MainWindow : Window
         };
         if (AssistantSettings.Load().PhoneEnabled) PhoneControl.Start();
         MaybeRestartWake(); // v2.7 wake default ON, battery/safe-mode guarded
+        // Dead-brain fix: start Ollama hidden in background if installed
+        // (no-op if absent/remote); offline+web fallback cover the rest.
+        OllamaLauncher.WarmUp(BrainSettings.Load());
         if (_prod.SafeMode)
             ReplyText.Text = "[Local] Safe mode ON, Sir. Wake word off, low quality. " +
                              "Say 'safe mode off' to return to normal.";
@@ -661,7 +664,7 @@ public sealed partial class MainWindow : Window
                         var (summary, brainName) = await JarvisCore.AskViaPipeAsync(
                             prompt, timeoutMs: 45000, ct: _askCts.Token);
                         reply = ToolSuggestion.TryParse(summary) == null &&
-                                summary.Length > 20 && !summary.Contains("no brain could answer")
+                                summary.Length > 20 && !summary.Contains("main brain is offline")
                             ? summary + "\n\n" + formatted
                             : formatted;
                         tag = "Web via " + brainName;
@@ -2035,7 +2038,7 @@ public sealed partial class MainWindow : Window
             var (reply, brain) = await JarvisCore.AskViaPipeAsync(
                 prompt, timeoutMs: 60000, ct: _askCts.Token);
             if (ToolSuggestion.TryParse(reply) == null && reply.Length > 10 &&
-                !reply.Contains("no brain could answer"))
+                !reply.Contains("main brain is offline"))
                 return (reply, brain);
         }
         catch (Exception ex) { JarvisCore.Log("file brain: " + ex.Message); }

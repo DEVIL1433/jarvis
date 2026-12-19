@@ -10,7 +10,7 @@ namespace Jarvis.App;
 
 public enum JarvisState { Idle, Listening, Thinking, Speaking, Object }
 
-/// <summary>v2.3 theme: BLUE default (the user's blue MARK II core, full blue
+/// <summary>v2.3 theme: BLUE default (dynamo's blue MARK II core, full blue
 /// UI), orange restorable exact previous. Map() rotates warm orange colours
 /// to cyan/blue; white/cream text stays readable (slight cool tint).</summary>
 public static class JarvisTheme
@@ -29,7 +29,7 @@ public static class JarvisTheme
 }
 
 
-/// <summary>Cinematic layers derived from the user's locked target mockup
+/// <summary>Cinematic layers derived from dynamo's locked target mockup
 /// (make_assets.py): photoreal room/floor, glass platform, core texture,
 /// glass card textures, chip and pill. Live animation + live text are
 /// drawn over them in HologramScene — not a static picture.</summary>
@@ -399,7 +399,7 @@ public sealed class HologramScene
     }
 
 
-    // v2.3: the user's exact blue MARK II core centre. Dark radial mask hides
+    // v2.3: dynamo's exact blue MARK II core centre. Dark radial mask hides
     // the old orange core in the blue base; circular-alpha core image on top
     // (no black square), rotating outer rings + state glow/pulse.
     void DrawBlueCore(CanvasDrawingSession ds, CanvasBitmap core, float cx, float cy,

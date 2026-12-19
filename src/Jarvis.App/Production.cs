@@ -16,8 +16,8 @@ namespace Jarvis.App;
 
 public static class AppInfo
 {
-    public const string Version = "4.0.0.0";
-    public const string VersionShort = "4.0.0";
+    public const string Version = "4.1.0.0";
+    public const string VersionShort = "4.1.0";
     public static string AboutText() =>
         $"Jarvis New v{Version}, Sir. Native Windows hologram assistant: " +
         "Gemini main + Ollama backup brain, local Whisper/Piper voice, " +

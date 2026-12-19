@@ -912,8 +912,10 @@ public static class Program
                 Check("brainsetup-v44", bfails.Count == 0, string.Join(",", bfails));
                 var pfails = ProvidersSelfTest.Run();
                 Check("providers-v45-all-keys", pfails.Count == 0, string.Join(",", pfails));
-                Check("prod-version-about", AppInfo.Version == "4.5.0.0" &&
-                    AppInfo.AboutText().Contains("4.5.0.0"));
+                var scfails = SystemControl.SelfTest();
+                Check("sysctl-v46-system-control", scfails.Count == 0, string.Join(",", scfails));
+                Check("prod-version-about", AppInfo.Version == "4.6.0.0" &&
+                    AppInfo.AboutText().Contains("4.6.0.0"));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;

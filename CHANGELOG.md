@@ -3,6 +3,17 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.6.0] - 2026-12-20
+
+### Added
+- Full system control, safe approval-gated: open any installed app, list/focus/close windows, type, click, media keys, file copy/move/rename/delete (recycle bin) inside Desktop/Downloads/Documents. Shell/admin apps blocked, audit log for every action.
+- Email: Gmail inbox/read/explain/summarize and send with exact prepare -> confirm preview; optional custom SMTP send + IMAP inbox status in Settings (DPAPI). Honest "not connected" without a token.
+- Website: visit/open in default browser, read page, summarize page (SSRF-guarded public https fetch).
+- Social: Facebook Page / Instagram post with exact preview approval (Page/user ID + token in Settings, never a password; Instagram needs a public image URL). No fake posts.
+- Trade: free delayed market quotes (Stooq), watchlist and paper trading with virtual balance in SQLite; real trade is prepare -> confirm only and places no order while no broker API is connected. No profit guarantee, not financial advice.
+- Safety: permission levels Safe/Normal/Full (send/post/trade/type/click always need approval), emergency stop `Ctrl+Shift+Esc` or `stop all`, `audit log` command, System Control section in Settings.
+- Code write/save/run approval path kept (safe sandbox, risky code blocked).
+
 ## [4.5.0] - 2026-12-20
 
 ### Added

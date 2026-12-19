@@ -223,6 +223,25 @@
             <PasswordBox x:Name="SpotifyTokenBox" Header="Spotify token"/>
             <PasswordBox x:Name="GithubTokenBox" Header="GitHub token (optional, public repo works without)"/>
             <PasswordBox x:Name="InstagramTokenBox" Header="Instagram token"/>
+            <TextBlock Text="🕹 SYSTEM CONTROL v4.6 (full control, approval-gated; emergency stop Ctrl+Shift+Esc / 'stop all')" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <ComboBox x:Name="PermissionBox" Header="Permission level (Safe = read/open only, Normal = approval, Full = low-risk no-ask; send/post/trade/type/click ALWAYS approval)">
+              <ComboBoxItem Content="Safe"/><ComboBoxItem Content="Normal"/><ComboBoxItem Content="Full"/>
+            </ComboBox>
+            <TextBlock x:Name="SysControlState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <TextBox x:Name="FacebookPageIdBox" Header="Facebook Page ID (for post on facebook)"/>
+            <PasswordBox x:Name="FacebookTokenBox" Header="Facebook Page access token (never your password)"/>
+            <TextBox x:Name="InstagramUserIdBox" Header="Instagram user ID (Meta app, for post on instagram)"/>
+            <TextBox x:Name="SmtpHostBox" Header="Custom SMTP host (optional, e.g. smtp.gmail.com)"/>
+            <TextBox x:Name="SmtpPortBox" Header="SMTP port (587)"/>
+            <TextBox x:Name="SmtpUserBox" Header="SMTP user"/>
+            <TextBox x:Name="SmtpFromBox" Header="SMTP from address"/>
+            <PasswordBox x:Name="SmtpPasswordBox" Header="SMTP password / app password (encrypted)"/>
+            <TextBox x:Name="ImapHostBox" Header="Custom IMAP host (optional, e.g. imap.gmail.com)"/>
+            <TextBox x:Name="ImapPortBox" Header="IMAP port (993)"/>
+            <TextBox x:Name="ImapUserBox" Header="IMAP user"/>
+            <PasswordBox x:Name="ImapPasswordBox" Header="IMAP password / app password (encrypted)"/>
+            <TextBox x:Name="BrokerNameBox" Header="Broker name (real trade prepare only; broker API not connected)"/>
+            <PasswordBox x:Name="BrokerTokenBox" Header="Broker token (encrypted; real order still prepare-confirm only)"/>
             <TextBlock Text="🚀 ASSISTANT v4.3 (MCP / learning / skills / dictation / reasoning)" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ToggleSwitch x:Name="McpToggle" Header="MCP tools enabled (server start + every call ask approval)"/>
             <TextBox x:Name="McpConfigBox" Header="MCP servers JSON (samples: time + filesystem Documents read-only; shell commands refused)" AcceptsReturn="True" TextWrapping="Wrap" Height="150"/>

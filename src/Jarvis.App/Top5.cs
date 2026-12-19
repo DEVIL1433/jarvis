@@ -317,17 +317,46 @@ public sealed class TrayHotkeyService : IDisposable
     public event Action? VoiceRequested;
     public event Action? QuitRequested;
     public event Action? DictationRequested;
+    public event Action? EmergencyStopRequested;
     public bool HotkeyOk { get; private set; }
     public bool TrayOk { get; private set; }
     public const int HotkeyId = 0x4A52; // 'JR'
     public const int DictationHotkeyId = 0x4A53;
+    public const int EmergencyHotkeyId = 0x4A54;
+    public bool EmergencyHotkeyOk { get; private set; }
     public bool DictationHotkeyOk { get; private set; }
     public const uint ModControl = 0x0002, ModShift = 0x0004, ModNoRepeat = 0x4000;
-    public const uint VkSpace = 0x20, VkD = 0x44;
+    public const uint VkSpace = 0x20, VkD = 0x44, VkEscape = 0x1B;
     public const string ShowEventName = @"Local\JarvisNewShowEvent";
 
-    IntPtr _hwnd, _hicon;
+    IntPtr _hwnd, _hicon, _kbHook;
     WndProcDelegate? _proc; // keep alive
+    HookProcDelegate? _hookProc; // keep alive
+    delegate IntPtr HookProcDelegate(int code, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern IntPtr SetWindowsHookEx(int id, HookProcDelegate proc, IntPtr inst, uint thread);
+    [DllImport("user32.dll")] static extern bool UnhookWindowsHookEx(IntPtr hook);
+    [DllImport("user32.dll")] static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vk);
+    // WH_KEYBOARD_LL: Windows reserves Ctrl+Shift+Esc (Task Manager) so
+    // RegisterHotKey fails; a low-level hook still sees the combo
+    // globally. We trigger emergency stop and pass the key through
+    // (Task Manager may also open - honest, nothing is suppressed).
+    IntPtr KbHookProc(int code, IntPtr w, IntPtr l)
+    {
+        try
+        {
+            if (code >= 0 && (w.ToInt32() == 0x0100 || w.ToInt32() == 0x0104))
+            {
+                int vk = Marshal.ReadInt32(l);
+                bool ctrl = (GetAsyncKeyState(0x11) & 0x8000) != 0;
+                bool shift = (GetAsyncKeyState(0x10) & 0x8000) != 0;
+                if (vk == 0x1B && ctrl && shift)
+                    EmergencyStopRequested?.Invoke();
+            }
+        }
+        catch { }
+        return CallNextHookEx(_kbHook, code, w, l);
+    }
     Thread? _signalThread;
     volatile bool _disposed;
 
@@ -407,6 +436,13 @@ public sealed class TrayHotkeyService : IDisposable
             if (_hwnd == IntPtr.Zero) { JarvisCore.Log("tray window FAIL"); return; }
             HotkeyOk = RegisterHotKey(_hwnd, HotkeyId, ModControl | ModNoRepeat, VkSpace);
             DictationHotkeyOk = RegisterHotKey(_hwnd, DictationHotkeyId, ModControl | ModShift | ModNoRepeat, VkD);
+            // v4.6 emergency stop. Windows may reserve Ctrl+Shift+Esc
+            // (Task Manager); failure is logged, in-window key + 'stop
+            // all' command still work.
+            EmergencyHotkeyOk = RegisterHotKey(_hwnd, EmergencyHotkeyId, ModControl | ModShift | ModNoRepeat, VkEscape);
+            _hookProc = KbHookProc;
+            _kbHook = SetWindowsHookEx(13 /*WH_KEYBOARD_LL*/, _hookProc, GetModuleHandle(null), 0);
+            if (_kbHook != IntPtr.Zero) EmergencyHotkeyOk = true;
             _hicon = LoadJarvisIcon();
             var nid = new NotifyIconData
             {
@@ -418,7 +454,7 @@ public sealed class TrayHotkeyService : IDisposable
                 Tip = "Jarvis New — Ctrl+Space show/hide",
             };
             TrayOk = Shell_NotifyIcon(0 /*NIM_ADD*/, ref nid);
-            JarvisCore.Log($"tray ok={TrayOk} hotkeyCtrlSpace ok={HotkeyOk} dictationCtrlShiftD ok={DictationHotkeyOk}");
+            JarvisCore.Log($"tray ok={TrayOk} hotkeyCtrlSpace ok={HotkeyOk} dictationCtrlShiftD ok={DictationHotkeyOk} emergencyCtrlShiftEsc ok={EmergencyHotkeyOk}");
             // Single-instance: second launch signals this event -> show.
             _signalThread = new Thread(() =>
             {
@@ -481,6 +517,8 @@ public sealed class TrayHotkeyService : IDisposable
             { ToggleRequested?.Invoke(); return IntPtr.Zero; }
             if (msg == WM_HOTKEY && w.ToInt32() == DictationHotkeyId)
             { DictationRequested?.Invoke(); return IntPtr.Zero; }
+            if (msg == WM_HOTKEY && w.ToInt32() == EmergencyHotkeyId)
+            { EmergencyStopRequested?.Invoke(); return IntPtr.Zero; }
             if (msg == WM_TRAY)
             {
                 uint ev = (uint)(l.ToInt64() & 0xFFFF);
@@ -533,6 +571,8 @@ public sealed class TrayHotkeyService : IDisposable
                 Shell_NotifyIcon(2 /*NIM_DELETE*/, ref nid);
                 UnregisterHotKey(_hwnd, HotkeyId);
                 UnregisterHotKey(_hwnd, DictationHotkeyId);
+                UnregisterHotKey(_hwnd, EmergencyHotkeyId);
+                if (_kbHook != IntPtr.Zero) { UnhookWindowsHookEx(_kbHook); _kbHook = IntPtr.Zero; }
                 DestroyWindow(_hwnd);
                 _hwnd = IntPtr.Zero;
             }

@@ -29,6 +29,19 @@ public sealed class AssistantSettings
     public string SpotifyClientId { get; set; } = "";
     public string GithubClientId { get; set; } = "";
     public string InstagramClientId { get; set; } = "";
+    // v4.6 system control (secrets are DPAPI slots: facebook-token,
+    // smtp-password, imap-password, broker-token + gmail/instagram).
+    public string PermissionLevel { get; set; } = "Normal"; // Safe|Normal|Full
+    public string FacebookPageId { get; set; } = "";
+    public string InstagramUserId { get; set; } = "";
+    public string SmtpHost { get; set; } = "";
+    public int SmtpPort { get; set; } = 587;
+    public string SmtpUser { get; set; } = "";
+    public string SmtpFrom { get; set; } = "";
+    public string ImapHost { get; set; } = "";
+    public int ImapPort { get; set; } = 993;
+    public string ImapUser { get; set; } = "";
+    public string BrokerName { get; set; } = "";
     readonly string _dir;
     public AssistantSettings(string? dir = null) => _dir = dir ?? JarvisCore.DataDir;
     string JsonPath => Path.Combine(_dir, "assistant-settings.json");
@@ -350,8 +363,10 @@ public static class PcControl
     }
     public static void TypeText(string text)
     {
+        int gen = EmergencyStop.Generation;
         foreach (char c in text.Take(2000))
         {
+            if (EmergencyStop.IsStopped(gen)) return; // Ctrl+Shift+Esc / stop all
             var inputs = new[] {
                 new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE } } },
                 new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } } };

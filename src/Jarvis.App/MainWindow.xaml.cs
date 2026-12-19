@@ -137,6 +137,16 @@ public sealed partial class MainWindow : Window
         _approvalTcs?.TrySetResult(ok);
         _approvalTcs = null;
     }
+    void EmergencyStopUi()
+    {
+        EmergencyStop.StopAll();
+        ResolveApproval(false);
+        try { _voice.StopSpeaking(); _voice.CancelListening(); } catch { }
+        _state = JarvisState.Idle;
+        SetReply("[System] Emergency stop, Sir. Sob kaj cancel.",
+                 "Emergency stop, Sir. Sob system-control kaj cancel.");
+        JarvisCore.Log("emergency stop UI");
+    }
     void OnApprove(object sender, RoutedEventArgs e) => ResolveApproval(true);
     void OnDeny(object sender, RoutedEventArgs e) => ResolveApproval(false);
     DateTime _lastLevelUi = DateTime.MinValue;
@@ -179,6 +189,9 @@ public sealed partial class MainWindow : Window
         _voice.WakeSegmentEmpty += () => DispatcherQueue.TryEnqueue(MaybeRestartWake);
         PhoneControl.Handler = async text =>
         {
+            var hitSc = await SystemControl.TryHandleAsync(text, AskApprovalAsync,
+                async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); });
+            if (hitSc != null) return hitSc.Value.reply;
             var hit9 = await Assistant9.TryHandleAsync(text, AskApprovalAsync,
                 async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); });
             if (hit9 != null && hit9.Value.reply != "__SCREEN_CONTEXT__") return hit9.Value.reply;
@@ -479,6 +492,16 @@ public sealed partial class MainWindow : Window
             SetReply("[Reasoning] " + reasonReply.Split('\n')[0], reasonReply);
             _state = JarvisState.Speaking;
             SpeakReply(reasonReply.Length > 220 ? reasonReply[..220] : reasonReply);
+            return;
+        }
+        // v4.6 full system control (approval-gated, audit, emergency stop)
+        if (await SystemControl.TryHandleAsync(q, AskApprovalAsync,
+                async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); }) is { } sc)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", sc.reply);
+            SetReply($"[{sc.tag}] " + sc.reply.Split('\n')[0], sc.reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(sc.reply.Length > 220 ? sc.reply[..220] : sc.reply);
             return;
         }
         // v4.2 features 1-9 (MCP/learning/skills/research/dictation/
@@ -1874,6 +1897,14 @@ public sealed partial class MainWindow : Window
         CityBox.Text = aSet.City;
         BengaliVoiceToggle.IsOn = aSet.BengaliVoice;
         HaUrlBox.Text = aSet.HaUrl;
+        PermissionBox.SelectedIndex = aSet.PermissionLevel switch { "Safe" => 0, "Full" => 2, _ => 1 };
+        FacebookPageIdBox.Text = aSet.FacebookPageId;
+        InstagramUserIdBox.Text = aSet.InstagramUserId;
+        SmtpHostBox.Text = aSet.SmtpHost; SmtpPortBox.Text = aSet.SmtpPort.ToString();
+        SmtpUserBox.Text = aSet.SmtpUser; SmtpFromBox.Text = aSet.SmtpFrom;
+        ImapHostBox.Text = aSet.ImapHost; ImapPortBox.Text = aSet.ImapPort.ToString();
+        ImapUserBox.Text = aSet.ImapUser; BrokerNameBox.Text = aSet.BrokerName;
+        SysControlState.Text = SystemControl.StatusText();
         PhoneState.Text = PhoneControl.Running ? "Phone: ON " + PhoneControl.Link()
             : aSet.HasPhonePin ? "Phone: PIN set. Say 'phone control on'." : "Phone: PIN not set.";
         var v42 = V42Settings.Load();
@@ -1983,6 +2014,23 @@ public sealed partial class MainWindow : Window
         aSave.SaveSecret("spotify-token", SpotifyTokenBox.Password);
         aSave.SaveSecret("github-token", GithubTokenBox.Password);
         aSave.SaveSecret("instagram-token", InstagramTokenBox.Password);
+        aSave.PermissionLevel = PermissionBox.SelectedIndex switch { 0 => "Safe", 2 => "Full", _ => "Normal" };
+        aSave.FacebookPageId = FacebookPageIdBox.Text.Trim();
+        aSave.InstagramUserId = InstagramUserIdBox.Text.Trim();
+        aSave.SmtpHost = SmtpHostBox.Text.Trim();
+        aSave.SmtpPort = int.TryParse(SmtpPortBox.Text.Trim(), out int smtpPort) ? smtpPort : 587;
+        aSave.SmtpUser = SmtpUserBox.Text.Trim(); aSave.SmtpFrom = SmtpFromBox.Text.Trim();
+        aSave.ImapHost = ImapHostBox.Text.Trim();
+        aSave.ImapPort = int.TryParse(ImapPortBox.Text.Trim(), out int imapPort) ? imapPort : 993;
+        aSave.ImapUser = ImapUserBox.Text.Trim(); aSave.BrokerName = BrokerNameBox.Text.Trim();
+        aSave.Save();
+        aSave.SaveSecret("facebook-token", FacebookTokenBox.Password);
+        aSave.SaveSecret("smtp-password", SmtpPasswordBox.Password);
+        aSave.SaveSecret("imap-password", ImapPasswordBox.Password);
+        aSave.SaveSecret("broker-token", BrokerTokenBox.Password);
+        FacebookTokenBox.Password = SmtpPasswordBox.Password =
+            ImapPasswordBox.Password = BrokerTokenBox.Password = "";
+        SysControlState.Text = SystemControl.StatusText();
         PhonePinBox.Password = HaTokenBox.Password = GmailTokenBox.Password =
             SpotifyTokenBox.Password = GithubTokenBox.Password = InstagramTokenBox.Password = "";
         var v42Save = V42Settings.Load();
@@ -2057,6 +2105,9 @@ public sealed partial class MainWindow : Window
         // v2.4: F11 / Alt+Enter toggles full screen <-> window, anywhere.
         if (e.Key == VirtualKey.F11 || (alt && e.Key == VirtualKey.Enter))
         { ToggleWindowMode(); e.Handled = true; return; }
+        bool shift = (Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+                     & Windows.UI.Core.CoreVirtualKeyStates.Down) != 0;
+        if (ctrl && shift && e.Key == VirtualKey.Escape) { EmergencyStopUi(); e.Handled = true; return; }
         if (ctrl && e.Key == VirtualKey.H) { SetChatOpen(!_chatOpen); e.Handled = true; return; }
         if (e.Key == VirtualKey.F2 || (ctrl && e.Key == VirtualKey.O)) { OpenSettings(); return; }
         if (ApprovalPanel.Visibility == Visibility.Visible)
@@ -2139,6 +2190,7 @@ public sealed partial class MainWindow : Window
             _tray.QuitRequested += () => DispatcherQueue.TryEnqueue(() =>
             { _reallyQuit = true; Close(); });
             _tray.DictationRequested += () => DispatcherQueue.TryEnqueue(StartDictation);
+            _tray.EmergencyStopRequested += () => DispatcherQueue.TryEnqueue(EmergencyStopUi);
             _tray.Start();
             AppWindow.Closing += (sender, args) =>
             {
@@ -2150,7 +2202,7 @@ public sealed partial class MainWindow : Window
             SceneGrid.PointerPressed += OnHoloPointerPressed;
             SceneGrid.PointerMoved += OnHoloPointerMoved;
             SceneGrid.PointerReleased += (s2, e2) => { _draggingHolo = false; _panningHolo = false; _holo.Dragging = false; };
-            JarvisCore.Log($"top5 init tray={_tray.TrayOk} hotkey={_tray.HotkeyOk}");
+            JarvisCore.Log($"top5 init tray={_tray.TrayOk} hotkey={_tray.HotkeyOk} emergencyHotkey={_tray.EmergencyHotkeyOk}");
         }
         catch (Exception ex) { JarvisCore.Log("top5 init FAIL: " + ex.Message); }
     }

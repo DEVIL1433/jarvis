@@ -44,6 +44,7 @@ and keeps it in its own library for instant offline use next time.
 | **Understanding** | Typo-tolerant commands, broken grammar and roman Bengali/Hindi mix (`seting open karo`, `sho me a care`), showing “Understood as: …” while keeping remembered facts and passwords verbatim |
 | **Voice** | Wake word (“Jarvis, …”), push-to-talk, local Whisper speech recognition, Piper text-to-speech replies with barge-in |
 | **3D holograms** | 50 built-in objects + web model library (unknown object → search → validated `.glb` → show → cache offline). Premium GLB car and normal man/woman, Hologram and Realistic modes, drag rotate / wheel zoom / right-drag pan, front/back/left/right/top/bottom views, wireframe, colour and size commands, model info panel, adaptive LOD for smooth rotation on integrated GPUs |
+| **System control** | Full PC control, approval-gated: open any installed app, windows/type/click/media, file ops, Gmail read/summarize/send (prepare → confirm), visit/read/summarize websites, Facebook/Instagram post (prepare → confirm), market quotes + watchlist + paper trade (real trade prepare-only, no broker = no order). Permission Safe/Normal/Full, emergency stop `Ctrl+Shift+Esc` / `stop all`, audit log. Shell/admin blocked |
 | **Windows tools** | App/folder opening, system status, volume, reminders, notes, file search — with an approval policy: risky actions need Approve/Deny, shell is blocked, every tool call is audit-logged |
 | **Agents & memory** | `remember that …`, memory search, chat search, multi-step agents with per-step approval, routines and JSON skills |
 | **Defensive cyber mode** | Security status, listening ports, startup programs, WiFi info, scope-gated localhost/LAN checks with approval, hash/password/encode/JWT tools, tutor and quiz. Defensive and authorised use only |
@@ -52,7 +53,7 @@ and keeps it in its own library for instant offline use next time.
 
 ## 🚀 Install
 
-1. Download **`JarvisNew-Setup-v4.5.0.exe`** from the
+1. Download **`JarvisNew-Setup-v4.6.0.exe`** from the
    [latest release](https://github.com/DEVIL1433/jarvis/releases/latest).
 2. Run it — it installs for your user only, no admin password needed.
 3. Open **Jarvis New** from the Desktop shortcut.
@@ -74,6 +75,8 @@ show a human look like       show a woman          front view
 search online cyber news     remember that ...     morning briefing
 security status              list objects          model info
 settings                     theme orange          core
+system control help          gmail inbox           price AAPL
+paper buy AAPL 2             stop all              audit log
 ```
 
 Spelling mistakes are fine — Jarvis works out what you meant.

@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace Jarvis.App;
 
-// v4.5.0 all AI keys: Gemini, OpenAI, Claude (Anthropic), Groq,
+// All AI keys (since v4.5): Gemini, OpenAI, Claude (Anthropic), Groq,
 // OpenRouter, DeepSeek, Mistral, custom OpenAI-compatible endpoint.
 // One selected cloud provider is main brain; Ollama local + offline
 // knowledge stay as fallback. Keys: DPAPI per provider (BrainSettings),

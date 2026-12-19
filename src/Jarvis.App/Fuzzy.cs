@@ -54,6 +54,11 @@ public static class Fuzzy
         "screen help", "screen context", "good answer", "bad answer",
         "profile insights", "what have you learned", "clear answer cache",
         "think hard", "think fast", "reasoning auto", "reasoning status",
+        "system control", "system control status", "system control help",
+        "stop all", "emergency stop", "audit log", "gmail inbox",
+        "read email", "summarize inbox", "facebook status",
+        "instagram status", "watchlist", "paper portfolio",
+        "list apps", "list windows", "media play", "next song",
         "reasoning benchmark", "logic benchmark", "show reasoning",
         "hide reasoning", "self check on", "self check off",
     };
@@ -116,6 +121,13 @@ public static class Fuzzy
         ["clera"] = "clear", ["delet"] = "delete", ["creat"] = "create",
         ["import"] = "import", ["improt"] = "import", ["resoning"] = "reasoning",
         ["reasning"] = "reasoning", ["thik"] = "think", ["benchmrk"] = "benchmark",
+        ["emial"] = "email", ["eamil"] = "email", ["gamil"] = "gmail",
+        ["instgram"] = "instagram", ["insta"] = "instagram",
+        ["facbook"] = "facebook", ["facebok"] = "facebook",
+        ["websit"] = "website", ["webste"] = "website",
+        ["trad"] = "trade", ["watchlst"] = "watchlist",
+        ["inbx"] = "inbox", ["permision"] = "permission",
+        ["emergancy"] = "emergency", ["audti"] = "audit",
     };
 
     // Command vocabulary for generic fuzzy correction of head words.
@@ -172,6 +184,9 @@ public static class Fuzzy
         "mcp", "research", "deep", "multi", "dictation", "learning",
         "insights", "cache", "streaming", "store", "install", "enable",
         "disable", "plugin", "sandbox", "context", "feedback",
+        "email", "gmail", "inbox", "website", "facebook", "instagram",
+        "post", "trade", "watchlist", "paper", "market", "price",
+        "quote", "audit", "permission", "emergency", "visit", "control", "host",
     };
 
     // Real English words that must never be "corrected" into commands.
@@ -198,6 +213,17 @@ public static class Fuzzy
         ("password strength", 2), ("create file", 2), ("delete file", 2),
         ("import model", 2), ("show model", 2), ("search memory", 2),
         ("search chats", 2), ("audit log search", 3), ("remind me", 2),
+        // v4.6: arguments verbatim (email body, caption, typed text,
+        // URL, app name, symbol) — correct head only.
+        ("send email to", 3), ("post on facebook", 3),
+        ("post on instagram", 3), ("facebook post", 2),
+        ("instagram post", 2), ("visit website", 2),
+        ("open website", 2), ("read website", 2),
+        ("summarize website", 2), ("open app", 2), ("type", 1),
+        ("paper buy", 2), ("paper sell", 2), ("real buy", 2),
+        ("real sell", 2), ("watchlist add", 2), ("watchlist remove", 2),
+        ("copy file", 2), ("move file", 2), ("rename file", 2),
+        ("delete file", 2), ("close window", 2), ("focus", 1), ("scan host", 2),
         ("run skill", 2), ("run plugin", 2), ("agent:", 1),
         ("deep research", 2), ("multi agent", 2), ("multi-agent", 1),
         ("install skill", 2), ("enable skill", 2), ("disable skill", 2),

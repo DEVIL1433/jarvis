@@ -51,6 +51,10 @@ public sealed partial class MainWindow : Window
     readonly TrayHotkeyService _tray = new();
     bool _reallyQuit, _hiddenToTray, _wakePausedBattery;
     bool _draggingHolo; bool _panningHolo; Windows.Foundation.Point _dragLast; DateTime _lastTap = DateTime.MinValue;
+    // v4.2 dictation anywhere state
+    bool _dictating;
+    IntPtr _dictationTarget;
+    string _dictationTargetTitle = "";
 
     Task<bool> AskApprovalAsync(ApprovalRequest req)
     {
@@ -112,6 +116,9 @@ public sealed partial class MainWindow : Window
         _voice.WakeSegmentEmpty += () => DispatcherQueue.TryEnqueue(MaybeRestartWake);
         PhoneControl.Handler = async text =>
         {
+            var hit9 = await Assistant9.TryHandleAsync(text, AskApprovalAsync,
+                async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); });
+            if (hit9 != null && hit9.Value.reply != "__SCREEN_CONTEXT__") return hit9.Value.reply;
             var hit = await Assistant10.TryHandleAsync(text, AskApprovalAsync,
                 async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); });
             if (hit != null) return hit.Value.reply;
@@ -379,6 +386,7 @@ public sealed partial class MainWindow : Window
         { OnExportChat(this, new RoutedEventArgs()); return; }
         bool sensitiveQ = ChatPanelPolicy.IsSensitiveText(originalQ);
         if (!sensitiveQ) AppendChat("user", originalQ);
+        if (!sensitiveQ) new SelfLearningStore().Observe(originalQ);
         ShowThinkingBubble();
         if (low is "settings" or "open settings" or "setting") { OpenSettings(); SetReply("[Local] Settings open, Sir.", "Settings open, Sir."); return; }
         if (ScreenSeeIntent.IsScreenRequest(q)) { await HandleScreenSeeAsync(q); return; }
@@ -399,6 +407,25 @@ public sealed partial class MainWindow : Window
             SetReply($"[{prodReply.tag}] {prodReply.reply}", prodReply.reply);
             _state = JarvisState.Speaking;
             SpeakReply(prodReply.reply.Length > 220 ? prodReply.reply[..220] : prodReply.reply);
+            return;
+        }
+        // v4.2 features 1-9 (MCP/learning/skills/research/dictation/
+        // screen-context/multi-agent/plugin-sandbox/brain-speed)
+        if (await Assistant9.TryHandleAsync(q, AskApprovalAsync,
+                async prompt => { var r = await new BrainRouter().AskAsync(prompt, JarvisCore.RecentHistory()); return (r.Text, r.Brain); },
+                msg => DispatcherQueue.TryEnqueue(() =>
+                {
+                    ReplyText.Text = "[Jarvis] " + msg;
+                    if (_thinkingText != null) _thinkingText.Text = msg;
+                })) is { } a9)
+        {
+            if (a9.reply == "__SCREEN_CONTEXT__")
+            { await HandleScreenSeeAsync("Screen context help: explain what is on my screen, " +
+                "what I should do next, and what to click. Question: " + q); return; }
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", a9.reply);
+            SetReply($"[{a9.tag}] " + a9.reply.Split('\n')[0], a9.reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(a9.reply.Length > 220 ? a9.reply[..220] : a9.reply);
             return;
         }
         // v4.0 all-10 assistant (briefing/PC/code/study/phone/connect/home/update)
@@ -502,11 +529,24 @@ public sealed partial class MainWindow : Window
         _state = JarvisState.Thinking; ReplyText.Text = "Thinking… (Esc to cancel)";
         _askCts?.Cancel(); _askCts = new CancellationTokenSource();
         string reply, brain;
-        try { (reply, brain) = await JarvisCore.AskViaPipeAsync(q, ct: _askCts.Token); }
+        try
+        {
+            // v4.2 streaming reply: tokens fill the thinking bubble live.
+            var history = JarvisCore.RecentHistory();
+            var streamed = await new BrainRouter().AskAsync(q, history, _askCts.Token,
+                chunk => DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (_thinkingText != null)
+                        _thinkingText.Text = chunk.Length > 900 ? chunk[^900..] : chunk;
+                    ReplyText.Text = chunk.Split('\n')[0];
+                }));
+            reply = streamed.Text; brain = streamed.Brain;
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
+        }
         catch (OperationCanceledException) { SetReply("[Local] Cancelled, Sir.", "Cancelled, Sir."); _state = JarvisState.Idle; return; }
         catch (Exception ex)
         {
-            JarvisCore.Log("pipe fallback: " + ex.Message);
+            JarvisCore.Log("brain fallback: " + ex.Message);
             reply = JarvisCore.MockBrain(q); brain = "Local";
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
         }
@@ -1383,6 +1423,8 @@ public sealed partial class MainWindow : Window
         {
             var skill = _skills.Find(runSkill.Groups[1].Value);
             if (skill == null) return ($"No skill '{runSkill.Groups[1].Value}', Sir. Say 'list skills'.", "Agent");
+            if (SkillsStore9.State().TryGetValue(skill.Name, out bool skillOn) && !skillOn)
+                return ($"Skill '{skill.Name}' is disabled, Sir. Say 'enable skill {skill.Name}'.", "Agent");
             return (await RunPlanUiAsync(new AgentPlan(skill.Name, skill.Steps, "skill")), "Agent");
         }
         if (t is "morning briefing" or "briefing" or "good morning jarvis" or "good morning")
@@ -1402,7 +1444,8 @@ public sealed partial class MainWindow : Window
             return (result + quiz, "Agent");
         }
         // Skill trigger phrase (e.g. "focus mode")
-        if (_skills.Find(t) is { } byTrigger && byTrigger.Trigger.ToLowerInvariant() == t)
+        if (_skills.Find(t) is { } byTrigger && byTrigger.Trigger.ToLowerInvariant() == t &&
+            !(SkillsStore9.State().TryGetValue(byTrigger.Name, out bool trigOn) && !trigOn))
             return (await RunPlanUiAsync(new AgentPlan(byTrigger.Name, byTrigger.Steps, "skill")), "Agent");
 
         var agentCmd = System.Text.RegularExpressions.Regex.Match(raw,
@@ -1484,6 +1527,54 @@ public sealed partial class MainWindow : Window
 
     async void OnUtterance(float[] samples)
     {
+        if (_dictating)
+        {
+            _dictating = false;
+            try
+            {
+                var (heard, _) = await _voice.TranscribeAsync(samples);
+                string text = Dictation.Clean(heard);
+                if (text.Length == 0)
+                {
+                    DispatcherQueue.TryEnqueue(() =>
+                    { ShowFromTray(); SetReply("[Dictation] No words heard, Sir.", "No words heard, Sir."); });
+                    return;
+                }
+                DispatcherQueue.TryEnqueue(async () =>
+                {
+                    ShowFromTray();
+                    string target = _dictationTargetTitle.Length > 0
+                        ? _dictationTargetTitle : "focused app";
+                    if (!await ConfirmAsync("dictation_paste",
+                            $"Paste dictated text into '{target}': \"{text[..Math.Min(160, text.Length)]}\"",
+                            target))
+                    {
+                        SetReply("[Dictation] Cancelled, Sir. Text not pasted.",
+                                 "Dictation cancelled, Sir.");
+                        return;
+                    }
+                    try
+                    {
+                        var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                        pkg.SetText(text);
+                        Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+                    }
+                    catch { }
+                    HideToTray();
+                    await Task.Delay(350);
+                    Dictation.Restore(_dictationTarget);
+                    await Task.Delay(250);
+                    Dictation.Paste();
+                    JarvisCore.Log("dictation pasted chars=" + text.Length);
+                });
+            }
+            catch (Exception ex)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                { ShowFromTray(); SetReply("[Dictation] Failed, Sir: " + ex.Message, "Dictation failed, Sir."); });
+            }
+            return;
+        }
         // v2.7 wake word: "Jarvis" alone -> listen; "Jarvis, open
         // notepad" -> command in same sentence. Wake word must start
         // the sentence (false-wake guard).
@@ -1639,6 +1730,17 @@ public sealed partial class MainWindow : Window
         HaUrlBox.Text = aSet.HaUrl;
         PhoneState.Text = PhoneControl.Running ? "Phone: ON " + PhoneControl.Link()
             : aSet.HasPhonePin ? "Phone: PIN set. Say 'phone control on'." : "Phone: PIN not set.";
+        var v42 = V42Settings.Load();
+        McpToggle.IsOn = v42.McpEnabled;
+        McpConfigBox.Text = v42.McpConfigJson;
+        LearningToggle.IsOn = v42.SelfLearning;
+        DictationToggle.IsOn = v42.DictationEnabled;
+        BrainModeBox.SelectedIndex = v42.BrainMode switch
+            { "Gemini" => 1, "Ollama" => 2, "Offline" => 3, _ => 0 };
+        CacheToggle.IsOn = v42.AnswerCache;
+        StreamingToggle.IsOn = v42.Streaming;
+        V42State.Text = "Say: mcp status, skills store, deep research <topic>, " +
+            "multi agent <task>, learning, brain speed. Dictation: Ctrl+Shift+D in any app.";
         SettingsStatus.Text = "";
         SettingsPanel.Visibility = Visibility.Visible;
         KeyBox.Focus(FocusState.Programmatic);
@@ -1718,7 +1820,20 @@ public sealed partial class MainWindow : Window
         aSave.SaveSecret("instagram-token", InstagramTokenBox.Password);
         PhonePinBox.Password = HaTokenBox.Password = GmailTokenBox.Password =
             SpotifyTokenBox.Password = GithubTokenBox.Password = InstagramTokenBox.Password = "";
-        SettingsStatus.Text = "Saved, Sir.";
+        var v42Save = V42Settings.Load();
+        v42Save.McpEnabled = McpToggle.IsOn;
+        v42Save.McpConfigJson = McpConfigBox.Text.Trim().Length > 0
+            ? McpConfigBox.Text : V42Settings.DefaultMcpConfig;
+        v42Save.SelfLearning = LearningToggle.IsOn;
+        v42Save.DictationEnabled = DictationToggle.IsOn;
+        v42Save.BrainMode = BrainModeBox.SelectedIndex switch
+            { 1 => "Gemini", 2 => "Ollama", 3 => "Offline", _ => "Auto" };
+        v42Save.AnswerCache = CacheToggle.IsOn;
+        v42Save.Streaming = StreamingToggle.IsOn;
+        v42Save.Save();
+        var (_, mcpErr) = McpConfig.Parse(v42Save.McpConfigJson);
+        SettingsStatus.Text = mcpErr == null ? "Saved, Sir."
+            : "Saved, Sir. MCP config problem: " + mcpErr;
         if (!_voiceSettings.WakeWord) { _voice.CancelListening(); _wakeArmed = false; }
         else MaybeRestartWake();
     }
@@ -1853,6 +1968,7 @@ public sealed partial class MainWindow : Window
             { ShowFromTray(); OnMic(this, new RoutedEventArgs()); });
             _tray.QuitRequested += () => DispatcherQueue.TryEnqueue(() =>
             { _reallyQuit = true; Close(); });
+            _tray.DictationRequested += () => DispatcherQueue.TryEnqueue(StartDictation);
             _tray.Start();
             AppWindow.Closing += (sender, args) =>
             {
@@ -1867,6 +1983,24 @@ public sealed partial class MainWindow : Window
             JarvisCore.Log($"top5 init tray={_tray.TrayOk} hotkey={_tray.HotkeyOk}");
         }
         catch (Exception ex) { JarvisCore.Log("top5 init FAIL: " + ex.Message); }
+    }
+    void StartDictation()
+    {
+        if (!V42Settings.Load().DictationEnabled)
+        { ShowFromTray(); SetReply("[Dictation] Off in Settings, Sir.", "Dictation off in Settings, Sir."); return; }
+        if (_dictating || _voice.IsListening) return;
+        (_dictationTarget, _dictationTargetTitle) = Dictation.Foreground();
+        _dictating = true;
+        _wakeArmed = false;
+        _state = JarvisState.Listening;
+        _voice.StartListening();
+        if (!_voice.IsListening)
+        {
+            _dictating = false;
+            ShowFromTray();
+            SetReply("[Dictation] Mic could not start, Sir.", "Mic could not start, Sir.");
+        }
+        else JarvisCore.Log("dictation listening target=" + _dictationTargetTitle);
     }
     void HideToTray()
     {

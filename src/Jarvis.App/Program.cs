@@ -23,6 +23,14 @@ public static class Program
     public static int Main(string[] args)
     {
         if (args.Contains("--core")) return JarvisCore.RunCore();
+        if (args.Contains("--mcp-time")) return BuiltinMcpServer.Run("time", null);
+        int mcpFs = Array.IndexOf(args, "--mcp-filesystem");
+        if (mcpFs >= 0)
+            return BuiltinMcpServer.Run("filesystem",
+                mcpFs + 1 < args.Length ? args[mcpFs + 1] : null);
+        int pluginIdx = Array.IndexOf(args, "--plugin-sandbox");
+        if (pluginIdx >= 0 && pluginIdx + 1 < args.Length)
+            return PluginSandbox.RunChild(args[pluginIdx + 1]);
         if (args.Contains("--selftest")) return SelfTest();
         // v2.8 live web-model fetch proof: --fetch-model fox
         int fetchIdx = Array.IndexOf(args, "--fetch-model");
@@ -169,7 +177,7 @@ public static class Program
             ensureCalls = 0;
             var rGem = new BrainRouter(BrainSettings.Load(tmpDir),
                     new FakeProvider("Gemini", "gemini answer"), okP, ensureUp, webEmpty)
-                .AskAsync("write a short poem about monsoon rain", new List<ChatTurn>())
+                .AskAsync("compare and design architecture in detail for monsoon rain app", new List<ChatTurn>())
                 .GetAwaiter().GetResult();
             Check("route-gemini-first",
                 rGem.Brain == "Gemini" && rGem.Text == "gemini answer" && ensureCalls == 0,
@@ -187,7 +195,7 @@ public static class Program
                 !rWeb.Text.Contains("down (test)"), rWeb.Text);
             // Everything down -> short fix-it guide, never raw error/dead end.
             var r2 = new BrainRouter(ts2, fail, new FakeProvider("Ollama", null), ensureDown, webEmpty)
-                .AskAsync("write a short poem about monsoon rain", new List<ChatTurn>())
+                .AskAsync("write a short poem about winter fog over the river", new List<ChatTurn>())
                 .GetAwaiter().GetResult();
             Check("route-no-brain-graceful",
                 r2.Brain == "Local" && r2.Text.Contains("main brain is offline") &&
@@ -894,8 +902,10 @@ public static class Program
                 Check("prod-setup-text", HealthCheck.SetupStateText(dataDir).Contains("Welcome"));
                 var a10fails = Assistant10.SelfTest();
                 Check("assistant10-v40", a10fails.Count == 0, string.Join(",", a10fails));
-                Check("prod-version-about", AppInfo.Version == "4.1.0.0" &&
-                    AppInfo.AboutText().Contains("4.1.0.0"));
+                var a9fails = Assistant9.SelfTest();
+                Check("assistant9-v42", a9fails.Count == 0, string.Join(",", a9fails));
+                Check("prod-version-about", AppInfo.Version == "4.2.0.0" &&
+                    AppInfo.AboutText().Contains("4.2.0.0"));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;

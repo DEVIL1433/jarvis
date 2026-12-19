@@ -49,6 +49,10 @@ public static class Fuzzy
         "summarize today", "cancel task", "resume task", "cyber mode",
         "cyber help", "scan my network", "scan my pc ports",
         "top processes", "show agenda", "search online",
+        "mcp status", "skills store", "skill store", "brain speed",
+        "learning", "learning on", "learning off", "dictation",
+        "screen help", "screen context", "good answer", "bad answer",
+        "profile insights", "what have you learned", "clear answer cache",
     };
 
     static readonly HashSet<string> Destructive = new()
@@ -161,6 +165,9 @@ public static class Fuzzy
         "file", "folder", "download", "upload", "install", "error",
         "problem", "fix", "capital", "country", "language", "science",
         "history", "health", "money", "work", "school", "college",
+        "mcp", "research", "deep", "multi", "dictation", "learning",
+        "insights", "cache", "streaming", "store", "install", "enable",
+        "disable", "plugin", "sandbox", "context", "feedback",
     };
 
     // Real English words that must never be "corrected" into commands.
@@ -188,6 +195,9 @@ public static class Fuzzy
         ("import model", 2), ("show model", 2), ("search memory", 2),
         ("search chats", 2), ("audit log search", 3), ("remind me", 2),
         ("run skill", 2), ("run plugin", 2), ("agent:", 1),
+        ("deep research", 2), ("multi agent", 2), ("multi-agent", 1),
+        ("install skill", 2), ("enable skill", 2), ("disable skill", 2),
+        ("mcp call", 2), ("mcp tools", 2), ("research", 1),
         ("google", 1), ("explain", 1), ("encode", 1), ("decode", 1),
         ("note", 1), ("add note", 2), ("search", 1), ("find", 1),
     };

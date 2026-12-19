@@ -350,11 +350,14 @@ public sealed class TrayHotkeyService : IDisposable
     public event Action? ShowRequested;
     public event Action? VoiceRequested;
     public event Action? QuitRequested;
+    public event Action? DictationRequested;
     public bool HotkeyOk { get; private set; }
     public bool TrayOk { get; private set; }
     public const int HotkeyId = 0x4A52; // 'JR'
-    public const uint ModControl = 0x0002, ModNoRepeat = 0x4000;
-    public const uint VkSpace = 0x20;
+    public const int DictationHotkeyId = 0x4A53;
+    public bool DictationHotkeyOk { get; private set; }
+    public const uint ModControl = 0x0002, ModShift = 0x0004, ModNoRepeat = 0x4000;
+    public const uint VkSpace = 0x20, VkD = 0x44;
     public const string ShowEventName = @"Local\JarvisNewShowEvent";
 
     IntPtr _hwnd, _hicon;
@@ -437,6 +440,7 @@ public sealed class TrayHotkeyService : IDisposable
                 GetModuleHandle(null), IntPtr.Zero);
             if (_hwnd == IntPtr.Zero) { JarvisCore.Log("tray window FAIL"); return; }
             HotkeyOk = RegisterHotKey(_hwnd, HotkeyId, ModControl | ModNoRepeat, VkSpace);
+            DictationHotkeyOk = RegisterHotKey(_hwnd, DictationHotkeyId, ModControl | ModShift | ModNoRepeat, VkD);
             _hicon = LoadJarvisIcon();
             var nid = new NotifyIconData
             {
@@ -448,7 +452,7 @@ public sealed class TrayHotkeyService : IDisposable
                 Tip = "Jarvis New — Ctrl+Space show/hide",
             };
             TrayOk = Shell_NotifyIcon(0 /*NIM_ADD*/, ref nid);
-            JarvisCore.Log($"tray ok={TrayOk} hotkeyCtrlSpace ok={HotkeyOk}");
+            JarvisCore.Log($"tray ok={TrayOk} hotkeyCtrlSpace ok={HotkeyOk} dictationCtrlShiftD ok={DictationHotkeyOk}");
             // Single-instance: second launch signals this event -> show.
             _signalThread = new Thread(() =>
             {
@@ -509,6 +513,8 @@ public sealed class TrayHotkeyService : IDisposable
         {
             if (msg == WM_HOTKEY && w.ToInt32() == HotkeyId)
             { ToggleRequested?.Invoke(); return IntPtr.Zero; }
+            if (msg == WM_HOTKEY && w.ToInt32() == DictationHotkeyId)
+            { DictationRequested?.Invoke(); return IntPtr.Zero; }
             if (msg == WM_TRAY)
             {
                 uint ev = (uint)(l.ToInt64() & 0xFFFF);
@@ -560,6 +566,7 @@ public sealed class TrayHotkeyService : IDisposable
                 { Size = (uint)Marshal.SizeOf<NotifyIconData>(), Hwnd = _hwnd, Id = 1 };
                 Shell_NotifyIcon(2 /*NIM_DELETE*/, ref nid);
                 UnregisterHotKey(_hwnd, HotkeyId);
+                UnregisterHotKey(_hwnd, DictationHotkeyId);
                 DestroyWindow(_hwnd);
                 _hwnd = IntPtr.Zero;
             }

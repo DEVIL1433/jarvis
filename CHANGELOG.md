@@ -3,6 +3,19 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.2.0] - 2026-12-19
+
+### Added
+- MCP client: stdio MCP servers configured in Settings, approval-gated server start and tool calls, built-in read-only time + filesystem (Documents) sample servers.
+- Self-learning memory (opt-in): topic/habit counts only, profile insights, forget learning, good/bad answer feedback. Never passwords, keys or full sentences.
+- Skills store: local catalog plus GitHub skill import with validated JSON; install/enable/disable with approval; disabled skills do not run.
+- Deep research: multi-source web search, page fetch with SSRF guards, cited summary.
+- Dictation anywhere: Ctrl+Shift+D, local Whisper, approval preview, paste into the focused app.
+- Screen context: approval every time, in-memory capture only, OCR/vision explanation and click guidance.
+- Multi-agent: task splitting, parallel safe agents, progress and cancel, approval for risky steps.
+- Plugin sandbox: permission manifest, isolated child process, timeout, no shell, network/file-write only with declared permission.
+- Faster brain: Gemini/Ollama model picker, Auto routing (simple local, complex Gemini), safe answer cache, real token streaming.
+
 ## [4.1.0] - 2026-12-19
 
 ### Fixed

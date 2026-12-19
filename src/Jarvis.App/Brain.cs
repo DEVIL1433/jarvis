@@ -23,6 +23,15 @@ public interface IAIProvider
 {
     string Name { get; }
     Task<string> GenerateAsync(IReadOnlyList<ChatTurn> history, string question, CancellationToken ct);
+    // Default streaming: chunk the completed reply for progressive UI.
+    // Gemini/Ollama override with real token streaming.
+    async Task<string> GenerateStreamingAsync(IReadOnlyList<ChatTurn> history,
+        string question, Action<string> onChunk, CancellationToken ct)
+    {
+        string text = await GenerateAsync(history, question, ct);
+        foreach (string chunk in BrainSpeed.Chunks(text)) onChunk(chunk);
+        return text;
+    }
 }
 
 public sealed class BrainSettings
@@ -32,6 +41,7 @@ public sealed class BrainSettings
     public string OllamaUrl { get; set; } = "http://127.0.0.1:11434";
 
     readonly string _dir;
+    public string Dir => _dir;
     public BrainSettings(string? dir = null) => _dir = dir ?? JarvisCore.DataDir;
     string JsonPath => Path.Combine(_dir, "brain-settings.json");
     string KeyPath => Path.Combine(_dir, "brain-key.dpapi");
@@ -149,6 +159,59 @@ public sealed class GeminiProvider : IAIProvider
         if (text.Length == 0) throw new InvalidOperationException("Gemini empty reply");
         return text;
     }
+
+    // Real Gemini SSE streaming (:streamGenerateContent?alt=sse).
+    public async Task<string> GenerateStreamingAsync(IReadOnlyList<ChatTurn> history,
+        string question, Action<string> onChunk, CancellationToken ct)
+    {
+        string key = _s.LoadKey() ?? throw new InvalidOperationException("no Gemini key saved");
+        var contents = new List<object>();
+        foreach (var t in history.TakeLast(12))
+            contents.Add(new { role = t.Role == "user" ? "user" : "model", parts = new[] { new { text = t.Text } } });
+        contents.Add(new { role = "user", parts = new[] { new { text = question } } });
+        var body = new
+        {
+            systemInstruction = new { parts = new[] { new { text = JarvisPrompt.System } } },
+            contents,
+            generationConfig = new { maxOutputTokens = 1024, temperature = 0.7 }
+        };
+        using var req = new HttpRequestMessage(HttpMethod.Post,
+            $"https://generativelanguage.googleapis.com/v1beta/models/{Uri.EscapeDataString(_s.GeminiModel)}:streamGenerateContent?alt=sse");
+        req.Headers.Add("x-goog-api-key", key);
+        req.Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json");
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Gemini HTTP {(int)resp.StatusCode}");
+        var sb = new StringBuilder();
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream);
+        string? line;
+        while ((line = await reader.ReadLineAsync(ct)) != null)
+        {
+            if (!line.StartsWith("data:")) continue;
+            string data = line[5..].Trim();
+            if (data.Length == 0 || data == "[DONE]") continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(data);
+                if (doc.RootElement.TryGetProperty("candidates", out var cands) &&
+                    cands.GetArrayLength() > 0 &&
+                    cands[0].TryGetProperty("content", out var content) &&
+                    content.TryGetProperty("parts", out var parts))
+                    foreach (var part in parts.EnumerateArray())
+                        if (part.TryGetProperty("text", out var t) &&
+                            t.GetString() is string piece && piece.Length > 0)
+                        {
+                            sb.Append(piece);
+                            onChunk(sb.ToString());
+                        }
+            }
+            catch { /* partial SSE line */ }
+        }
+        string text = sb.ToString().Trim();
+        if (text.Length == 0) throw new InvalidOperationException("Gemini empty reply");
+        return text;
+    }
 }
 
 public sealed class OllamaProvider : IAIProvider
@@ -172,6 +235,48 @@ public sealed class OllamaProvider : IAIProvider
             throw new InvalidOperationException($"Ollama HTTP {(int)resp.StatusCode} (model '{_s.OllamaModel}' present?)");
         using var doc = JsonDocument.Parse(json);
         string text = doc.RootElement.GetProperty("message").GetProperty("content").GetString()?.Trim() ?? "";
+        if (text.Length == 0) throw new InvalidOperationException("Ollama empty reply");
+        return text;
+    }
+
+
+    // Real Ollama NDJSON streaming (stream=true).
+    public async Task<string> GenerateStreamingAsync(IReadOnlyList<ChatTurn> history,
+        string question, Action<string> onChunk, CancellationToken ct)
+    {
+        var messages = new List<object> { new { role = "system", content = JarvisPrompt.System } };
+        foreach (var t in history.TakeLast(12))
+            messages.Add(new { role = t.Role == "user" ? "user" : "assistant", content = t.Text });
+        messages.Add(new { role = "user", content = question });
+        var body = new { model = _s.OllamaModel, messages, stream = true };
+        using var req = new HttpRequestMessage(HttpMethod.Post, _s.OllamaUrl + "/api/chat")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json")
+        };
+        using var resp = await Http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct);
+        if (!resp.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Ollama HTTP {(int)resp.StatusCode} (model '{_s.OllamaModel}' present?)");
+        var sb = new StringBuilder();
+        await using var stream = await resp.Content.ReadAsStreamAsync(ct);
+        using var reader = new StreamReader(stream);
+        string? line;
+        while ((line = await reader.ReadLineAsync(ct)) != null)
+        {
+            if (line.Trim().Length == 0) continue;
+            try
+            {
+                using var doc = JsonDocument.Parse(line);
+                if (doc.RootElement.TryGetProperty("message", out var msg) &&
+                    msg.TryGetProperty("content", out var c) &&
+                    c.GetString() is string piece && piece.Length > 0)
+                {
+                    sb.Append(piece);
+                    onChunk(sb.ToString());
+                }
+            }
+            catch { /* partial NDJSON line */ }
+        }
+        string text = sb.ToString().Trim();
         if (text.Length == 0) throw new InvalidOperationException("Ollama empty reply");
         return text;
     }
@@ -725,7 +830,10 @@ public sealed class BrainRouter
                 : "no key saved yet. Type settings and paste your key there, never in chat.") + "\n" +
             $"- Ollama (local backup): {ollama}.\n" +
             "- Offline knowledge: ready (XSS, phishing, gravity, Python and more, no internet needed).\n" +
-            $"- Web fallback: {web} (answers from online results if both brains are down).",
+            $"- Web fallback: {web} (answers from online results if both brains are down).\n" +
+            $"- Mode: {V42Settings.Load(_s.Dir).BrainMode} (simple local, complex Gemini), " +
+            $"cache {(V42Settings.Load(_s.Dir).AnswerCache ? "on" : "off")}, " +
+            $"streaming {(V42Settings.Load(_s.Dir).Streaming ? "on" : "off")}.",
             "Local");
     }
 
@@ -746,50 +854,94 @@ public sealed class BrainRouter
         return Router.IsQuestion(t) || !Router.IsCommandLike(t);
     }
 
+    async Task<string> GenerateWithStreaming(IAIProvider provider,
+        IReadOnlyList<ChatTurn> history, string question,
+        Action<string>? onChunk, CancellationToken ct)
+    {
+        if (onChunk != null && V42Settings.Load(_s.Dir).Streaming)
+            return await provider.GenerateStreamingAsync(history, question, onChunk, ct);
+        string text = await provider.GenerateAsync(history, question, ct);
+        if (onChunk != null)
+            foreach (string chunk in BrainSpeed.Chunks(text)) onChunk(chunk);
+        return text;
+    }
+
     // Answer chain: local intent -> brain status -> offline knowledge ->
-    // Gemini -> Ollama (auto-started) -> web extract -> short fix-it guide.
-    // Raw provider/connection errors are logged by type only, never shown.
-    public async Task<BrainReply> AskAsync(string question, IReadOnlyList<ChatTurn> history, CancellationToken ct = default)
+    // cache -> routed provider (Auto: simple Ollama/local, complex
+    // Gemini; explicit mode honoured) -> other provider fallback ->
+    // web extract -> short fix-it guide. Raw errors never shown.
+    public async Task<BrainReply> AskAsync(string question,
+        IReadOnlyList<ChatTurn> history, CancellationToken ct = default,
+        Action<string>? onChunk = null)
     {
         if (LocalIntent(question) is string local) return new BrainReply(local, "Local");
         if (IsBrainStatusAsk(question)) return await BrainStatusAsync(ct);
-        // Known definition ('what is xss attack ?') answers offline first:
-        // instant and correct even with no key, Ollama down, no internet.
         if (OfflineKnowledge.TryAnswer(question) is string offline)
             return new BrainReply(offline + GeminiReminder(), "Offline");
+        var v42 = V42Settings.Load(_s.Dir);
+        string route = BrainSpeed.Route(question, v42, _s.HasKey);
+        string cacheModel = route + "|" + _s.GeminiModel + "|" + _s.OllamaModel;
+        if (history.Count == 0 && v42.AnswerCache && BrainSpeed.Cacheable(question) &&
+            BrainSpeed.CacheGet(question, cacheModel, _s.Dir) is string cached)
+        {
+            if (onChunk != null)
+                foreach (string chunk in BrainSpeed.Chunks(cached)) onChunk(chunk);
+            return new BrainReply(cached, "Cache");
+        }
         string providerQuestion = SmartBrain.ContextFor(question);
-        if (_s.HasKey)
-        {
-            try
-            {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(TimeSpan.FromSeconds(30));
-                return new BrainReply(
-                    await _gemini.GenerateAsync(history, providerQuestion, timeout.Token), "Gemini");
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { JarvisCore.Log("brain gemini failed: " + ex.GetType().Name); }
-        }
+        string learnHint = new SelfLearningStore(_s.Dir).ContextHint();
+        if (learnHint.Length > 0) providerQuestion = learnHint + "\n" + providerQuestion;
         OllamaEnsureResult? ensure = null;
-        try
+        var order = new List<string>();
+        if (route == "Gemini") { order.Add("Gemini"); order.Add("Ollama"); }
+        else if (route == "Ollama")
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            timeout.CancelAfter(TimeSpan.FromSeconds(25));
-            ensure = await _ensureOllama(_s, timeout.Token);
+            order.Add("Ollama");
+            if (!v42.BrainMode.Equals("Ollama", StringComparison.OrdinalIgnoreCase))
+                order.Add("Gemini");
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-        catch (Exception ex) { JarvisCore.Log("brain ollama ensure failed: " + ex.GetType().Name); }
-        if (ensure?.TryProvider == true)
+        foreach (string providerName in order)
         {
-            try
+            if (providerName == "Gemini")
             {
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(TimeSpan.FromSeconds(90));
-                return new BrainReply(
-                    await _ollama.GenerateAsync(history, providerQuestion, timeout.Token), "Ollama");
+                if (!_s.HasKey) continue;
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(45));
+                    string answer = await GenerateWithStreaming(
+                        _gemini, history, providerQuestion, onChunk, timeout.Token);
+                    if (history.Count == 0 && v42.AnswerCache)
+                        BrainSpeed.CachePut(question, cacheModel, answer, _s.Dir);
+                    return new BrainReply(answer, "Gemini");
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) { JarvisCore.Log("brain gemini failed: " + ex.GetType().Name); }
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-            catch (Exception ex) { JarvisCore.Log("brain ollama failed: " + ex.GetType().Name); }
+            else
+            {
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(25));
+                    ensure = await _ensureOllama(_s, timeout.Token);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) { JarvisCore.Log("brain ollama ensure failed: " + ex.GetType().Name); }
+                if (ensure?.TryProvider != true) continue;
+                try
+                {
+                    using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeout.CancelAfter(TimeSpan.FromSeconds(90));
+                    string answer = await GenerateWithStreaming(
+                        _ollama, history, providerQuestion, onChunk, timeout.Token);
+                    if (history.Count == 0 && v42.AnswerCache)
+                        BrainSpeed.CachePut(question, cacheModel, answer, _s.Dir);
+                    return new BrainReply(answer, "Ollama");
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (Exception ex) { JarvisCore.Log("brain ollama failed: " + ex.GetType().Name); }
+            }
         }
         if (WebFallbackEligible(question))
         {

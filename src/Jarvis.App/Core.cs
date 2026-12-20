@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Security.Principal;
 using System.Text;
 using Microsoft.Data.Sqlite;
 
@@ -7,7 +10,22 @@ namespace Jarvis.App;
 
 public static class JarvisCore
 {
-    public const string PipeName = "JarvisNewPipe.v1";
+    public const string PipeName = "JarvisNewPipe.v1"; // legacy label only
+    // M6: actual pipe is random per launch + current-user ACL + secret.
+    public static string NewPipeName() =>
+        "JarvisNewPipe." + Environment.ProcessId + "." +
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant();
+    public static string NewPipeSecret() =>
+        Convert.ToHexString(RandomNumberGenerator.GetBytes(16)).ToLowerInvariant();
+    static PipeSecurity CurrentUserOnly()
+    {
+        var sec = new PipeSecurity();
+        using var identity = WindowsIdentity.GetCurrent();
+        sec.AddAccessRule(new PipeAccessRule(identity.User!,
+            PipeAccessRights.FullControl, AccessControlType.Allow));
+        sec.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+        return sec;
+    }
     // JARVISNEW_DATA_DIR override exists for isolated installer test installs
     // (test folder = its own data folder); normal use is %LOCALAPPDATA%\JarvisNew.
     public static string DataDir
@@ -112,11 +130,29 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         try
         {
             Log("core start");
-            using var server = new NamedPipeServerStream(PipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.None);
+            string pipeName = Environment.GetEnvironmentVariable("JARVIS_PIPE_NAME")
+                ?? PipeName;
+            string? pipeSecret = Environment.GetEnvironmentVariable("JARVIS_PIPE_SECRET");
+            using var server = NamedPipeServerStreamAcl.Create(pipeName,
+                PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                PipeOptions.None, 0, 0, CurrentUserOnly());
             var wait = Task.Run(() => server.WaitForConnection());
             if (!wait.Wait(15000)) { Log("core wait timeout"); return 2; }
             Log("core connected");
             string req = ReadLineRaw(server);
+            // Secret is first field when launched by AskViaPipe; a local
+            // squatter on the random name still cannot drive the brain.
+            if (!string.IsNullOrEmpty(pipeSecret))
+            {
+                int cut = req.IndexOf('|');
+                string given = cut > 0 ? req[..cut] : "";
+                bool ok = given.Length == pipeSecret.Length &&
+                    CryptographicOperations.FixedTimeEquals(
+                        Encoding.UTF8.GetBytes(given),
+                        Encoding.UTF8.GetBytes(pipeSecret));
+                if (!ok) { Log("core pipe secret mismatch, dropping"); return 3; }
+                req = req[(cut + 1)..];
+            }
             var parts = req.Split('|', 4);
             string payload = parts.Length == 4 ? parts[3] : req;
             var history = RecentHistory();
@@ -144,12 +180,16 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         string question, int timeoutMs = 120000, CancellationToken ct = default)
     {
         string exe = Environment.ProcessPath ?? throw new InvalidOperationException("no exe path");
+        string pipeName = NewPipeName();
+        string pipeSecret = NewPipeSecret();
         var psi = new ProcessStartInfo(exe, "--core") { UseShellExecute = false, CreateNoWindow = true };
+        psi.Environment["JARVIS_PIPE_NAME"] = pipeName;
+        psi.Environment["JARVIS_PIPE_SECRET"] = pipeSecret;
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("core start failed");
         using var kill = ct.Register(() => { try { proc.Kill(); } catch { } });
-        using var client = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut);
+        using var client = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
         await client.ConnectAsync(timeoutMs, ct);
-        WriteLineRaw(client, $"v1|{Guid.NewGuid():N}|ask|{question.Replace("\n", " ")}");
+        WriteLineRaw(client, $"{pipeSecret}|v1|{Guid.NewGuid():N}|ask|{question.Replace("\n", " ")}");
         var readTask = Task.Run(() => ReadLineRaw(client));
         var done = await Task.WhenAny(readTask, Task.Delay(timeoutMs, ct));
         if (done != readTask)

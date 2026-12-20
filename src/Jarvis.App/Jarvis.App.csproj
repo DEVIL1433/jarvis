@@ -5,9 +5,9 @@
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>Jarvis.App</RootNamespace>
     <AssemblyName>JarvisNew</AssemblyName>
-    <Version>4.7.0</Version>
-    <AssemblyVersion>4.7.0.0</AssemblyVersion>
-    <FileVersion>4.7.0.0</FileVersion>
+    <Version>4.8.0</Version>
+    <AssemblyVersion>4.8.0.0</AssemblyVersion>
+    <FileVersion>4.8.0.0</FileVersion>
     <Platforms>x64</Platforms>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>
@@ -32,6 +32,7 @@
     <PackageReference Include="System.Speech" Version="10.0.*" />
     <PackageReference Include="System.Diagnostics.EventLog" Version="10.0.*" />
     <PackageReference Include="SixLabors.ImageSharp" Version="3.1.*" />
+    <PackageReference Include="FlaUI.UIA3" Version="5.0.*" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\Jarvis.Core\Jarvis.Core.csproj" />

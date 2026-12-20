@@ -279,8 +279,27 @@ public static class WebModels
         ["dragon"] = ("rocket", "dragon (no free model found, closest hologram)"),
     };
 
-    public static string Slug(string s) =>
-        Regex.Replace(s.ToLowerInvariant().Trim(), @"[^a-z0-9]+", "-").Trim('-');
+    // Name escape: only [a-z0-9-], capped, never empty/reserved, so a
+    // model name can never traverse out of models\\library.
+    public static string Slug(string s)
+    {
+        string slug = Regex.Replace((s ?? "").ToLowerInvariant().Trim(),
+            @"[^a-z0-9]+", "-").Trim('-');
+        if (slug.Length > 60) slug = slug[..60].Trim('-');
+        if (slug.Length == 0 || slug is "con" or "prn" or "aux" or "nul")
+            slug = "model";
+        return slug;
+    }
+    public static string SafeLibraryPath(ModelStore models, string query,
+        string ext = ".glb")
+    {
+        string dir = Path.GetFullPath(LibraryDir(models));
+        string path = Path.GetFullPath(Path.Combine(dir, Slug(query) + ext));
+        if (!path.StartsWith(dir.TrimEnd('\\') + "\\",
+                StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("model path escape blocked");
+        return path;
+    }
 
     static string[] Tokens(string s) => Regex.Split(
         Regex.Replace(s, @"(?<=[a-z])(?=[A-Z])", " ").ToLowerInvariant(),
@@ -454,7 +473,7 @@ public static class WebModels
 
     public static string? CachedPath(ModelStore models, string query)
     {
-        string p = Path.Combine(LibraryDir(models), Slug(query) + ".glb");
+        string p = SafeLibraryPath(models, query);
         return File.Exists(p) ? p : null;
     }
 
@@ -469,8 +488,8 @@ public static class WebModels
         string dir = LibraryDir(models);
         Directory.CreateDirectory(dir);
         string slug = Slug(query);
-        string path = Path.Combine(dir, slug + ".glb");
-        string tmp = path + ".tmp";
+        string path = SafeLibraryPath(models, query);
+        string tmp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
         File.WriteAllBytes(tmp, data);
         File.Move(tmp, path, overwrite: true);
         string sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
@@ -532,7 +551,7 @@ public static class WebModels
         {
             string dir = LibraryDir(models);
             Directory.CreateDirectory(dir);
-            string path = Path.Combine(dir, slug + ".glb");
+            string path = SafeLibraryPath(models, query);
             var mesh = MeshLibrary.Build(obj);
             GltfLoader.WriteGlb(mesh, path);
             var meta = new

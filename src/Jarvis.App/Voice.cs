@@ -83,6 +83,7 @@ public sealed class VoiceService
     int _silenceMs, _totalMs;
     WaveOutEvent? _out;
     WaveFileReader? _reader;
+    string? _replyWav; // GUID temp, deleted on stop
     Process? _piper;
     WhisperFactory? _whisper;
 
@@ -188,11 +189,16 @@ public sealed class VoiceService
             throw new InvalidOperationException("Whisper heard no words");
         }
         // Fallback: Windows built-in speech recognition (honest label).
-        string wav = Path.Combine(Path.GetTempPath(), "jarvisnew-mic.wav");
-        WriteWav16k(wav, samples16k);
-        string win = await Task.Run(() => WindowsSpeechTranscribe(wav), ct);
-        if (win.Length > 0) return (win, "WindowsSpeech");
-        throw new InvalidOperationException("Whisper model missing and Windows speech heard nothing");
+        string wav = Path.Combine(Path.GetTempPath(),
+            "jarvisnew-mic-" + Guid.NewGuid().ToString("N") + ".wav");
+        try
+        {
+            WriteWav16k(wav, samples16k);
+            string win = await Task.Run(() => WindowsSpeechTranscribe(wav), ct);
+            if (win.Length > 0) return (win, "WindowsSpeech");
+            throw new InvalidOperationException("Whisper model missing and Windows speech heard nothing");
+        }
+        finally { try { File.Delete(wav); } catch { } }
     }
 
     public async Task<(string text, string engine)> TranscribeWavAsync(string wavPath, CancellationToken ct = default)
@@ -319,8 +325,11 @@ public sealed class VoiceService
     public async Task SpeakAsync(string text, double speed = 1.0, CancellationToken ct = default)
     {
         StopSpeaking();
-        string wav = Path.Combine(Path.GetTempPath(), "jarvisnew-reply.wav");
-        await SynthToWavAsync(text, wav, speed, ct);
+        string wav = Path.Combine(Path.GetTempPath(),
+            "jarvisnew-reply-" + Guid.NewGuid().ToString("N") + ".wav");
+        _replyWav = wav;
+        try { await SynthToWavAsync(text, wav, speed, ct); }
+        catch { try { File.Delete(wav); } catch { } _replyWav = null; throw; }
         ct.ThrowIfCancellationRequested();
         _reader = new WaveFileReader(wav);
         _out = new WaveOutEvent();
@@ -339,8 +348,10 @@ public sealed class VoiceService
         _piper = null;
         var outDev = _out; _out = null;
         var reader = _reader; _reader = null;
+        string? wav = _replyWav; _replyWav = null;
         try { outDev?.Stop(); } catch { }
         outDev?.Dispose();
         reader?.Dispose();
+        if (wav != null) try { File.Delete(wav); } catch { }
     }
 }

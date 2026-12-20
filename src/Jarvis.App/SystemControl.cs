@@ -70,10 +70,16 @@ INSERT OR IGNORE INTO paper_account(id,balance) VALUES(1,$b);";
         Regex.Replace((s ?? "").Trim().ToUpperInvariant(), @"[^A-Z0-9.\-]", "");
     public static bool ValidSymbol(string s) =>
         Regex.IsMatch(NormalizeSymbol(s), @"^[A-Z0-9][A-Z0-9.\-]{0,14}$");
+    public const int MaxWatchlist = 50;
+    public const int MaxPositions = 50;
+    public const double MaxQty = 100_000;
+    public const double MaxPrice = 10_000_000;
     public static bool WatchAdd(string symbol, string? dbPath = null)
     {
         symbol = NormalizeSymbol(symbol);
         if (!ValidSymbol(symbol)) return false;
+        if (WatchList(dbPath).Count >= MaxWatchlist &&
+            !WatchList(dbPath).Contains(symbol)) return false; // cap
         using var c = Open(dbPath);
         using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT OR IGNORE INTO trade_watchlist(symbol,added_at) VALUES($s,$d)";
@@ -123,7 +129,10 @@ INSERT OR IGNORE INTO paper_account(id,balance) VALUES(1,$b);";
     {
         symbol = NormalizeSymbol(symbol);
         if (!ValidSymbol(symbol)) return (false, "Symbol thik nai, Sir.");
-        if (qty <= 0 || price <= 0) return (false, "Qty/price thik nai, Sir.");
+        if (!double.IsFinite(qty) || !double.IsFinite(price) ||
+            qty <= 0 || price <= 0) return (false, "Qty/price thik nai, Sir.");
+        if (qty > MaxQty || price > MaxPrice || qty * price > StartBalance * 10)
+            return (false, $"Paper cap, Sir: max qty {MaxQty:N0}, max price {MaxPrice:N0}.");
         using var c = Open(dbPath);
         using var tx = c.BeginTransaction();
         double bal, held = 0, avg = 0;
@@ -144,6 +153,13 @@ INSERT OR IGNORE INTO paper_account(id,balance) VALUES(1,$b);";
         double cost = qty * price;
         if (side == "buy")
         {
+            if (held == 0)
+            {
+                using var pc = c.CreateCommand(); pc.Transaction = tx;
+                pc.CommandText = "SELECT COUNT(*) FROM paper_positions WHERE qty>0";
+                if (Convert.ToInt32(pc.ExecuteScalar()) >= MaxPositions)
+                    return (false, $"Paper positions cap ({MaxPositions}), Sir. Age kichu sell koro.");
+            }
             if (cost > bal) return (false,
                 $"Paper balance kom, Sir. Lagbe ₹{cost:N0}, ache ₹{bal:N0} (virtual).");
             bal -= cost;
@@ -200,7 +216,7 @@ INSERT OR IGNORE INTO paper_account(id,balance) VALUES(1,$b);";
 
 public static class MarketData
 {
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
+    static readonly HttpClient Http = NetGuard.CredentialClient(20);
     // Stooq free delayed quotes (no key). US symbols get .us suffix;
     // symbols already carrying a suffix (.NS/.BO/.US) pass through;
     // BTC-USD style crypto maps to btcusd.
@@ -654,8 +670,14 @@ public static class SystemControl
             string display = app?.name ?? name;
             if (target == null)
                 return ("PC", $"'{name}' app pai nai, Sir. 'list apps' bolo.");
+            var lnk = LnkGuard.Inspect(display, target); // M1 preview+block
+            if (lnk.Blocked)
+            {
+                Audit("pc_open_app", display, false, "blocked: " + lnk.Reason);
+                return ("PC", $"Blocked, Sir. {lnk.Preview}\n{lnk.Reason}.");
+            }
             if (await LowRiskGate(approver, "pc_open_app",
-                    $"Open installed app '{display}'", target) is string denied)
+                    lnk.Preview, lnk.Target) is string denied)
                 return ("PC", denied);
             bool ok = PcControl.Launch(target);
             Audit("pc_open_app", display, true, ok ? "opened" : "open failed");
@@ -686,24 +708,31 @@ public static class SystemControl
         if (low.StartsWith("type ") && low.Length > 5)
         {
             string text = t[5..];
+            var fgType = ForegroundGuard.Capture(); // M9
             if (await RiskyGate(approver, "pc_type",
-                    $"Type this FULL text into the focused app:\n{text}",
-                    "focused window") is string denied) return ("PC", denied);
+                    $"Type this FULL text into {ForegroundGuard.Describe(fgType)}:\n{text}",
+                    ForegroundGuard.Describe(fgType)) is string denied) return ("PC", denied);
             await Task.Delay(600, ct).ContinueWith(_ => { });
             if (EmergencyStop.IsStopped(gen)) return ("PC", "Stopped, Sir. Type kori nai.");
-            PcControl.TypeText(text);
+            if (!ForegroundGuard.StillForeground(fgType.hwnd))
+                return ("PC", "Window changed, Sir. Type cancel — target app focus kore abar bolo.");
+            bool typedOk = PcControl.TypeText(text, fgType.hwnd);
             Audit("pc_type", $"{text.Length} chars", true,
-                EmergencyStop.IsStopped(gen) ? "stopped mid-type" : "typed");
-            return ("PC", EmergencyStop.IsStopped(gen)
-                ? "Emergency stop, Sir. Typing majhkhane bondho." : "Typed, Sir.");
+                typedOk ? "typed" : "stopped mid-type");
+            return ("PC", typedOk ? "Typed, Sir."
+                : "Typing stopped, Sir (window changed / emergency stop).");
         }
         var clickM = Regex.Match(low, @"^click (\d{1,5})[ ,]+(\d{1,5})$");
         if (clickM.Success)
         {
             int x = int.Parse(clickM.Groups[1].Value), y = int.Parse(clickM.Groups[2].Value);
+            var fgClick = ForegroundGuard.Capture(); // M9
             if (await RiskyGate(approver, "pc_click",
-                    $"Click mouse at screen {x},{y}", $"{x},{y}") is string denied)
+                    $"Click mouse at screen {x},{y} in {ForegroundGuard.Describe(fgClick)}",
+                    $"{x},{y}") is string denied)
                 return ("PC", denied);
+            if (!ForegroundGuard.StillForeground(fgClick.hwnd))
+                return ("PC", "Window changed, Sir. Click cancel.");
             PcControl.Click(x, y);
             Audit("pc_click", $"{x},{y}", true, "clicked");
             return ("PC", $"Clicked {x},{y}, Sir.");

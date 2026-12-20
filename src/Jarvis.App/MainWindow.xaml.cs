@@ -204,6 +204,8 @@ public sealed partial class MainWindow : Window
                 return "PC te approval pai nai, Sir. Phone theke eta hobe na.";
             if (PriceIntent.Parse(text) is { } phonePrice)
                 return await PriceAnswer.AnswerAsync(phonePrice);
+            if (await V48.TryHandleAsync(text, AskApprovalAsync) is { } v48p)
+                return v48p.reply;
             if (await V47.TryHandleAsync(text, AskApprovalAsync) is { } v47p)
                 return v47p.reply;
             var hitSc = await SystemControl.TryHandleAsync(text, AskApprovalAsync,
@@ -221,6 +223,8 @@ public sealed partial class MainWindow : Window
                 "Sir, answer ta thik moto pelam na. Abar bolo.");
         };
         if (AssistantSettings.Load().PhoneEnabled) PhoneControl.Start();
+        CodingWatcher.Notify += msg => DispatcherQueue.TryEnqueue(() =>
+            SetReply("[Coding] " + msg, msg));
         MaybeRestartWake(); // v2.7 wake default ON, battery/safe-mode guarded
         // Dead-brain fix: start Ollama hidden in background if installed
         // (no-op if absent/remote); offline+web fallback cover the rest.
@@ -615,6 +619,24 @@ public sealed partial class MainWindow : Window
             SetReply($"[{a9.tag}] " + a9.reply.Split('\n')[0], a9.reply);
             _state = JarvisState.Speaking;
             SpeakReply(a9.reply.Length > 220 ? a9.reply[..220] : a9.reply);
+            return;
+        }
+        // v4.8 security + P1 features
+        if (await V48.TryHandleAsync(q, AskApprovalAsync) is { } v48)
+        {
+            if (v48.tag == "Galaxy")
+            {
+                try
+                {
+                    _holo.Show(MeshLibrary.Build("galaxy"), "memory galaxy");
+                    _morphTarget = 1; _state = JarvisState.Object;
+                }
+                catch { }
+            }
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", v48.reply);
+            SetReply($"[{v48.tag}] " + v48.reply.Split('\n')[0], v48.reply);
+            if (v48.tag != "Galaxy") _state = JarvisState.Speaking;
+            SpeakReply(v48.reply.Length > 220 ? v48.reply[..220] : v48.reply);
             return;
         }
         // v4.7 security + P0 features
@@ -1853,6 +1875,16 @@ public sealed partial class MainWindow : Window
                                  "Dictation cancelled, Sir.");
                         return;
                     }
+                    // M9: save clipboard text, verify target foreground,
+                    // paste, then restore the user's clipboard.
+                    string? savedClip = null;
+                    try
+                    {
+                        var view = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+                        if (view.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text))
+                            savedClip = await view.GetTextAsync();
+                    }
+                    catch { }
                     try
                     {
                         var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
@@ -1864,9 +1896,29 @@ public sealed partial class MainWindow : Window
                     await Task.Delay(350);
                     Dictation.Restore(_dictationTarget);
                     await Task.Delay(250);
-                    Dictation.Paste();
-                    DictationPlus.AddHistory(text);
-                    JarvisCore.Log("dictation pasted chars=" + text.Length);
+                    if (!ForegroundGuard.StillForeground(_dictationTarget))
+                    {
+                        SetReply("[Dictation] Window changed, Sir. Paste cancel.",
+                                 "Dictation paste cancelled, Sir.");
+                    }
+                    else
+                    {
+                        Dictation.Paste();
+                        DictationPlus.AddHistory(text);
+                        JarvisCore.Log("dictation pasted chars=" + text.Length);
+                        await Task.Delay(400);
+                    }
+                    try
+                    {
+                        if (savedClip != null)
+                        {
+                            var back = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                            back.SetText(savedClip);
+                            Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(back);
+                        }
+                        else Windows.ApplicationModel.DataTransfer.Clipboard.Clear();
+                    }
+                    catch { }
                 });
             }
             catch (Exception ex)
@@ -2037,6 +2089,7 @@ public sealed partial class MainWindow : Window
         CityBox.Text = aSet.City;
         BengaliVoiceToggle.IsOn = aSet.BengaliVoice;
         HaUrlBox.Text = aSet.HaUrl;
+        TelegramChatIdBox.Text = aSet.TelegramChatId;
         PermissionBox.SelectedIndex = aSet.PermissionLevel switch { "Safe" => 0, "Full" => 2, _ => 1 };
         FacebookPageIdBox.Text = aSet.FacebookPageId;
         InstagramUserIdBox.Text = aSet.InstagramUserId;
@@ -2091,7 +2144,9 @@ public sealed partial class MainWindow : Window
             CustomBaseUrlBox.Text = cleanUrl;
         }
         s.OllamaModel = OllamaModelBox.Text.Trim();
-        s.OllamaUrl = OllamaUrlBox.Text.Trim().TrimEnd('/');
+        s.OllamaUrl = NetGuard.SanitizeOllamaUrl(OllamaUrlBox.Text);
+        if (s.OllamaUrl != OllamaUrlBox.Text.Trim().TrimEnd('/'))
+            OllamaUrlBox.Text = s.OllamaUrl; // M3 loopback only, shown honestly
         s.Save(KeyBox.Password);
         KeyBox.Password = "";
         KeyState.Text = KeyStateText(s);
@@ -2146,13 +2201,17 @@ public sealed partial class MainWindow : Window
         var aSave = AssistantSettings.Load();
         aSave.City = CityBox.Text.Trim();
         aSave.BengaliVoice = BengaliVoiceToggle.IsOn;
-        aSave.HaUrl = HaUrlBox.Text.Trim();
+        var haCheck = NetGuard.ValidateHaUrl(HaUrlBox.Text);
+        aSave.HaUrl = HaUrlBox.Text.Trim().Length == 0 ? ""
+            : haCheck.ok ? haCheck.url : aSave.HaUrl; // invalid HA URL not saved
+        aSave.TelegramChatId = TelegramChatIdBox.Text.Trim();
         aSave.Save();
         bool pinTooShort = PhonePinBox.Password.Length is > 0 and < 8;
         if (PhonePinBox.Password.Length >= 8) aSave.SetPhonePin(PhonePinBox.Password);
         if (pinTooShort)
             PhoneState.Text = "Phone PIN 8+ character hote hobe, Sir. Old PIN unchanged.";
         aSave.SaveSecret("ha-token", HaTokenBox.Password);
+        aSave.SaveSecret("telegram-token", TelegramTokenBox.Password);
         aSave.SaveSecret("gmail-token", GmailTokenBox.Password);
         aSave.SaveSecret("spotify-token", SpotifyTokenBox.Password);
         aSave.SaveSecret("github-token", GithubTokenBox.Password);
@@ -2176,6 +2235,11 @@ public sealed partial class MainWindow : Window
         SysControlState.Text = SystemControl.StatusText();
         PhonePinBox.Password = HaTokenBox.Password = GmailTokenBox.Password =
             SpotifyTokenBox.Password = GithubTokenBox.Password = InstagramTokenBox.Password = "";
+        TelegramTokenBox.Password = "";
+        if (HaUrlBox.Text.Trim().Length > 0 && !haCheck.ok)
+            SettingsStatus.Text = "Saved, Sir. " + haCheck.note;
+        else if (haCheck.note.Length > 0)
+            SettingsStatus.Text = "Saved, Sir. " + haCheck.note;
         var v42Save = V42Settings.Load();
         v42Save.McpEnabled = McpToggle.IsOn;
         v42Save.McpConfigJson = McpConfigBox.Text.Trim().Length > 0

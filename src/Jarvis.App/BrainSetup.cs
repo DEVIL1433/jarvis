@@ -178,7 +178,9 @@ public static class BrainSetup
         var body = new StringContent(
             JsonSerializer.Serialize(new { model, stream = true }),
             Encoding.UTF8, "application/json");
-        using var req = new HttpRequestMessage(HttpMethod.Post, s.OllamaUrl + "/api/pull")
+        if (!NetGuard.IsLoopbackUrl(s.OllamaUrl))
+            throw new InvalidOperationException("Ollama URL must be loopback — model pull blocked.");
+        using var req = new HttpRequestMessage(HttpMethod.Post, s.OllamaUrl.TrimEnd('/') + "/api/pull")
             { Content = body };
         using var resp = await Http.SendAsync(req,
             HttpCompletionOption.ResponseHeadersRead, ct);

@@ -3,6 +3,26 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.8.0] - 2026-12-20
+
+### Security
+- Open-app: Start-Menu shortcuts are resolved to their real target/arguments and shown in the approval preview; LOLBins (powershell/cmd/mshta/rundll32/wscript/certutil/...), script/installer targets and suspicious arguments are blocked. The resolved exe is launched directly, never the .lnk.
+- Credential HTTP never follows redirects (AI providers, Gmail/social/broker clients, Home Assistant, Telegram), so Authorization headers cannot be replayed to a redirect target.
+- Ollama is loopback-only: non-loopback Ollama URLs are sanitized to `http://127.0.0.1:11434` and remote model pull is blocked.
+- Home Assistant URL validation: https anywhere, http only to private/LAN hosts with an unencrypted-token warning; userinfo/query/metadata hosts blocked.
+- PathGuard: alternate data streams and reserved names rejected; final reparse-point (junction/symlink) resolution must stay inside Desktop/Downloads/Documents; search skips reparse points. glTF external buffer/image URIs must stay inside the model folder.
+- Named pipe core: random pipe name per launch, current-user-only ACL, per-launch secret passed via environment — a local pipe squatter cannot drive the brain.
+- Type/click/dictation verify the foreground window before and during the action and abort if it changed; dictation saves and restores your clipboard text.
+- Backup skips reparse points and never follows links out of the data folder. Decode caps for PDF streams/text, image dimensions/pixels, GLB size/accessors/textures. Temp voice WAVs use GUID names and are deleted. Web-model names are escaped/capped inside the library folder. Paper-trade caps (qty/price/positions/watchlist, finite numbers only).
+
+### Added
+- Pilot: UI Automation element list for the foreground window (`pilot list`) and click-by-name (`pilot click <name>`) with approval every click, 10-step cap, unique-match rule, and credential/UAC/Jarvis windows blocked.
+- Telegram remote framework (owner-locked): bot token (DPAPI, Settings only) + owner chat ID in Settings; honest "not connected" until set. Polling answers only the owner (`/status`, `/help`) and supports Approve/Deny inline buttons; risky actions still need PC approval.
+- Meeting mode: `meeting start <title>`, `meeting note <text>`, `meeting stop` saves a local transcript with extractive summary, decisions and action items.
+- Coding session watcher: `coding watch <folder>` notifies on code-file changes (Desktop/Downloads/Documents, approval to start).
+- Camera vision: `camera` asks approval every time, shows a camera-on indicator/log, captures one photo in memory only, OCR/vision describe, no face recognition, photo never saved.
+- Memory galaxy hologram view (`memory galaxy`) and efficiency dashboard (`efficiency`: CPU/RAM/disk/battery/Jarvis memory/brain latency + tips, local only).
+
 ## [4.7.0] - 2026-12-20
 
 ### Security

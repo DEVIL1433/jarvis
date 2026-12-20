@@ -219,6 +219,9 @@
             <TextBlock x:Name="PhoneState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
             <TextBox x:Name="HaUrlBox" Header="Home Assistant URL (e.g. http://192.168.1.10:8123)"/>
             <PasswordBox x:Name="HaTokenBox" Header="Home Assistant token"/>
+            <TextBlock Text="✈ TELEGRAM v4.8 (owner-locked remote; risky kaj PC Approve lagbe)" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <PasswordBox x:Name="TelegramTokenBox" Header="Telegram bot token (from @BotFather, encrypted)"/>
+            <TextBox x:Name="TelegramChatIdBox" Header="Your Telegram chat ID (owner only)"/>
             <PasswordBox x:Name="GmailTokenBox" Header="Gmail OAuth token"/>
             <PasswordBox x:Name="SpotifyTokenBox" Header="Spotify token"/>
             <PasswordBox x:Name="GithubTokenBox" Header="GitHub token (optional, public repo works without)"/>

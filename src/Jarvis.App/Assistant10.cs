@@ -42,6 +42,7 @@ public sealed class AssistantSettings
     public int ImapPort { get; set; } = 993;
     public string ImapUser { get; set; } = "";
     public string BrokerName { get; set; } = "";
+    public string TelegramChatId { get; set; } = ""; // v4.8 owner chat; token = DPAPI telegram-token
     readonly string _dir;
     public AssistantSettings(string? dir = null) => _dir = dir ?? JarvisCore.DataDir;
     string JsonPath => Path.Combine(_dir, "assistant-settings.json");
@@ -202,7 +203,7 @@ public static class SmartBrain
 public sealed record CalendarEvent(string Title, DateTimeOffset When);
 public static class Briefing
 {
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(20) };
+    static readonly HttpClient Http = NetGuard.CredentialClient(20);
     public static List<CalendarEvent> ParseIcs(string text)
     {
         var list = new List<CalendarEvent>();
@@ -365,18 +366,24 @@ public static class PcControl
         if (hit.h == IntPtr.Zero) return false;
         ShowWindow(hit.h, 9); return SetForegroundWindow(hit.h);
     }
-    public static void TypeText(string text)
+    // M9: returns false if foreground changed mid-type (aborted).
+    public static bool TypeText(string text, IntPtr expectedHwnd = default)
     {
         int gen = EmergencyStop.Generation;
+        int i = 0;
         foreach (char c in text.Take(2000))
         {
-            if (EmergencyStop.IsStopped(gen)) return; // Ctrl+Shift+Esc / stop all
+            if (EmergencyStop.IsStopped(gen)) return false;
+            if (expectedHwnd != IntPtr.Zero && (i++ % 25 == 0) &&
+                !ForegroundGuard.StillForeground(expectedHwnd))
+                return false; // window changed: stop typing into wrong app
             var inputs = new[] {
                 new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE } } },
                 new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wScan = c, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP } } } };
             SendInput(2, inputs, Marshal.SizeOf<INPUT>());
             Thread.Sleep(8);
         }
+        return true;
     }
     public static void Click(int x, int y)
     {
@@ -425,9 +432,21 @@ public static class PcControl
     }
     public static bool Launch(string target)
     {
+        // M1 central gate: resolved .lnk target/args, LOLBins blocked.
+        var info = LnkGuard.Inspect(Path.GetFileNameWithoutExtension(target), target);
+        if (info.Blocked)
+        {
+            JarvisCore.Log("open-app blocked: " + info.Reason);
+            return false;
+        }
         try
         {
-            Process.Start(new ProcessStartInfo(target) { UseShellExecute = true });
+            // Launch resolved exe directly (not the .lnk) with its args.
+            var psi = new ProcessStartInfo(info.Target) { UseShellExecute = true };
+            if (info.Args.Length > 0) psi.Arguments = info.Args;
+            if (info.WorkDir.Length > 0 && Directory.Exists(info.WorkDir))
+                psi.WorkingDirectory = info.WorkDir;
+            Process.Start(psi);
             return true;
         }
         catch { return false; }
@@ -743,7 +762,7 @@ public static class PhoneControl
 
 public static class Connectors
 {
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(25) };
+    static readonly HttpClient Http = NetGuard.CredentialClient(25);
     public static string Status()
     {
         var s = AssistantSettings.Load();
@@ -825,13 +844,22 @@ public static class Connectors
 
 public static class SmartHome
 {
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    static readonly HttpClient Http = NetGuard.CredentialClient(15);
     static (string url, string token)? Config()
     {
         var s = AssistantSettings.Load();
         string? tok = s.LoadSecret("ha-token");
         if (string.IsNullOrWhiteSpace(s.HaUrl) || tok == null) return null;
-        return (s.HaUrl.TrimEnd('/'), tok);
+        var (ok, url, _) = NetGuard.ValidateHaUrl(s.HaUrl); // M3
+        if (!ok) return null;
+        return (url, tok);
+    }
+    public static string ConfigNote()
+    {
+        var s = AssistantSettings.Load();
+        if (string.IsNullOrWhiteSpace(s.HaUrl)) return "";
+        var (ok, _, note) = NetGuard.ValidateHaUrl(s.HaUrl);
+        return ok ? note : "Home Assistant URL blocked, Sir: " + note;
     }
     public static async Task<string> LightsAsync(CancellationToken ct = default)
     {
@@ -847,8 +875,9 @@ public static class SmartHome
                 .Where(e => (e.GetProperty("entity_id").GetString() ?? "").StartsWith("light."))
                 .Select(e => $"{e.GetProperty("entity_id").GetString()} = {e.GetProperty("state").GetString()}");
             var list = lights.ToList();
-            return list.Count == 0 ? "Home Assistant connected, but no lights found, Sir."
-                : "Lights: " + string.Join(", ", list) + ". Say 'light on <name>' / 'light off <name>' (Approve lagbe).";
+            string warn = ConfigNote();
+            return (warn.Length > 0 ? warn + "\n" : "") + (list.Count == 0 ? "Home Assistant connected, but no lights found, Sir."
+                : "Lights: " + string.Join(", ", list) + ". Say 'light on <name>' / 'light off <name>' (Approve lagbe).");
         }
         catch { return "Home Assistant check failed, Sir. URL/token thik ache? Same network e acho?"; }
     }
@@ -1095,21 +1124,28 @@ public static class Assistant10
         if (low.StartsWith("type ") && low.Length > 5)
         {
             string text = t[5..];
+            var fgType = ForegroundGuard.Capture(); // M9
             if (!await Approve(approver, "pc_type",
-                    $"Type this text into the focused app: \"{text[..Math.Min(80, text.Length)]}\"",
-                    "focused window"))
+                    $"Type into {ForegroundGuard.Describe(fgType)}:\n{text}",
+                    ForegroundGuard.Describe(fgType)))
                 return ("PC", "Denied, Sir. Type kori nai.");
-            await Task.Delay(600); // let user focus target app
-            PcControl.TypeText(text);
-            return ("PC", "Typed, Sir.");
+            await Task.Delay(600);
+            if (!ForegroundGuard.StillForeground(fgType.hwnd))
+                return ("PC", "Window changed, Sir. Type cancel — target app focus kore abar bolo.");
+            return ("PC", PcControl.TypeText(text, fgType.hwnd)
+                ? "Typed, Sir." : "Typing stopped, Sir (window changed / emergency stop).");
         }
         var clickM = Regex.Match(low, @"^click (\d{1,5})[ ,]+(\d{1,5})$");
         if (clickM.Success)
         {
             int x = int.Parse(clickM.Groups[1].Value), y = int.Parse(clickM.Groups[2].Value);
-            if (!await Approve(approver, "pc_click", $"Click mouse at screen {x},{y}",
+            var fgClick = ForegroundGuard.Capture(); // M9
+            if (!await Approve(approver, "pc_click",
+                    $"Click mouse at screen {x},{y} in {ForegroundGuard.Describe(fgClick)}",
                     $"{x},{y}"))
                 return ("PC", "Denied, Sir. Click kori nai.");
+            if (!ForegroundGuard.StillForeground(fgClick.hwnd))
+                return ("PC", "Window changed, Sir. Click cancel.");
             PcControl.Click(x, y);
             return ("PC", $"Clicked {x},{y}, Sir.");
         }
@@ -1133,8 +1169,10 @@ public static class Assistant10
             string name = t[9..].Trim();
             var app = PcControl.FindApp(name);
             if (app == null) return ("PC", $"'{name}' app pai nai, Sir. 'list apps' bolo.");
-            if (!await Approve(approver, "pc_open_app", $"Open installed app '{app.Value.name}'",
-                    app.Value.target))
+            var lnk = LnkGuard.Inspect(app.Value.name, app.Value.target); // M1
+            if (lnk.Blocked)
+                return ("PC", $"Blocked, Sir. {lnk.Preview}\n{lnk.Reason}.");
+            if (!await Approve(approver, "pc_open_app", lnk.Preview, lnk.Target))
                 return ("PC", "Denied, Sir. App khuli nai.");
             return ("PC", PcControl.Launch(app.Value.target)
                 ? $"Opening {app.Value.name}, Sir." : $"Open failed: {app.Value.name}, Sir.");

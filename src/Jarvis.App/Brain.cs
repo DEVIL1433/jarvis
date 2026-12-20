@@ -117,7 +117,7 @@ public sealed class BrainSettings
                 if (Get("GeminiModel") is string g && !s.Models.ContainsKey("gemini"))
                     s.SetModel("gemini", g);
                 if (Get("OllamaModel") is string o && !string.IsNullOrWhiteSpace(o)) s.OllamaModel = o.Trim();
-                if (Get("OllamaUrl") is string u && !string.IsNullOrWhiteSpace(u)) s.OllamaUrl = u.Trim().TrimEnd('/');
+                if (Get("OllamaUrl") is string u && !string.IsNullOrWhiteSpace(u)) s.OllamaUrl = NetGuard.SanitizeOllamaUrl(u); // M3 loopback only
             }
         }
         catch { /* corrupt settings -> defaults, key files untouched */ }
@@ -310,8 +310,10 @@ public sealed class OllamaProvider : IAIProvider
 {
     public string Name => "Ollama";
     readonly BrainSettings _s;
-    static readonly HttpClient Http = new();
+    static readonly HttpClient Http = NetGuard.CredentialClient(180);
     public OllamaProvider(BrainSettings s) => _s = s;
+    string Url => NetGuard.IsLoopbackUrl(_s.OllamaUrl) ? _s.OllamaUrl.TrimEnd('/')
+        : throw new InvalidOperationException("Ollama URL must be loopback (127.0.0.1/localhost) — remote Ollama blocked");
 
     public async Task<string> GenerateAsync(IReadOnlyList<ChatTurn> history, string question, CancellationToken ct)
     {
@@ -322,7 +324,7 @@ public sealed class OllamaProvider : IAIProvider
         bool hardO = Reasoning.NormalizeMode(V42Settings.Load(_s.Dir).ReasoningMode) == "Hard";
         var body = new { model = _s.OllamaModel, messages, stream = false,
             options = new { temperature = hardO ? 0.35 : 0.7, num_predict = hardO ? 900 : 512 } };
-        using var resp = await Http.PostAsync(_s.OllamaUrl + "/api/chat",
+        using var resp = await Http.PostAsync(Url + "/api/chat",
             new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"), ct);
         string json = await resp.Content.ReadAsStringAsync(ct);
         if (!resp.IsSuccessStatusCode)
@@ -345,7 +347,7 @@ public sealed class OllamaProvider : IAIProvider
         bool hardO = Reasoning.NormalizeMode(V42Settings.Load(_s.Dir).ReasoningMode) == "Hard";
         var body = new { model = _s.OllamaModel, messages, stream = true,
             options = new { temperature = hardO ? 0.35 : 0.7, num_predict = hardO ? 900 : 512 } };
-        using var req = new HttpRequestMessage(HttpMethod.Post, _s.OllamaUrl + "/api/chat")
+        using var req = new HttpRequestMessage(HttpMethod.Post, Url + "/api/chat")
         {
             Content = new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json")
         };
@@ -384,7 +386,7 @@ public sealed class OllamaProvider : IAIProvider
             // Short probe: a dead Ollama must fail fast, never hang the ask.
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
             timeout.CancelAfter(TimeSpan.FromSeconds(3));
-            using var resp = await Http.GetAsync(_s.OllamaUrl + "/api/tags", timeout.Token);
+            using var resp = await Http.GetAsync(Url + "/api/tags", timeout.Token);
             if (!resp.IsSuccessStatusCode) return (false, $"HTTP {(int)resp.StatusCode}");
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(timeout.Token));
             var names = new List<string>();

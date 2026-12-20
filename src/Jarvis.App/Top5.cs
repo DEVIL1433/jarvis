@@ -158,8 +158,11 @@ public static class FileIngest
     {
         var sb = new StringBuilder();
         string latin = Encoding.Latin1.GetString(pdf);
+        int streamCount = 0;
         foreach (Match m in Regex.Matches(latin, @"stream\r?\n", RegexOptions.None))
         {
+            if (++streamCount > DecodeCaps.MaxPdfStreams) break;
+            if (sb.Length > DecodeCaps.MaxPdfTextChars) break;
             int start = m.Index + m.Length;
             int end = latin.IndexOf("endstream", start, StringComparison.Ordinal);
             if (end < 0) continue;
@@ -172,7 +175,10 @@ public static class FileIngest
                 using var ms = new MemoryStream(chunk);
                 using var zs = new ZLibStream(ms, CompressionMode.Decompress);
                 using var outMs = new MemoryStream();
-                zs.CopyTo(outMs);
+                // Zip-bomb cap: decompressed stream bounded.
+                if (DecodeCaps.CopyCapped(zs, outMs,
+                        DecodeCaps.MaxPdfStreamBytes) > DecodeCaps.MaxPdfStreamBytes)
+                    continue;
                 content = Encoding.Latin1.GetString(outMs.ToArray());
             }
             catch { content = Encoding.Latin1.GetString(chunk); }
@@ -215,9 +221,22 @@ public static class FileIngest
         }
         stream.Seek(0);
         var decoder = await Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream);
+        if (!DecodeCaps.ImageOk(decoder.PixelWidth, decoder.PixelHeight))
+            return null; // decode bomb guard
+        var transform = new Windows.Graphics.Imaging.BitmapTransform();
+        uint maxSide = Math.Max(decoder.PixelWidth, decoder.PixelHeight);
+        if (maxSide > 2048)
+        {
+            double k = 2048.0 / maxSide;
+            transform.ScaledWidth = Math.Max(1u, (uint)(decoder.PixelWidth * k));
+            transform.ScaledHeight = Math.Max(1u, (uint)(decoder.PixelHeight * k));
+        }
         return await decoder.GetSoftwareBitmapAsync(
             Windows.Graphics.Imaging.BitmapPixelFormat.Bgra8,
-            Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied);
+            Windows.Graphics.Imaging.BitmapAlphaMode.Premultiplied,
+            transform,
+            Windows.Graphics.Imaging.ExifOrientationMode.RespectExifOrientation,
+            Windows.Graphics.Imaging.ColorManagementMode.DoNotColorManage);
     }
     public static async Task<string> OcrBitmapAsync(Windows.Graphics.Imaging.SoftwareBitmap bmp)
     {

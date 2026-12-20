@@ -923,10 +923,12 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "4.7.0.0" &&
-                    AppInfo.AboutText().Contains("4.7.0.0"));
+                Check("prod-version-about", AppInfo.Version == "4.8.0.0" &&
+                    AppInfo.AboutText().Contains("4.8.0.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
+                var v48fails = V48.SelfTest();
+                Check("v48-security-features", v48fails.Count == 0, string.Join(",", v48fails));
                 string icoPath = Path.Combine(AppContext.BaseDirectory, "Assets", "jarvis.ico");
                 byte[] icoHead = File.Exists(icoPath) ? File.ReadAllBytes(icoPath) : Array.Empty<byte>();
                 int icoCount = icoHead.Length > 6 ? icoHead[4] | (icoHead[5] << 8) : 0;

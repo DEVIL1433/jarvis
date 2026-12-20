@@ -272,11 +272,17 @@ public sealed class PathGuard
 
     public bool IsAllowed(string fullPath)
     {
-        string p;
-        try { p = Path.GetFullPath(fullPath); } catch { return false; }
+        // M4: ADS/reserved rejected; final reparse-resolved path must
+        // still be inside a (reparse-resolved) root — a junction inside
+        // Documents pointing at C:\\Windows no longer passes.
+        if (PathSafety.HasAdsOrReserved(fullPath)) return false;
+        string? p = PathSafety.FinalPath(fullPath);
+        if (p == null || PathSafety.HasAdsOrReserved(p)) return false;
         foreach (var root in Roots.Values)
         {
-            string r = Path.GetFullPath(root).TrimEnd('\\') + "\\";
+            string? fr = PathSafety.FinalPath(root);
+            if (fr == null) continue;
+            string r = fr.TrimEnd('\\') + "\\";
             if (p.StartsWith(r, StringComparison.OrdinalIgnoreCase)) return true;
         }
         return false;
@@ -306,12 +312,13 @@ public sealed class PathGuard
                 else candidate = Path.Combine(Roots["documents"], input);
             }
         }
-        if (candidate == null) return null;
+        if (candidate == null || PathSafety.HasAdsOrReserved(candidate)) return null;
         string full;
         try { full = Path.GetFullPath(candidate); } catch { return null; }
         if (!IsAllowed(full)) return null;
         if (mustExist && !File.Exists(full) && !Directory.Exists(full)) return null;
-        return full;
+        // Return final resolved path so callers never act through a link.
+        return PathSafety.FinalPath(full) ?? full;
     }
 
     public List<string> Search(string namePart, bool exact = false, int max = 20)
@@ -325,10 +332,11 @@ public sealed class PathGuard
                 var opts = new EnumerationOptions
                 {
                     RecurseSubdirectories = true, MaxRecursionDepth = 4,
-                    IgnoreInaccessible = true, AttributesToSkip = FileAttributes.Hidden | FileAttributes.System
+                    IgnoreInaccessible = true, AttributesToSkip = FileAttributes.Hidden | FileAttributes.System | FileAttributes.ReparsePoint
                 };
                 foreach (var f in Directory.EnumerateFiles(root, "*", opts))
                 {
+                    if (PathSafety.IsReparse(f) || !IsAllowed(f)) continue; // M4
                     string name = Path.GetFileName(f);
                     bool match = exact
                         ? name.Equals(namePart, StringComparison.OrdinalIgnoreCase)

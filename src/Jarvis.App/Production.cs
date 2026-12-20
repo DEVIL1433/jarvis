@@ -16,8 +16,8 @@ namespace Jarvis.App;
 
 public static class AppInfo
 {
-    public const string Version = "4.7.0.0";
-    public const string VersionShort = "4.7.0";
+    public const string Version = "4.8.0.0";
+    public const string VersionShort = "4.8.0";
     public static string AboutText() =>
         $"Jarvis New v{Version}, Sir. Native Windows hologram assistant: " +
         "AI brain (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) " +
@@ -314,17 +314,39 @@ public static class BackupService
             {
                 if (IsForbiddenName(Path.GetFileName(fullPath))) return;
                 if (!File.Exists(fullPath)) return;
+                if (PathSafety.IsReparse(fullPath)) return; // skip links
+                // Final target must stay inside data dir.
+                string? fin = PathSafety.FinalPath(fullPath);
+                string? finData = PathSafety.FinalPath(data);
+                if (fin == null || finData == null ||
+                    !fin.StartsWith(finData.TrimEnd('\\') + "\\",
+                        StringComparison.OrdinalIgnoreCase)) return;
                 zip.CreateEntryFromFile(fullPath, entry.Replace('\\', '/'),
                     CompressionLevel.Optimal);
                 included.Add(entry);
             }
             void AddFolder(string folder, string entryPrefix)
             {
-                if (!Directory.Exists(folder)) return;
-                foreach (string f in Directory.GetFiles(folder, "*", SearchOption.AllDirectories))
+                if (!Directory.Exists(folder) || PathSafety.IsReparse(folder)) return;
+                // Manual walk: reparse dirs are never descended into.
+                var stack = new Stack<string>(); stack.Push(folder);
+                while (stack.Count > 0)
                 {
-                    string rel = Path.GetRelativePath(folder, f);
-                    AddFile(f, entryPrefix + "/" + rel.Replace('\\', '/'));
+                    string dir = stack.Pop();
+                    string[] files, dirs;
+                    try
+                    {
+                        files = Directory.GetFiles(dir);
+                        dirs = Directory.GetDirectories(dir);
+                    }
+                    catch { continue; }
+                    foreach (string d in dirs)
+                        if (!PathSafety.IsReparse(d)) stack.Push(d);
+                    foreach (string f in files)
+                    {
+                        string rel = Path.GetRelativePath(folder, f);
+                        AddFile(f, entryPrefix + "/" + rel.Replace('\\', '/'));
+                    }
                 }
             }
 
@@ -339,6 +361,7 @@ public static class BackupService
             string modelsDir = Path.Combine(data, "models");
             if (Directory.Exists(modelsDir))
                 foreach (string f in Directory.GetFiles(modelsDir))
+                    if (!PathSafety.IsReparse(f))
                     modelLines.Add($"{Path.GetFileName(f)}\t{new FileInfo(f).Length} bytes");
             var listEntry = zip.CreateEntry("models-list.txt");
             using (var w = new StreamWriter(listEntry.Open()))

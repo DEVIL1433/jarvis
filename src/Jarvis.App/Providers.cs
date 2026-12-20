@@ -363,7 +363,8 @@ public sealed class AnthropicProvider : IAIProvider
 
 public static class SharedHttp
 {
-    public static readonly HttpClient Instance = new();
+    // M3: credential-bearing traffic never follows redirects.
+    public static readonly HttpClient Instance = NetGuard.CredentialClient(120);
 }
 
 // Factory: selected provider -> concrete IAIProvider.

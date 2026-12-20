@@ -2218,11 +2218,15 @@ public static class GltfLoader
         Task.Run(() => LoadCached(path), ct);
     public static Mesh Load(string path)
     {
+        if (new FileInfo(path).Length > DecodeCaps.MaxGlbBytes)
+            throw new InvalidDataException("model file too large");
         byte[] data = File.ReadAllBytes(path);
         string json; byte[]? bin = null;
         if (data.Length > 12 && Encoding.ASCII.GetString(data, 0, 4) == "glTF")
         {
             int jsonLen = BitConverter.ToInt32(data, 12);
+            if (jsonLen <= 0 || 20L + jsonLen > data.Length)
+                throw new InvalidDataException("bad GLB json chunk");
             json = Encoding.UTF8.GetString(data, 20, jsonLen);
             int off = 20 + jsonLen;
             if (off + 8 <= data.Length)
@@ -2243,9 +2247,17 @@ public static class GltfLoader
             {
                 string u = uri.GetString() ?? "";
                 if (u.StartsWith("data:"))
+                {
+                    if (u.Length > 90_000_000)
+                        throw new InvalidDataException("embedded buffer too large");
                     return Convert.FromBase64String(u[(u.IndexOf(',') + 1)..]);
-                string ext = Path.Combine(Path.GetDirectoryName(path) ?? "", Uri.UnescapeDataString(u));
-                if (!File.Exists(ext)) throw new InvalidDataException("missing buffer " + u);
+                }
+                // M4: external buffer must stay inside model folder.
+                string? ext = PathSafety.SafeExternalUri(path, u);
+                if (ext == null || !File.Exists(ext))
+                    throw new InvalidDataException("external buffer blocked/missing");
+                if (new FileInfo(ext).Length > DecodeCaps.MaxGlbBytes)
+                    throw new InvalidDataException("external buffer too large");
                 return File.ReadAllBytes(ext);
             }
             return bin ?? throw new InvalidDataException("GLB binary chunk missing");
@@ -2282,6 +2294,8 @@ public static class GltfLoader
         {
             var (buf, off, stride) = View(accessorIdx, out var acc);
             int count = acc.GetProperty("count").GetInt32();
+            if (count < 0 || count > DecodeCaps.MaxAccessorCount)
+                throw new InvalidDataException("accessor too large");
             if (stride == 0) stride = 12;
             var arr = new Vector3[count];
             for (int i = 0; i < count; i++)
@@ -2296,6 +2310,8 @@ public static class GltfLoader
         {
             var (buf, off, stride) = View(accessorIdx, out var acc);
             int count = acc.GetProperty("count").GetInt32();
+            if (count < 0 || count > DecodeCaps.MaxAccessorCount)
+                throw new InvalidDataException("accessor too large");
             if (stride == 0) stride = 8;
             var arr = new Vector2[count];
             for (int i = 0; i < count; i++)
@@ -2310,6 +2326,8 @@ public static class GltfLoader
         {
             var (buf, off, _) = View(accessorIdx, out var acc);
             int count = acc.GetProperty("count").GetInt32();
+            if (count < 0 || count > DecodeCaps.MaxAccessorCount * 3)
+                throw new InvalidDataException("index accessor too large");
             int type = acc.GetProperty("componentType").GetInt32();
             var arr = new int[count];
             for (int i = 0; i < count; i++)
@@ -2326,6 +2344,8 @@ public static class GltfLoader
         {
             var (buf, off, stride) = View(accessorIdx, out var acc);
             int count = acc.GetProperty("count").GetInt32();
+            if (count < 0 || count > DecodeCaps.MaxAccessorCount)
+                throw new InvalidDataException("accessor too large");
             int type = acc.GetProperty("componentType").GetInt32();
             bool norm = acc.TryGetProperty("normalized", out var ne) && ne.GetBoolean();
             int elem = type switch { 5126 => 4, 5123 or 5122 => 2, _ => 1 };
@@ -2384,15 +2404,21 @@ public static class GltfLoader
                 {
                     string u = uriEl.GetString() ?? "";
                     if (u.StartsWith("data:"))
-                        bytes = Convert.FromBase64String(u[(u.IndexOf(',') + 1)..]);
+                    {
+                        if (u.Length <= 32_000_000)
+                            bytes = Convert.FromBase64String(u[(u.IndexOf(',') + 1)..]);
+                    }
                     else
                     {
-                        string ext = Path.Combine(Path.GetDirectoryName(path) ?? "",
-                            Uri.UnescapeDataString(u));
-                        if (File.Exists(ext)) bytes = File.ReadAllBytes(ext);
+                        string? ext = PathSafety.SafeExternalUri(path, u);
+                        if (ext != null && File.Exists(ext) &&
+                            new FileInfo(ext).Length < 24 * 1024 * 1024)
+                            bytes = File.ReadAllBytes(ext);
                     }
                 }
-                if (bytes != null && bytes.Length < 24 * 1024 * 1024)
+                if (bytes != null && bytes.Length < 24 * 1024 * 1024 &&
+                    SixLabors.ImageSharp.Image.Identify(bytes) is { } info &&
+                    DecodeCaps.ImageOk(info.Width, info.Height))
                 {
                     using var image = SixLabors.ImageSharp.Image
                         .Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(bytes);

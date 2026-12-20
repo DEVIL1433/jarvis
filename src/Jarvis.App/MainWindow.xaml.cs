@@ -553,6 +553,19 @@ public sealed partial class MainWindow : Window
         { OnClearChat(this, new RoutedEventArgs()); return; }
         if (lowTrim is "export chat" or "export chats")
         { OnExportChat(this, new RoutedEventArgs()); return; }
+        // v5.1.1 chat/history local priority before brain/tool/web
+        if (ChatPanelPolicy.IsToggleCommand(q) ||
+            ChatPanelPolicy.ParseCommand(q) is not null)
+        {
+            bool wantChat = ChatPanelPolicy.IsToggleCommand(q)
+                ? !_chatOpen : ChatPanelPolicy.ParseCommand(q)!.Value;
+            SetChatOpen(wantChat);
+            string chatReply = wantChat ? "Chat history open, Sir."
+                                        : "Chat history hidden, Sir.";
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", chatReply);
+            SetReply("[Local] " + chatReply, chatReply);
+            _state = JarvisState.Speaking; SpeakReply(chatReply); return;
+        }
         bool sensitiveQ = ChatPanelPolicy.IsSensitiveText(originalQ);
         if (!sensitiveQ) AppendChat("user", originalQ);
         if (!sensitiveQ) new SelfLearningStore().Observe(originalQ);
@@ -773,7 +786,8 @@ public sealed partial class MainWindow : Window
             else
             {
                 var result = await Tools.ExecuteAsync(intent.tool, intent.args, "local-intent");
-                toolReply = result.Text;
+                toolReply = result.Ok ? result.Text
+                    : ChatPanelPolicy.FriendlyToolFailure(q);
             }
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", toolReply);
             SetReply("[Tool] " + toolReply, toolReply);
@@ -821,7 +835,9 @@ public sealed partial class MainWindow : Window
             Router.SuggestionAllowed(q, suggestion.tool, suggestion.args, out string blockReason))
         {
             var result = await Tools.ExecuteAsync(suggestion.tool, suggestion.args, "brain-suggestion");
-            reply = ToolSuggestion.Sanitize(result.Text, "Done, Sir.");
+            reply = result.Ok
+                ? ToolSuggestion.Sanitize(result.Text, "Done, Sir.")
+                : ChatPanelPolicy.FriendlyToolFailure(q);
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
             SetReply($"[Tool via {brain}] {reply}", reply);
         }

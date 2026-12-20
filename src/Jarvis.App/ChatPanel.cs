@@ -20,16 +20,43 @@ public static class ChatPanelPolicy
 {
     // Command text -> true=show, false=hide, null=not a chat command.
     // "chat" alone toggles (handled by caller via IsToggleCommand).
-    public static bool? ParseCommand(string t) => Fuzzy.Fix(t) switch
+    // v5.1.1: chat/history intents are LOCAL, before brain/tool.
+    // "open chat history" must never reach Ollama as a folder tool.
+    public static string Normalize(string t)
     {
-        "show chat" or "open chat" or "chat panel" or "show chats" or
-        "open chats" or "chat on" => true,
-        "hide chat" or "close chat" or "hide chats" or "close chats" or
-        "chat off" => false,
-        _ => null,
-    };
+        string n = Fuzzy.Fix(t ?? "").ToLowerInvariant().Trim()
+            .TrimEnd('.', '!', '?').Trim();
+        n = Regex.Replace(n, @"^(jarvis[,\s]+|please\s+|pls\s+)+", "");
+        n = Regex.Replace(n, @"\b(the|my|me|to|for)\b", " ");
+        n = Regex.Replace(n, @"\s+", " ").Trim();
+        // roman Bengali / broken grammar verbs
+        n = Regex.Replace(n, @"\b(kholo|dekhao|show koro|open koro)\b", "open");
+        n = Regex.Replace(n, @"\b(bondho|bondho koro|hide koro|close koro)\b", "close");
+        return Regex.Replace(n, @"\s+", " ").Trim();
+    }
+    public static bool? ParseCommand(string t)
+    {
+        string n = Normalize(t);
+        var w = n.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        bool chatWord = w.Any(x => x is "chat" or "chats" or "history" or
+            "histry" or "histori" or "conversation" or "conversations");
+        if (!chatWord) return null;
+        bool open = w.Any(x => x is "open" or "show" or "on" or "dekhao" or "kholo");
+        bool close = w.Any(x => x is "close" or "hide" or "off" or "bondho");
+        if (open && !close) return true;
+        if (close && !open) return false;
+        if (n is "chat history" or "chat panel" or "chat section" or
+            "history" or "conversation history") return true;
+        return null;
+    }
     public static bool IsToggleCommand(string t) =>
-        Fuzzy.Fix(t) is "chat" or "toggle chat" or "toggle chat panel";
+        Normalize(t) is "chat" or "toggle chat" or "toggle chat panel" or
+            "toggle chat history";
+    // Never show raw "Tool failed: ..." to the user.
+    public static string FriendlyToolFailure(string q) =>
+        ParseCommand(q) is bool want
+            ? (want ? "Chat history open, Sir." : "Chat history hidden, Sir.")
+            : "Sir, oi kaj ta ekhon holo na. Onno vabe bolo, ami abar try kori.";
 
     // Sensitive = must never appear as a bubble / in export.
     public static bool IsSensitiveText(string? text)

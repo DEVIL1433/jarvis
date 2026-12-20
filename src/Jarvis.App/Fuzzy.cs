@@ -19,6 +19,8 @@ public static class Fuzzy
     {
         "settings", "open settings", "chat", "show chat", "hide chat",
         "open chat", "close chat", "export chat", "clear chat",
+        "open chat history", "show chat history", "close chat history",
+        "hide chat history", "chat history",
         "security status", "security check", "system status", "disk space",
         "volume up", "volume down", "volume mute", "volume unmute",
         "brightness up", "brightness down", "mute", "unmute",
@@ -72,7 +74,8 @@ public static class Fuzzy
     // Known misspellings / singulars / voice mishears -> canonical word.
     static readonly Dictionary<string, string> WordAliases = new()
     {
-        ["setting"] = "settings", ["setings"] = "settings",
+        ["histry"] = "history", ["histori"] = "history",
+        ["chatt"] = "chat", ["setting"] = "settings", ["setings"] = "settings",
         ["settngs"] = "settings", ["seting"] = "settings",
         ["securty"] = "security", ["securety"] = "security",
         ["volum"] = "volume", ["volme"] = "volume", ["vol"] = "volume",

@@ -3,6 +3,11 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.1.1] - 2026-12-20
+
+### Fixed
+- Chat history commands are local first: `open chat history` / `show chat history` / `close chat history` (plus fuzzy and roman-Bengali variants like `chat history kholo`) open/hide the glass chat panel directly and never reach the brain/tool layer. Tool failures no longer show raw `Tool failed: ...` text; Jarvis replies with a direct friendly fallback.
+
 ## [5.1.0] - 2026-12-20
 
 ### Added

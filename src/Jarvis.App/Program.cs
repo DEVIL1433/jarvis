@@ -923,8 +923,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.1.0.0" &&
-                    AppInfo.AboutText().Contains("5.1.0.0"));
+                Check("prod-version-about", AppInfo.Version == "5.1.1.0" &&
+                    AppInfo.AboutText().Contains("5.1.1.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -1037,7 +1037,13 @@ public static class Program
                         ChatPanelPolicy.IsToggleCommand("chat") &&
                         ChatPanelPolicy.ParseCommand("show chat") == true &&
                         ChatPanelPolicy.ParseCommand("hide chat") == false &&
-                        ChatPanelPolicy.ParseCommand("hello") == null);
+                        ChatPanelPolicy.ParseCommand("hello") == null &&
+                        ChatPanelPolicy.ParseCommand("open chat history") == true &&
+                        ChatPanelPolicy.ParseCommand("show chat history") == true &&
+                        ChatPanelPolicy.ParseCommand("close chat history") == false &&
+                        ChatPanelPolicy.ParseCommand("chat history kholo") == true &&
+                        ChatPanelPolicy.ParseCommand("open histry") == true &&
+                        !ChatPanelPolicy.FriendlyToolFailure("open chat history").Contains("Tool failed"));
                 Check("chat-glass-alpha", ChatGlass.PanelAlphaMax <= 0x73 && ChatGlass.BubbleAlphaMax <= 0x80);
                 Check("overlay-glass-alpha", OverlayGlass.CardAlphaMax <= 0x73 && OverlayGlass.DimAlphaMax <= 0x40 && OverlayGlass.BlueAccentIsBlue);
                 // v2.6 understanding routing (his exact bug question first)

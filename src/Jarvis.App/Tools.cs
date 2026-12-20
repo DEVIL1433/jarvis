@@ -674,7 +674,7 @@ public sealed class ToolExecutor
         catch (Exception ex)
         {
             _store.Audit(toolId, summary, def.Level, approved, "error: " + ex.Message);
-            return new ToolResult(false, "Tool failed, Sir: " + ex.Message, def.Level, approved);
+            return new ToolResult(false, "Sir, oi kaj ta ekhon holo na. Onno vabe bolo, ami abar try kori.", def.Level, approved);
         }
     }
 }

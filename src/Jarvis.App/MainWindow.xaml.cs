@@ -204,6 +204,8 @@ public sealed partial class MainWindow : Window
                 return "PC te approval pai nai, Sir. Phone theke eta hobe na.";
             if (PriceIntent.Parse(text) is { } phonePrice)
                 return await PriceAnswer.AnswerAsync(phonePrice);
+            if (await BrainV51.TryHandleAsync(text, AskApprovalAsync) is { } b51p)
+                return b51p.reply;
             if (await BrainV5.TryHandleAsync(text, AskApprovalAsync) is { } b5p)
                 return b5p.reply;
             if (await Training.TryHandleAsync(text, AskApprovalAsync) is { } trp)
@@ -233,6 +235,8 @@ public sealed partial class MainWindow : Window
         // Dead-brain fix: start Ollama hidden in background if installed
         // (no-op if absent/remote); offline+web fallback cover the rest.
         OllamaLauncher.WarmUp(BrainSettings.Load());
+        // v5.1: auto daily benchmark once per day (silent, background).
+        _ = Task.Run(() => { try { BrainV51.MaybeAutoBenchmark(); } catch { } });
         if (_prod.SafeMode)
             ReplyText.Text = "[Local] Safe mode ON, Sir. Wake word off, low quality. " +
                              "Say 'safe mode off' to return to normal.";
@@ -604,6 +608,15 @@ public sealed partial class MainWindow : Window
             SetReply($"[{sc.tag}] " + sc.reply.Split('\n')[0], sc.reply);
             _state = JarvisState.Speaking;
             SpeakReply(sc.reply.Length > 220 ? sc.reply[..220] : sc.reply);
+            return;
+        }
+        // v5.1 brain maturity (health/regression/errors/router/gate)
+        if (await BrainV51.TryHandleAsync(q, AskApprovalAsync) is { } b51)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", b51.reply);
+            SetReply($"[{b51.tag}] " + b51.reply.Split('\n')[0], b51.reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(b51.reply.Length > 220 ? b51.reply[..220] : b51.reply);
             return;
         }
         // v5.0 brain upgrade (learning loop/feedback/trace/planner/router)

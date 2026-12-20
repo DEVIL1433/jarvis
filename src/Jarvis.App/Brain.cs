@@ -1012,6 +1012,8 @@ public sealed class BrainRouter
         if (learnHint.Length > 0) providerQuestion = learnHint + "\n" + providerQuestion;
         string v5Hint = BrainV5.ContextHint(_s.Dir);
         if (v5Hint.Length > 0) providerQuestion = v5Hint + "\n" + providerQuestion;
+        // v5.1 smart router decision recorded for learning/stats.
+        try { BrainV51.RouterDecision(question, _s.Dir, _s.HasKey); } catch { }
         providerQuestion = Reasoning.WrapQuestion(providerQuestion, v42, plan);
         OllamaEnsureResult? ensure = null;
         var order = new List<string>();
@@ -1050,6 +1052,15 @@ public sealed class BrainRouter
                         catch { /* keep draft */ }
                     }
                     answer = Reasoning.Finish(question, answer, _cloud.Name, v42, plan, verified);
+                    // v5.1 quality gate: block tool-JSON/URL/refusal/low
+                    // answers, fall through to next provider/web fallback.
+                    if (!answer.TrimStart().StartsWith("{\"tool\"") &&
+                        !BrainV51.GateAllows(question, answer, _s.Dir))
+                    {
+                        BrainV5.Record(question, answer, _cloud.Name, 0, _s.Dir);
+                        JarvisCore.Log("brain51 gate blocked cloud answer");
+                        continue;
+                    }
                     if (onChunk != null && hard && v42.SelfCheck)
                         foreach (string chunk in BrainSpeed.Chunks(answer)) onChunk(chunk);
                     if (history.Count == 0 && v42.AnswerCache)
@@ -1094,6 +1105,13 @@ public sealed class BrainRouter
                         catch { /* keep draft */ }
                     }
                     answer = Reasoning.Finish(question, answer, "Ollama", v42, plan, verified);
+                    if (!answer.TrimStart().StartsWith("{\"tool\"") &&
+                        !BrainV51.GateAllows(question, answer, _s.Dir))
+                    {
+                        BrainV5.Record(question, answer, "Ollama", 0, _s.Dir);
+                        JarvisCore.Log("brain51 gate blocked ollama answer");
+                        continue;
+                    }
                     if (onChunk != null && hard && v42.SelfCheck)
                         foreach (string chunk in BrainSpeed.Chunks(answer)) onChunk(chunk);
                     if (history.Count == 0 && v42.AnswerCache)

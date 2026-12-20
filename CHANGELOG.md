@@ -3,6 +3,11 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.1.0] - 2026-12-20
+
+### Added
+- Brain maturity: auto daily benchmark (runs once per day in the background, score history kept), error notebook with fix suggestions (`error notebook`) built from bad-feedback and low-eval answers, memory clean/conflict report (`memory clean`, duplicate delete approval-gated), stronger feedback learning with reason capture (`bad answer because ...` / `good answer because ...`), smart model router decision (`router decision <question>` — price=real quote, math=local solver, known topic=offline, simple=local, complex=cloud, feedback/eval weighted), answer quality gate (blocks tool-JSON/URL-only/refusal/secret/low-eval answers and falls back instead of showing them), 100-case regression pack (`brain regression` — offline Q&A, math, price intent, fuzzy understanding, quality gate, router, vector memory), and a brain health score (`brain health`, `v5.1` status).
+
 ## [5.0.0] - 2026-12-20
 
 ### Added

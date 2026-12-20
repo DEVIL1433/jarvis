@@ -204,6 +204,8 @@ public sealed partial class MainWindow : Window
                 return "PC te approval pai nai, Sir. Phone theke eta hobe na.";
             if (PriceIntent.Parse(text) is { } phonePrice)
                 return await PriceAnswer.AnswerAsync(phonePrice);
+            if (await Training.TryHandleAsync(text, AskApprovalAsync) is { } trp)
+                return trp.reply;
             if (await V48.TryHandleAsync(text, AskApprovalAsync) is { } v48p)
                 return v48p.reply;
             if (await V47.TryHandleAsync(text, AskApprovalAsync) is { } v47p)
@@ -619,6 +621,15 @@ public sealed partial class MainWindow : Window
             SetReply($"[{a9.tag}] " + a9.reply.Split('\n')[0], a9.reply);
             _state = JarvisState.Speaking;
             SpeakReply(a9.reply.Length > 220 ? a9.reply[..220] : a9.reply);
+            return;
+        }
+        // v4.9 training system
+        if (await Training.TryHandleAsync(q, AskApprovalAsync) is { } tr)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", tr.reply);
+            SetReply($"[{tr.tag}] " + tr.reply.Split('\n')[0], tr.reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(tr.reply.Length > 220 ? tr.reply[..220] : tr.reply);
             return;
         }
         // v4.8 security + P1 features

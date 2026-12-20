@@ -175,7 +175,7 @@ public static class Fuzzy
         // common question / topic words (every-word correction)
         "gravity", "phishing", "malware", "ransomware", "encryption",
         "computer", "internet", "today", "tomorrow", "call", "price",
-        "hacking", "linux", "windows", "python", "learn", "question",
+        "hacking", "training", "trading", "coding", "networking", "flashcards", "dataset", "mistake", "notebook", "teach", "daily", "practice", "custom", "linux", "windows", "python", "learn", "question",
         "answer", "meaning", "difference", "example", "simple",
         "english", "bengali", "hindi", "music", "video", "photo",
         "file", "folder", "download", "upload", "install", "error",

@@ -3,6 +3,14 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [4.9.0] - 2026-12-20
+
+### Added
+- Training system: `train hacking` (defensive/lab only), `train trading` (paper only), `train coding`, `train networking`, `train custom <topic>` with built-in lessons, quizzes, flashcards, XP/level/streak, daily practice, mistake notebook and teach-back scoring.
+- Knowledge packs: `add training file <path>` indexes PDF/txt/md/code from Desktop/Downloads/Documents into a local RAG index (secret-scrubbed, never uploaded); `training search <word>` answers from your packs.
+- Dataset export: `export training dataset` writes secret-scrubbed JSONL Q&A (lessons/quizzes/cards/packs/mistakes/recent chats) for a future fine-tune, approval-gated.
+- Ollama persona models: `create jarvis-hacking model` / `create jarvis-trading model` writes a Modelfile (base llama3.2:3b + persona + knowledge summary) and creates the local model, approval-gated. Honest: persona wrap, not fine-tune.
+
 ## [4.8.0] - 2026-12-20
 
 ### Security

@@ -92,6 +92,38 @@ public sealed class VoiceService
     public bool IsWakeListening => _mic != null && _wakeMode;
     public bool IsSpeaking => _out != null;
 
+    // v5.2 lip-sync: RMS amplitude envelope of the reply wav
+    // (50 ms windows), sampled against playback elapsed time so
+    // the avatar mouth follows the real Piper voice.
+    float[] _ampEnvelope = Array.Empty<float>();
+    DateTime _ampStart = DateTime.MinValue;
+    public float CurrentAmplitude
+    {
+        get
+        {
+            if (_out == null || _ampEnvelope.Length == 0) return 0f;
+            int idx = (int)((DateTime.Now - _ampStart).TotalMilliseconds / 50);
+            return idx >= 0 && idx < _ampEnvelope.Length
+                ? _ampEnvelope[idx] : 0f;
+        }
+    }
+    public static float[] AmplitudeEnvelope(float[] samples16k)
+    {
+        const int win = 800; // 50 ms at 16 kHz
+        var env = new float[Math.Max(1, samples16k.Length / win)];
+        for (int i = 0; i < env.Length; i++)
+        {
+            double sum = 0;
+            for (int j = 0; j < win; j++)
+            {
+                float v = samples16k[i * win + j];
+                sum += v * v;
+            }
+            env[i] = Math.Clamp((float)Math.Sqrt(sum / win) * 3.2f, 0f, 1f);
+        }
+        return env;
+    }
+
     // ---- Mic capture (push-to-talk / toggle) ----
     public void StartListening(bool wakeMode = false)
     {
@@ -346,6 +378,8 @@ public sealed class VoiceService
             catch { try { File.Delete(wav); } catch { } _replyWav = null; throw; }
         }
         ct.ThrowIfCancellationRequested();
+        try { _ampEnvelope = AmplitudeEnvelope(ReadWavTo16kMono(wav)); }
+        catch { _ampEnvelope = Array.Empty<float>(); }
         _reader = new WaveFileReader(wav);
         _out = new WaveOutEvent();
         _out.Init(_reader);
@@ -354,11 +388,13 @@ public sealed class VoiceService
             StopSpeaking();
             PlaybackFinished?.Invoke();
         };
+        _ampStart = DateTime.Now;
         _out.Play();
     }
 
     public void StopSpeaking()
     {
+        _ampEnvelope = Array.Empty<float>();
         try { _piper?.Kill(); } catch { }
         _piper = null;
         var outDev = _out; _out = null;

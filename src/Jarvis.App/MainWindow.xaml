@@ -198,6 +198,10 @@
             <ToggleSwitch x:Name="AutoRotateToggle" Header="Auto-rotate hologram object"/>
             <ToggleSwitch x:Name="RealisticModeToggle" Header="Realistic mode default (off = hologram mode)"/>
             <ToggleSwitch x:Name="WebModelsToggle" Header="Web models — unknown object: search web, download free model, add to library"/>
+            <ToggleSwitch x:Name="AvatarToggle" Header="Avatar mode — 3D man/woman at centre with lip-sync (off = blue core, default)"/>
+            <ComboBox x:Name="AvatarWhoBox" Header="Avatar">
+              <ComboBoxItem Content="Man (shirt + pant)"/><ComboBoxItem Content="Woman (shirt + pant)"/>
+            </ComboBox>
             <TextBlock x:Name="HoloListText" FontSize="13" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
             <TextBlock Text="🧠 AGENTS + MEMORY" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ToggleSwitch x:Name="MemoryToggle" Header="Long-term memory enabled"/>

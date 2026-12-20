@@ -16,8 +16,8 @@ namespace Jarvis.App;
 
 public static class AppInfo
 {
-    public const string Version = "5.1.2.0";
-    public const string VersionShort = "5.1.2";
+    public const string Version = "5.2.0.0";
+    public const string VersionShort = "5.2.0";
     public static string AboutText() =>
         $"Jarvis New v{Version}, Sir. Native Windows hologram assistant: " +
         "AI brain (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) " +
@@ -29,7 +29,7 @@ public static class AppInfo
         "F11 or Alt+Enter toggles full screen / window mode. " +
         "Say 'chat' or press Ctrl+H for the chat panel. Ctrl+Space show/hide from any app; " +
         "say 'Jarvis' wake word; drop a file/photo/PDF to read it; ask 'what is on my screen'; " +
-        "50 hologram objects, drag to rotate.";
+        "61 hologram objects, drag to rotate.";
 }
 
 public sealed class ProdSettings

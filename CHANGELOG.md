@@ -3,6 +3,15 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.2.0] - 2026-12-20
+
+### Added
+- Avatar mode: say `avatar mode`, `avatar man` or `avatar woman` for a modest 3D man/woman (shirt + pant) at centre with lip-sync from the real Piper voice amplitude, blink, head look, listening lean, thinking tilt and speaking hand gesture. Settings toggle + man/woman picker; default is OFF so the blue core stays the default. `core mode` brings the core back. Honest scope: procedural animation/deformation on the GLB, not volumetric capture or facial blendshapes.
+
+### Changed
+- ALL-hologram quality upgrade for all 61 library objects: ~1.5x finer curved geometry (capped), smoother bevels and GLB normals, detail parts (plane windows/winglets, train rails/sleepers, phone back cameras, heart bevel layers, rocket portholes/nozzle, ship wake), PBR clearcoat highlight + platform bounce light + horizon env reflection, footprint contact shadow, stronger floor reflection, higher anti-aliasing, and an explicit default-camera table so every object opens in a correct 3/4 view (never top-down).
+- Premium real-model routes expanded from the same curated free catalogs: plane, glasses, plant, vase, engine and buggy join car/human/watch/camera/chair/sofa/lamp/cup/truck (licence metadata saved, honest procedural fallback of the right object when offline). Train/ship/helicopter/house/phone/laptop have no known-good free GLB in those catalogs, so they use the upgraded procedural mesh in realistic mode.
+
 ## [5.1.2] - 2026-12-20
 
 ### Fixed

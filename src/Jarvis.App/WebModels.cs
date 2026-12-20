@@ -113,6 +113,23 @@ public static class WebModels
               "LeePerrySmith/LeePerrySmith.glb"),
         Three("LittlestTokyo", "littlest tokyo city street japan",
               "CC-BY (Glen Fox, via three.js)"),
+        // v5.2 more premium routes from the SAME curated free
+        // sources (Khronos sample assets, per-model licence in the
+        // model README, saved in metadata on download). If a model
+        // is unavailable the procedural fallback below is shown and
+        // labelled honestly — never a wrong object.
+        Khronos("CesiumAir", "cesium air plane airplane aircraft jet",
+                "Per-model licence, see Khronos model README"),
+        Khronos("SunglassesKhronos", "sunglasses glasses shades",
+                "Per-model licence, see Khronos model README"),
+        Khronos("Buggy", "buggy dune offroad",
+                "Per-model licence, see Khronos model README"),
+        Khronos("DiffuseTransmissionPlant", "plant leaf leaves green",
+                "Per-model licence, see Khronos model README"),
+        Khronos("GlassVaseFlowers", "vase flowers flower",
+                "Per-model licence, see Khronos model README"),
+        Khronos("2CylinderEngine", "engine motor cylinder piston",
+                "Per-model licence, see Khronos model README"),
     };
 
     // Common objects with a known-good detailed GLB in the catalog:
@@ -152,6 +169,20 @@ public static class WebModels
         ["tokyo"] = ("littlest tokyo", "Littlest Tokyo"),
         ["mosquito"] = ("mosquito amber", "mosquito in amber"),
         ["dress"] = ("corset dress", "dress"),
+        // v5.2 premium GLB routes (existing curated sources only)
+        ["plane"] = ("cesium air", "plane"),
+        ["airplane"] = ("cesium air", "plane"),
+        ["aircraft"] = ("cesium air", "plane"),
+        ["jet"] = ("cesium air", "jet plane"),
+        ["glasses"] = ("sunglasses", "glasses"),
+        ["sunglasses"] = ("sunglasses", "sunglasses"),
+        ["buggy"] = ("buggy", "buggy"),
+        ["plant"] = ("plant", "plant"),
+        ["vase"] = ("vase flowers", "vase with flowers"),
+        ["flower"] = ("vase flowers", "flowers in a vase"),
+        ["flowers"] = ("vase flowers", "flowers in a vase"),
+        ["engine"] = ("engine", "engine"),
+        ["motor"] = ("engine", "engine"),
     };
 
     // Objects whose premium version is our textured procedural mesh:
@@ -175,6 +206,10 @@ public static class WebModels
         if (ProceduralPremium(tok)) return null;
         if (t.Contains("car")) return "car concept";
         if (t.Contains("robot")) return "robot expressive";
+        // train/ship/helicopter/house/phone/laptop have no known-good
+        // free GLB in the curated catalogs: they stay on the upgraded
+        // v5.2 procedural mesh in realistic mode (honest, no fake
+        // premium claim) via HologramCommands.
         foreach (string x in tok)
             if (PremiumObjects.TryGetValue(x, out var hit)) return hit.query;
         return null;
@@ -538,6 +573,10 @@ public static class WebModels
         ["water-bottle"] = "cup", ["suzanne-monkey"] = "penguin",
         ["head-bust"] = "robot", ["littlest-tokyo"] = "house",
         ["mosquito-amber"] = "atom", ["corset-dress"] = "sofa",
+        // v5.2 routes: exact procedural stand-in per premium query
+        ["cesium-air"] = "plane", ["sunglasses"] = "glasses",
+        ["buggy"] = "car", ["plant"] = "tree",
+        ["vase-flowers"] = "cup", ["engine"] = "cube",
     };
 
     static WebModelResult? TryProceduralFallback(ModelStore models,

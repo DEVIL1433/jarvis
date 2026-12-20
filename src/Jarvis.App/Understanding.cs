@@ -102,7 +102,7 @@ public static class Router
                    "No free shell commands, ever.";
         if (t is "what can you do" or "help")
             return "I can chat and answer questions, search online (say 'search online <topic>'), " +
-                   "show 50 hologram objects (drag rotate), talk by voice or say Jarvis, read dropped files/PDF/photos, " +
+                   "show 61 hologram objects (drag rotate), talk by voice or say Jarvis, read dropped files/PDF/photos, " +
                    "look at your screen with approval, remember facts, set reminders, " +
                    "control this PC safely, and check security. Say 'tools' for the full list, Sir.";
         return null;

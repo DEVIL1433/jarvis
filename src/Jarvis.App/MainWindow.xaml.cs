@@ -22,6 +22,11 @@ public sealed partial class MainWindow : Window
     bool _spaceHeld, _wakeArmed;
     ToolExecutor? _tools;
     readonly HologramState _holo = new();
+    // v5.2 avatar centre (default off, blue core stays default)
+    readonly AvatarAnimator _avatar = new();
+    readonly HologramState _avatarHolo = new();
+    readonly Dictionary<string, Mesh> _avatarMeshes = new();
+    volatile float _micLevel;
     HologramSettings _holoSettings = HologramSettings.Load();
     readonly ModelStore _models = new();
     readonly ApprovalQueue _approvals = new(); // H2 FIFO, one shown
@@ -193,6 +198,7 @@ public sealed partial class MainWindow : Window
         });
         _effectiveQuality = _prod.SafeMode ? "Low" : _holoSettings.Quality;
         _holo.Mode = _holoSettings.Mode == "realistic" ? HoloMode.Realistic : HoloMode.Hologram;
+        if (_holoSettings.AvatarMode) _ = SetAvatarAsync(true, null);
         _voice.WakeSegmentEmpty += () => DispatcherQueue.TryEnqueue(MaybeRestartWake);
         PhoneControl.Handler = async text =>
         {
@@ -475,6 +481,11 @@ public sealed partial class MainWindow : Window
         _morph += Math.Clamp(_morphTarget - _morph, -dt * 0.7f, dt * 0.7f);
         _holo.AutoRotate = _holoSettings.AutoRotate;
         _holo.Update(dt);
+        if (_holoSettings.AvatarMode && _avatarHolo.Active)
+        {
+            _avatar.Update(dt, _state, _voice.CurrentAmplitude, _micLevel);
+            _avatar.ApplyTo(_avatarHolo);
+        }
         // M8 auto quality: FPS EMA + battery, user setting is the ceiling.
         if (dt > 0.001f && dt < 1f)
         {
@@ -518,7 +529,7 @@ public sealed partial class MainWindow : Window
             if (++_draws <= 3) JarvisCore.Log($"draw {_draws} size={sender.Size.Width}x{sender.Size.Height} assets={_assets != null}");
             var size = sender.Size;
             _scene.Draw(args.DrawingSession, (float)size.Width, (float)size.Height,
-                args.Timing.TotalTime.TotalSeconds, _state, _morph, _core, drawCards: true, reply: "", assets: _assets, pillText: _askTextCache.Length == 0 ? "Ask Jarvis anything" : "", holo: _holo, holoQuality: _effectiveQuality, particleLimit: QualityPolicy.ParticleBudget(_effectiveQuality), hideRightCards: _chatOpen);
+                args.Timing.TotalTime.TotalSeconds, _state, _morph, _core, drawCards: true, reply: "", assets: _assets, pillText: _askTextCache.Length == 0 ? "Ask Jarvis anything" : "", holo: _holo.Active ? _holo : (_holoSettings.AvatarMode && _avatarHolo.Active ? _avatarHolo : _holo), holoQuality: _effectiveQuality, particleLimit: QualityPolicy.ParticleBudget(_effectiveQuality), hideRightCards: _chatOpen);
             if (_draws <= 3) JarvisCore.Log("draw ok " + _draws);
         }
         catch (Exception ex) { if (_draws <= 3) JarvisCore.Log("draw FAIL: " + ex); }
@@ -571,6 +582,21 @@ public sealed partial class MainWindow : Window
         if (!sensitiveQ) new SelfLearningStore().Observe(originalQ);
         ShowThinkingBubble();
         if (low is "settings" or "open settings" or "setting") { OpenSettings(); SetReply("[Local] Settings open, Sir.", "Settings open, Sir."); return; }
+        // v5.2 avatar / core mode commands (local, before brain)
+        {
+            var av = AvatarAnimator.ParseCommand(q);
+            if (!av.handled && lowTrim == "core" && _holoSettings.AvatarMode)
+                av = (true, false, null);
+            if (av.handled)
+            {
+                string avReply = await SetAvatarAsync(av.enable, av.who);
+                JarvisCore.SaveChat("user", q);
+                JarvisCore.SaveChat("jarvis", avReply);
+                SetReply("[Avatar] " + avReply, avReply);
+                _state = JarvisState.Speaking; SpeakReply(avReply);
+                return;
+            }
+        }
         if (ScreenSeeIntent.IsScreenRequest(q)) { await HandleScreenSeeAsync(q); return; }
         // v2.6 understanding: capability questions answered from built-in
         // list; web search is real. Questions NEVER run a tool.
@@ -893,6 +919,62 @@ public sealed partial class MainWindow : Window
             _holo.ScaleFactor = 0.8f;
     }
 
+    // v5.2 avatar on/off. Mesh = modest normal man/woman GLB from
+    // the library (preseeded); missing file = honest message, core
+    // stays. Settings persist; default remains core.
+    async Task<string> SetAvatarAsync(bool enable, string? who)
+    {
+        if (who != null) _holoSettings.AvatarWho = who;
+        _avatar.Who = _holoSettings.AvatarWho;
+        if (!enable)
+        {
+            _holoSettings.AvatarMode = false; _holoSettings.Save();
+            return "Core mode, Sir. Blue core is back at centre.";
+        }
+        string file = Path.Combine(_models.Dir, "library",
+                                   $"normal-{_avatar.Who}.glb");
+        if (!_avatarMeshes.TryGetValue(_avatar.Who, out var mesh))
+        {
+            if (!File.Exists(file))
+                return $"Avatar model normal-{_avatar.Who} is not in the " +
+                       "library yet, Sir. Say 'show me a " +
+                       (_avatar.Who == "woman" ? "woman" : "man") +
+                       "' once with internet, then 'avatar mode'.";
+            try
+            {
+                mesh = await Task.Run(() => GltfLoader.LoadCached(file));
+                _avatarMeshes[_avatar.Who] = mesh;
+            }
+            catch (Exception ex)
+            {
+                return "Avatar model could not load, Sir: " + ex.Message;
+            }
+        }
+        _avatarHolo.Show(mesh, $"avatar {_avatar.Who}");
+        _avatarHolo.Mode = HoloMode.Realistic;
+        _avatar.ApplyTo(_avatarHolo);
+        _holoSettings.AvatarMode = true; _holoSettings.Save();
+        return $"Avatar mode, Sir — {(_avatar.Who == "woman" ? "woman" : "man")} " +
+               "avatar at centre, lip-sync with my voice. " +
+               "Say 'core mode' for the blue core.";
+    }
+
+    // v5.2 premium fallback: the RIGHT procedural object per label
+    // (a failed plane download shows the procedural plane, not a car).
+    static string PremiumFallbackObject(string label)
+    {
+        string l = label.ToLowerInvariant();
+        foreach (string k in new[] { "plane", "glasses", "chair", "sofa",
+                     "watch", "camera", "lamp", "cup", "truck", "house" })
+            if (l.Contains(k)) return k;
+        if (l.Contains("plant")) return "tree";
+        if (l.Contains("vase") || l.Contains("flower")) return "cup";
+        if (l.Contains("robot") || l.Contains("human") ||
+            l.Contains("woman") || l.Contains("man") ||
+            l.Contains("soldier") || l.Contains("michelle")) return "robot";
+        return "car"; // car / brand / buggy / engine-style asks
+    }
+
     // v2.8 web model library flow (progress in reply strip + chat).
     async Task HandleWebModelAsync(string q, string candidate, string? label = null)
     {
@@ -902,7 +984,7 @@ public sealed partial class MainWindow : Window
             if (label != null)
             {
                 // premium ask but web off: procedural only as fallback
-                string obj = label.Contains("robot") || label.Contains("human") || label.Contains("woman") || label.Contains("soldier") ? "robot" : "car";
+                string obj = PremiumFallbackObject(label);
                 _holo.Show(MeshLibrary.Build(obj), label);
                 _morphTarget = 1; _state = JarvisState.Object;
                 reply = $"Web models are off in Settings, Sir, so this is the " +
@@ -938,7 +1020,7 @@ public sealed partial class MainWindow : Window
                     // download failed (offline): procedural fallback only
                     var fb = label == null
                         ? WebModels.BrandFallback[WebModels.Slug(candidate)]
-                        : (obj: label.Contains("robot") || label.Contains("human") || label.Contains("woman") || label.Contains("soldier") ? "robot" : "car", label: label);
+                        : (obj: PremiumFallbackObject(label), label: label);
                     string obj = fb.obj;
                     string lbl = fb.label;
                     _holo.Show(MeshLibrary.Build(obj), lbl);
@@ -1887,6 +1969,7 @@ public sealed partial class MainWindow : Window
 
     void OnVoiceLevel(float level)
     {
+        _micLevel = level; // v5.2 avatar listening nod
         if ((DateTime.Now - _lastLevelUi).TotalMilliseconds < 150) return;
         _lastLevelUi = DateTime.Now;
         int bars = (int)Math.Round(level * 10);
@@ -2107,6 +2190,8 @@ public sealed partial class MainWindow : Window
         _holoSettings = HologramSettings.Load();
         AutoRotateToggle.IsOn = _holoSettings.AutoRotate;
         WebModelsToggle.IsOn = _holoSettings.WebModels;
+        AvatarToggle.IsOn = _holoSettings.AvatarMode;
+        AvatarWhoBox.SelectedIndex = _holoSettings.AvatarWho == "woman" ? 1 : 0;
         RealisticModeToggle.IsOn = _holoSettings.Mode == "realistic";
         QualityBox.SelectedIndex = _holoSettings.Quality switch { "Low" => 0, "Medium" => 1, _ => 2 };
         HoloListText.Text = "Objects: " + string.Join(", ", MeshLibrary.Names) +
@@ -2215,6 +2300,8 @@ public sealed partial class MainWindow : Window
         _holo.Mode = RealisticModeToggle.IsOn ? HoloMode.Realistic : HoloMode.Hologram;
         _holoSettings.Quality = QualityBox.SelectedIndex switch { 0 => "Low", 1 => "Medium", _ => "High" };
         _holoSettings.Save();
+        _ = SetAvatarAsync(AvatarToggle.IsOn,
+                           AvatarWhoBox.SelectedIndex == 1 ? "woman" : "man");
         _agentSettings.MemoryEnabled = MemoryToggle.IsOn;
         _agentSettings.AgentsEnabled = AgentsToggle.IsOn;
         _agentSettings.AutoExtract = AutoExtractToggle.IsOn;

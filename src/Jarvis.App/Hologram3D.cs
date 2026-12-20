@@ -23,6 +23,9 @@ public sealed class HologramSettings
     public bool AutoRotate { get; set; } = true;
     public bool WebModels { get; set; } = true; // v2.8 web model library
     public string Mode { get; set; } = "hologram"; // v3.0 hologram | realistic
+    // v5.2 avatar centre (default OFF: locked blue core stays default)
+    public bool AvatarMode { get; set; } = false;
+    public string AvatarWho { get; set; } = "man"; // man | woman
     string _dir = JarvisCore.DataDir;
     public HologramSettings() { }
     public HologramSettings(string? dir) => _dir = dir ?? JarvisCore.DataDir;
@@ -71,6 +74,10 @@ public sealed class HologramState
     public bool AutoRotate = true;
     public bool SpinPaused;
     public bool SuppressLabel; // reply strip showing: hide object label
+    // v5.2 avatar pose (vertex deformation + mouth/blink overlay)
+    public bool IsAvatar;
+    public float AvatarMouth, AvatarBlink, AvatarHeadYaw,
+                 AvatarHeadPitch, AvatarGesture, AvatarBreath;
     // v3.2 adaptive LOD motion state
     public bool Dragging;
     public float StillTime = 1f;
@@ -81,30 +88,78 @@ public sealed class HologramState
     // Default camera per object kind. Human = front 3/4 (face and
     // shirt+pant readable, not side/back), Earth faces Asia/India,
     // black hole disc tilted toward viewer, car = 3/4 front.
-    (float rotY, float rotX, float scale) DefaultCamera()
+    // v5.2: explicit table for every library/premium object; pitch
+    // is ALWAYS 0.08..0.42 rad (gentle 3/4, never top-down, never
+    // under the floor) and yaw shows front + one side.
+    public static (float rotY, float rotX, float scale) CameraFor(
+        string name, Mesh? mesh)
     {
-        string n = Name.ToLowerInvariant();
+        string n = name.ToLowerInvariant();
         bool human = n.Contains("human") || n.Contains("man") ||
                      n.Contains("woman") || n.Contains("soldier") ||
                      n.Contains("michelle") || n.Contains("person") ||
-                     (Mesh != null && Mesh.Dimensions.Y >
-                      Mesh.Dimensions.X * 1.9f &&
-                      Mesh.Dimensions.Y > Mesh.Dimensions.Z * 2.2f);
+                     (mesh != null && mesh.Dimensions.Y >
+                      mesh.Dimensions.X * 1.9f &&
+                      mesh.Dimensions.Y > mesh.Dimensions.Z * 2.2f);
         if (human) return (-0.38f, 0.10f, 1.14f);
         if (n.Contains("black hole")) return (-0.30f, 0.34f, 1.05f);
         if (n.Contains("earth")) return (-0.45f, 0.16f, 1.02f);
-        if (n.Contains("galaxy")) return (-0.35f, 0.30f, 1.0f);
+        if (n.Contains("galaxy") || n.Contains("solar"))
+            return (-0.35f, 0.38f, 1.0f); // disc tilted to viewer
         if (n.Contains("brain")) return (-0.48f, 0.22f, 1.05f);
         if (n.Contains("saturn") || n.Contains("planet"))
-            return (-0.42f, 0.24f, 1.0f);
+            return (-0.42f, 0.26f, 1.0f); // rings readable, not edge-on
+        if (n.Contains("moon") || n.Contains("mars") ||
+            n.Contains("jupiter") || n.Contains("sun") ||
+            n.Contains("sphere") || n.Contains("asteroid") ||
+            n.Contains("atom") || n.Contains("dna"))
+            return (-0.45f, 0.18f, 1.02f);
         bool car = n.Contains("car") || n.Contains("bmw") ||
                    n.Contains("vehicle") || n.Contains("truck") ||
-                   n.Contains("bus") || n.Contains("train");
+                   n.Contains("bus") || n.Contains("train") ||
+                   n.Contains("buggy");
         if (car) return (-0.82f, 0.18f, 1f); // 3/4 front, never top
-        bool lengthZ = Mesh != null &&
-            Mesh.Dimensions.Z > Mesh.Dimensions.X * 1.25f;
+        // long along X (nose/front at +X): show front + side + top
+        if (n.Contains("plane") || n.Contains("ship") ||
+            n.Contains("helicopter") || n.Contains("bike") ||
+            n.Contains("bridge") || n.Contains("sword") ||
+            n.Contains("key") || n.Contains("guitar"))
+            return (-0.68f, 0.22f, 1f);
+        // flat front (+Z face must stay readable): phone screen,
+        // laptop, camera lens, watch face, book cover, clock, heart
+        if (n.Contains("phone") || n.Contains("laptop") ||
+            n.Contains("camera") || n.Contains("watch") ||
+            n.Contains("book") || n.Contains("clock") ||
+            n.Contains("heart") || n.Contains("shield") ||
+            n.Contains("star") || n.Contains("glasses") ||
+            n.Contains("sunglasses") || n.Contains("music"))
+            return (-0.34f, 0.12f, 1.06f);
+        // tall objects: slight low angle, whole height in frame
+        if (n.Contains("rocket") || n.Contains("tree") ||
+            n.Contains("lighthouse") || n.Contains("castle") ||
+            n.Contains("taj") || n.Contains("robot") ||
+            n.Contains("snowman") || n.Contains("penguin") ||
+            n.Contains("windmill") || n.Contains("lamp") ||
+            n.Contains("satellite") || n.Contains("telescope") ||
+            n.Contains("microscope"))
+            return (-0.48f, 0.12f, 1.04f);
+        // buildings / furniture: corner 3/4
+        if (n.Contains("house") || n.Contains("chair") ||
+            n.Contains("table") || n.Contains("sofa") ||
+            n.Contains("bed") || n.Contains("cup") ||
+            n.Contains("football") || n.Contains("umbrella") ||
+            n.Contains("cube") || n.Contains("torus"))
+            return (-0.58f, 0.24f, 1f);
+        bool lengthZ = mesh != null &&
+            mesh.Dimensions.Z > mesh.Dimensions.X * 1.25f;
+        bool lengthX = mesh != null &&
+            mesh.Dimensions.X > mesh.Dimensions.Z * 1.35f &&
+            mesh.Dimensions.X > mesh.Dimensions.Y * 1.2f;
+        if (lengthX) return (-0.68f, 0.20f, 1f);
         return lengthZ ? (-0.82f, 0.20f, 1f) : (-0.55f, 0.18f, 1f);
     }
+    (float rotY, float rotX, float scale) DefaultCamera() =>
+        CameraFor(Name, Mesh);
     public void Show(Mesh mesh, string name)
     {
         Mesh = mesh; Name = name; Build = 0; StillTime = 0;
@@ -543,8 +598,11 @@ public static class HologramRenderer
         bool moving = holo.Moving;
         int sourceTris = holo.Mesh.TriangleCount;
         int lodTarget = quality switch { "Low" => 9000, "Medium" => 16000, _ => 24000 };
+        // still frame keeps full quality, but a >65k-tri mesh is
+        // decimated to 65k so the static-cache build stays fast
         Mesh drawMesh = moving ? holo.Mesh.Lod(lodTarget)
                         : quality == "Low" ? holo.Mesh.Lod(24000)
+                        : sourceTris > 65000 ? holo.Mesh.Lod(65000)
                         : holo.Mesh;
         LastMoving = moving; LastSourceTris = sourceTris;
         LastDrawTris = drawMesh.TriangleCount; LastCacheHit = false;
@@ -573,9 +631,19 @@ public static class HologramRenderer
         }
         if (_shadowBrush != null)
         {
+            // v5.2 contact shadow sized to the object's footprint:
+            // wide soft penumbra + tight dark core under the base
+            float foot = holo.Mesh != null
+                ? Math.Clamp(Math.Max(holo.Mesh.Dimensions.X,
+                                     holo.Mesh.Dimensions.Z) / 2.3f,
+                             0.45f, 1.15f)
+                : 1f;
+            float shRx = 340 * holo.ScaleFactor * foot;
             _shadowBrush.Center = new Vector2(cx, 792);
-            _shadowBrush.RadiusX = 330 * holo.ScaleFactor; _shadowBrush.RadiusY = 52;
-            ds.FillEllipse(cx, 792, 330 * holo.ScaleFactor, 52, _shadowBrush);
+            _shadowBrush.RadiusX = shRx; _shadowBrush.RadiusY = 54;
+            ds.FillEllipse(cx, 792, shRx, 54, _shadowBrush);
+            _shadowBrush.RadiusX = shRx * 0.58f; _shadowBrush.RadiusY = 30;
+            ds.FillEllipse(cx, 790, shRx * 0.58f, 30, _shadowBrush);
         }
         for (int i = 0; i < 2; i++)
         {
@@ -600,9 +668,9 @@ public static class HologramRenderer
                 {
                     cds.Clear(Color.FromArgb(0, 0, 0, 0));
                     cds.Antialiasing = CanvasAntialiasing.Antialiased;
-                    if (quality == "High" && drawMesh.TriangleCount <= 14000)
+                    if (quality == "High" && drawMesh.TriangleCount <= 22000)
                         DrawMesh(cds, holo, drawMesh, cx, 806 + holo.PanY, scale,
-                                 realistic ? 0.22f : 0.16f, reflection: true, quality, moving: false);
+                                 realistic ? 0.27f : 0.20f, reflection: true, quality, moving: false);
                     DrawMesh(cds, holo, drawMesh, cx, cy, scale, 1f,
                              reflection: false, quality, moving: false);
                 }
@@ -615,13 +683,40 @@ public static class HologramRenderer
         else
         {
             _cacheValid = false;
-            int reflCap = moving ? 9000 : 14000;
+            int reflCap = moving ? 9000 : 22000;
             if (quality == "High" && solidAlpha > 0.05f && drawMesh.TriangleCount <= reflCap)
                 DrawMesh(ds, holo, drawMesh, cx, 806 + holo.PanY, scale,
-                         solidAlpha * (realistic ? 0.22f : 0.16f), reflection: true, quality, moving);
+                         solidAlpha * (realistic ? 0.27f : 0.20f), reflection: true, quality, moving);
             if (solidAlpha > 0.02f)
                 DrawMesh(ds, holo, drawMesh, cx, cy + bob, scale, solidAlpha,
                          reflection: false, quality, moving);
+        }
+        if (holo.IsAvatar && solidAlpha > 0.5f)
+        {
+            // v5.2 lip-sync mouth opening + blink eyelids, projected
+            // from the normalized human proportions (mouth y=0.88,
+            // eyes y=1.00, scale = px per unit). Head yaw shifts x.
+            float faceX = cx + MathF.Sin(holo.RotY + holo.AvatarHeadYaw)
+                          * scale * 0.10f;
+            float mouthY = cy + bob - scale * 0.885f +
+                           holo.AvatarHeadPitch * scale * 0.10f;
+            float mw = scale * 0.033f;
+            float mh = 0.8f + holo.AvatarMouth * scale * 0.015f;
+            if (holo.AvatarMouth > 0.04f)
+                ds.FillEllipse(faceX, mouthY, mw, mh,
+                               Color.FromArgb(190, 82, 34, 38));
+            if (holo.AvatarBlink > 0.25f)
+            {
+                float eyeY = cy + bob - scale * 1.005f +
+                             holo.AvatarHeadPitch * scale * 0.10f;
+                float ex = scale * 0.058f, ew = scale * 0.030f;
+                var lid = Color.FromArgb(
+                    (byte)(200 * holo.AvatarBlink), 96, 66, 52);
+                ds.DrawLine(faceX - ex - ew, eyeY, faceX - ex + ew, eyeY,
+                            lid, 2.6f);
+                ds.DrawLine(faceX + ex - ew, eyeY, faceX + ex + ew, eyeY,
+                            lid, 2.6f);
+            }
         }
         if (!realistic && solidAlpha > 0.3f && quality != "Low" && effectsFrame)
         {
@@ -757,11 +852,21 @@ public static class HologramRenderer
                          * fresnel * 0.85f;
         var half = Vector3.Normalize(light + Vector3.UnitZ);
         float ndh = Math.Max(0, Vector3.Dot(normal, half));
-        float shininess = 10 + (1 - roughness) * (1 - roughness) * 260;
+        float shininess = 10 + (1 - roughness) * (1 - roughness) * 320;
         float spec = MathF.Pow(ndh, shininess) *
                      (0.16f + 0.84f * metallic) * (1 - roughness * 0.72f);
+        // v5.2 clearcoat lobe: tight second highlight on paint/glass/
+        // screen (low roughness) — car paint and lenses pop
+        if (roughness < 0.38f)
+            spec += MathF.Pow(ndh, 420f) * (0.38f - roughness) * 1.5f;
+        // v5.2 bounce light from the glowing platform below-front,
+        // so undersides are tinted, never dead black
+        var bounce = Vector3.Normalize(new Vector3(0.1f, -0.85f, 0.45f));
+        float ndb = Math.Max(0, Vector3.Dot(normal, bounce)) * 0.16f;
         float env = 0.5f + 0.5f * normal.Y;
-        float envK = (0.10f + metallic * 0.85f) * (1 - roughness * 0.45f);
+        // horizon band in the env reflection (studio softbox edge)
+        env += 0.16f * MathF.Exp(-normal.Y * normal.Y * 9f);
+        float envK = (0.12f + metallic * 0.88f) * (1 - roughness * 0.42f);
         float envR = (40 + 125 * env) * envK;
         float envG = (58 + 145 * env) * envK;
         float envB = (88 + 170 * env) * envK;
@@ -769,7 +874,7 @@ public static class HologramRenderer
         float hemi = 0.30f + 0.14f * (normal.Y * 0.5f + 0.5f);
         float ao = 0.80f + 0.20f * Math.Clamp(normal.Y * 0.5f + 0.5f, 0, 1);
         ao *= 0.92f + 0.08f * Math.Clamp(worldY + 0.8f, 0, 1.6f) / 1.6f;
-        float diffuse = (hemi + 0.92f * ndl + ndf) *
+        float diffuse = (hemi + 0.92f * ndl + ndf + ndb) *
                         (1 - metallic * 0.70f) * ao;
         float r = ar * diffuse + envR * fresnel + spec * 255 +
                   rimLight * 150;
@@ -849,7 +954,7 @@ public static class HologramRenderer
     static CanvasRenderTarget? _rasterBmp;
     static byte[]? _rasterBuf;
     const float RasterX = 320f, RasterY = 90f, RasterW = 1280f, RasterH = 720f;
-    const float RasterSS = 1.4f;
+    const float RasterSS = 1.6f; // v5.2 AA
 
     static bool RasterizeFaces(CanvasDrawingSession ds, int count)
     {
@@ -944,10 +1049,10 @@ public static class HologramRenderer
         // frame is static-cached, so it can afford 16x on small meshes
         // and 4x up to ~26k tris (human/earth); moving keeps LOD speed.
         int subLevel = reflection || holo.Wireframe ? 0
-            : moving ? (quality == "High" && totalTris <= 7000 ? 1 : 0)
-            : quality == "High" ? (totalTris <= 9000 ? 2
+            : moving ? (quality == "High" && totalTris <= 5000 ? 1 : 0)
+            : quality == "High" ? (totalTris <= 7000 ? 2
                                    : totalTris <= 45000 ? 1 : 0)
-            : quality == "Medium" && totalTris <= 8000 ? 1 : 0;
+            : quality == "Medium" && totalTris <= 9000 ? 1 : 0;
         int subMul = 1 << (2 * subLevel);
         EnsureFaceCapacity(totalTris * subMul);
         float cullArea2 = reflection ? 5f : moving ? 1.6f : 0.16f;
@@ -976,7 +1081,12 @@ public static class HologramRenderer
             var vpos = part.RTPos!; var vcol = part.RTCols!;
             for (int i = 0; i < vc; i++)
             {
-                verts[i] = Vector3.Transform(part.V[i] + offset, rot);
+                var srcV = part.V[i] + offset;
+                if (holo.IsAvatar && !reflection)
+                    srcV = AvatarAnimator.Deform(srcV, holo.AvatarMouth,
+                        holo.AvatarHeadYaw, holo.AvatarHeadPitch,
+                        holo.AvatarGesture, holo.AvatarBreath);
+                verts[i] = Vector3.Transform(srcV, rot);
                 var n = i < part.N.Count ? part.N[i] : Vector3.UnitZ;
                 norms[i] = Vector3.Normalize(Vector3.TransformNormal(n, rot));
             }
@@ -1108,7 +1218,7 @@ public static class HologramRenderer
             return;
         }
         // Run-merge consecutive similar-colour faces (painter order kept).
-        int tol = moving ? 22 : 7; // still: keep texture gradients
+        int tol = moving ? 20 : 5; // still: keep texture gradients (v5.2)
         int runs = 0, i0 = 0;
         while (i0 < count)
         {

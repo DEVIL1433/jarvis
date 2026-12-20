@@ -923,8 +923,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.1.2.0" &&
-                    AppInfo.AboutText().Contains("5.1.2.0"));
+                Check("prod-version-about", AppInfo.Version == "5.2.0.0" &&
+                    AppInfo.AboutText().Contains("5.2.0.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -1475,6 +1475,179 @@ public static class Program
                     earthRt.TriangleCount > 20000,
                     $"tris={earthRt.TriangleCount} tex={earthRt.TextureCount} parts={earthRt.Parts.Count}");
             }
+            // v5.2 ALL-hologram quality: every builder, camera, routes
+            {
+                var triCounts = new List<(string name, int tris, int parts)>();
+                bool allOk = true; string worst = "";
+                foreach (var (bname, build) in MeshLibrary.Builders)
+                {
+                    var bm = build();
+                    triCounts.Add((bname, bm.TriangleCount, bm.Parts.Count));
+                    bool okB = bm.TriangleCount > 100 && bm.Parts.Count >= 1 &&
+                        bm.Dimensions.X > 0.1f && bm.Dimensions.Y > 0.1f &&
+                        bm.Parts.All(pt => pt.N.Count == pt.V.Count) &&
+                        bm.Parts.All(pt => pt.T.All(tr =>
+                            tr.a >= 0 && tr.b >= 0 && tr.c >= 0 &&
+                            tr.a < pt.V.Count && tr.b < pt.V.Count &&
+                            tr.c < pt.V.Count));
+                    if (!okB) { allOk = false; worst += bname + " "; }
+                }
+                triCounts.Sort((x, y) => x.tris.CompareTo(y.tris));
+                lines.Add("HOLO-V52 builders=" + triCounts.Count +
+                    " totalTris=" + triCounts.Sum(x => x.tris) +
+                    " min=" + triCounts[0].name + ":" + triCounts[0].tris +
+                    " max=" + triCounts[^1].name + ":" + triCounts[^1].tris +
+                    " median=" + triCounts[triCounts.Count / 2].name + ":" +
+                    triCounts[triCounts.Count / 2].tris);
+                lines.Add("HOLO-V52 triCounts " + string.Join(" ",
+                    triCounts.Select(x => x.name.Replace(" ", "-") + "=" +
+                                          x.tris + "/" + x.parts + "p")));
+                Check("holo-v52-all-builders", allOk && triCounts.Count >= 61,
+                    $"builders={triCounts.Count} worst={worst}");
+                // default camera pitch/yaw bounds for every object +
+                // premium labels (never top-down, always 3/4)
+                bool camOk = true; string camWorst = "";
+                foreach (var (bname, build) in MeshLibrary.Builders)
+                {
+                    var (ry, rx, sc) = HologramState.CameraFor(bname, build());
+                    if (rx < 0.08f || rx > 0.42f || Math.Abs(ry) < 0.25f ||
+                        Math.Abs(ry) > 0.95f || sc < 0.9f || sc > 1.25f)
+                    { camOk = false; camWorst += $"{bname}({ry:F2},{rx:F2}) "; }
+                }
+                foreach (string lbl in new[] { "sports car", "normal man (shirt + pant)",
+                        "normal woman (shirt + pant)", "plane", "glasses",
+                        "chronograph watch", "antique camera" })
+                {
+                    var (ry, rx, _) = HologramState.CameraFor(lbl, null);
+                    if (rx < 0.08f || rx > 0.42f || Math.Abs(ry) < 0.25f)
+                    { camOk = false; camWorst += lbl + " "; }
+                }
+                Check("holo-v52-camera-bounds", camOk, "worst=" + camWorst);
+                // premium GLB routes expanded (curated sources only);
+                // no-catalog objects stay honest procedural realistic
+                bool routes =
+                    WebModels.PremiumRoute("show me a plane")?.query == "cesium air" &&
+                    WebModels.PremiumRoute("show glasses")?.query == "sunglasses" &&
+                    WebModels.PremiumRoute("show a plant")?.query == "plant" &&
+                    WebModels.PremiumRoute("show an engine")?.query == "engine" &&
+                    WebModels.PremiumRoute("show a buggy")?.query == "buggy" &&
+                    WebModels.MatchCatalog("cesium air")?.Name == "CesiumAir" &&
+                    WebModels.MatchCatalog("sunglasses")?.Name == "SunglassesKhronos" &&
+                    WebModels.MatchCatalog("plant")?.Name == "DiffuseTransmissionPlant" &&
+                    WebModels.MatchCatalog("engine")?.Name == "2CylinderEngine" &&
+                    WebModels.PremiumRoute("what is a plane") == null &&
+                    WebModels.RealisticQuery("realistic train") == null &&
+                    WebModels.RealisticQuery("realistic ship") == null &&
+                    WebModels.RealisticQuery("realistic house") == null &&
+                    WebModels.RealisticQuery("realistic phone") == null &&
+                    WebModels.RealisticQuery("realistic plane") == "cesium air" &&
+                    WebModels.Catalog.All(e => e.License.Length > 3 &&
+                                               e.Url.StartsWith("https://"));
+                Check("holo-v52-premium-routes", routes,
+                    $"catalog={WebModels.Catalog.Length}");
+                // geometry detail: finer primitives + new detail parts
+                var phoneM = MeshLibrary.Build("phone");
+                var planeM = MeshLibrary.Build("plane");
+                var trainM = MeshLibrary.Build("train");
+                var heartM = MeshLibrary.Build("heart");
+                var sphereM = MeshLibrary.Build("sphere");
+                bool detail = phoneM.Parts.Count >= 6 &&
+                    planeM.Parts.Count >= 9 && trainM.Parts.Count >= 10 &&
+                    heartM.Parts.Count >= 4 && sphereM.TriangleCount > 2000 &&
+                    phoneM.Parts.Any(pt => pt.EmissiveStrength > 0.2f) &&
+                    MeshLibrary.Build("robot").TriangleCount > 6000 &&
+                    MeshLibrary.Build("house").TriangleCount > 4000;
+                Check("holo-v52-geometry-detail", detail,
+                    $"phone={phoneM.TriangleCount}/{phoneM.Parts.Count}p " +
+                    $"plane={planeM.TriangleCount}/{planeM.Parts.Count}p " +
+                    $"train={trainM.TriangleCount}/{trainM.Parts.Count}p " +
+                    $"heart={heartM.TriangleCount}/{heartM.Parts.Count}p " +
+                    $"sphere={sphereM.TriangleCount}");
+            }
+            // v5.2 avatar: animator, lip-sync, commands, deformation
+            {
+                var anim = new AvatarAnimator();
+                for (int i = 0; i < 60; i++)
+                    anim.Update(1.0 / 60, JarvisState.Speaking, 0.55f, 0f);
+                float mouthSpeaking = anim.Mouth;
+                for (int i = 0; i < 60; i++)
+                    anim.Update(1.0 / 60, JarvisState.Idle, 0f, 0f);
+                bool lipSync = mouthSpeaking > 0.55f && anim.Mouth < 0.08f &&
+                    AvatarAnimator.MouthForAmplitude(0f) == 0f &&
+                    AvatarAnimator.MouthForAmplitude(0.6f) > 0.9f;
+                var env = VoiceService.AmplitudeEnvelope(
+                    Enumerable.Range(0, 16000)
+                        .Select(i => i < 8000 ? 0.4f *
+                            MathF.Sin(i * 0.2f) : 0f).ToArray());
+                bool envelope = env.Length == 20 && env[2] > 0.4f &&
+                                env[18] < 0.02f;
+                bool blink = AvatarAnimator.BlinkAt(0.12) > 0.9f &&
+                             AvatarAnimator.BlinkAt(1.5) == 0f;
+                var think = new AvatarAnimator();
+                for (int i = 0; i < 90; i++)
+                    think.Update(1.0 / 60, JarvisState.Thinking, 0f, 0f);
+                bool states = think.HeadYaw > 0.2f &&
+                              think.HeadPitch < -0.05f &&
+                              think.Gesture > 0.2f;
+                bool cmds =
+                    AvatarAnimator.ParseCommand("avatar mode") ==
+                        (true, true, null) &&
+                    AvatarAnimator.ParseCommand("core mode") ==
+                        (true, false, null) &&
+                    AvatarAnimator.ParseCommand("avatar woman").who == "woman" &&
+                    AvatarAnimator.ParseCommand("avatar man").who == "man" &&
+                    !AvatarAnimator.ParseCommand("what is an avatar").handled &&
+                    !new HologramSettings(Path.GetTempPath()).AvatarMode;
+                var jaw0 = AvatarAnimator.Deform(
+                    new System.Numerics.Vector3(0, 0.86f, 0.14f),
+                    0f, 0f, 0f, 0f, 0f);
+                var jaw1 = AvatarAnimator.Deform(
+                    new System.Numerics.Vector3(0, 0.86f, 0.14f),
+                    1f, 0f, 0f, 0f, 0f);
+                var hand0 = AvatarAnimator.Deform(
+                    new System.Numerics.Vector3(0.72f, -0.5f, 0f),
+                    0f, 0f, 0f, 0f, 0f);
+                var hand1 = AvatarAnimator.Deform(
+                    new System.Numerics.Vector3(0.72f, -0.5f, 0f),
+                    0f, 0f, 0f, 1f, 0f);
+                bool deform = jaw1.Y < jaw0.Y - 0.02f &&
+                              hand1.Y > hand0.Y + 0.05f;
+                Check("avatar-v52-lipsync-states",
+                    lipSync && envelope && blink && states && cmds && deform,
+                    $"mouthSpeak={mouthSpeaking:F2} mouthIdle={anim.Mouth:F2} " +
+                    $"env={env[2]:F2}/{env[18]:F2} thinkYaw={think.HeadYaw:F2} " +
+                    $"jawDrop={jaw0.Y - jaw1.Y:F3} handLift={hand1.Y - hand0.Y:F3}");
+                // avatar renders (speaking pose, mouth open) man+woman
+                foreach (var (aname, afile) in new[]
+                    { ("avatar-man", "normal-man.glb"),
+                      ("avatar-woman", "normal-woman.glb") })
+                {
+                    string apath = Path.Combine(new ModelStore().Dir,
+                        "library", afile);
+                    if (!File.Exists(apath)) continue;
+                    var am = GltfLoader.LoadCached(apath);
+                    var aa = new AvatarAnimator();
+                    for (int i = 0; i < 45; i++)
+                        aa.Update(1.0 / 60, JarvisState.Speaking, 0.5f, 0f);
+                    var ahs = new HologramState { Mode = HoloMode.Realistic };
+                    ahs.Show(am, aname);
+                    aa.ApplyTo(ahs);
+                    using var atarget = new CanvasRenderTarget(device, 1920, 1080, 96);
+                    using (var ds = atarget.CreateDrawingSession())
+                        scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Speaking,
+                                   0f, core, drawCards: true, assets: assets,
+                                   holo: ahs, holoQuality: "High");
+                    string aout = Path.Combine(JarvisCore.DataDir,
+                        $"render-{aname}.png");
+                    atarget.SaveAsync(aout, CanvasBitmapFileFormat.Png)
+                        .AsTask().GetAwaiter().GetResult();
+                    Check($"render-{aname}.png",
+                        File.Exists(aout) &&
+                        new FileInfo(aout).Length > 10000 &&
+                        ahs.IsAvatar && ahs.AvatarMouth > 0.4f,
+                        $"{new FileInfo(aout).Length} bytes mouth={ahs.AvatarMouth:F2} tris={am.TriangleCount}");
+                }
+            }
             // object renders: solid mesh centre must be non-blank/varied
             foreach (var (obj, brightMin) in new (string, int)[]
             {
@@ -1482,6 +1655,7 @@ public static class Program
                 ("earth", 400), ("robot", 400), ("house", 400),
                 ("black hole", 250), ("moon", 300), ("sun", 400),
                 ("brain", 300), ("planet", 250), ("galaxy", 120),
+                ("plane", 300), ("train", 300), ("phone", 250),
             })
             {
                 var hs = new HologramState();

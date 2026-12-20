@@ -3,6 +3,12 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.1.2] - 2026-12-20
+
+### Fixed
+- Hologram car orientation: glTF node `matrix` transforms are now applied (CarConcept axis was ignored, showing the car top-down/vertical). Default car camera is 3/4 front, auto-rotate stays around Y and eases pitch home, paint material no longer washes grey.
+- Voice: Piper process null-race fixed; if Piper fails Jarvis falls back to Windows speech and never shows raw error text.
+
 ## [5.1.1] - 2026-12-20
 
 ### Fixed

@@ -923,8 +923,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.1.1.0" &&
-                    AppInfo.AboutText().Contains("5.1.1.0"));
+                Check("prod-version-about", AppInfo.Version == "5.1.2.0" &&
+                    AppInfo.AboutText().Contains("5.1.2.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -1457,6 +1457,13 @@ public static class Program
                     Math.Abs(hsH.RotX - 0.10f) < 0.01f &&
                     hsH.ScaleFactor > 1.05f && !hsH.Wireframe,
                     $"rotY={hsH.RotY:F2} rotX={hsH.RotX:F2} scale={hsH.ScaleFactor:F2}");
+                var hsCar = new HologramState();
+                hsCar.Show(MeshLibrary.Build("car"), "sports car");
+                hsCar.RotX = 1.2f; hsCar.Build = 1f;
+                for (int i = 0; i < 120; i++) hsCar.Update(1f / 60f);
+                Check("holo-car-camera-v512",
+                    Math.Abs(hsCar.RotX - 0.18f) < 0.05f && hsCar.RotY > -0.82f,
+                    $"rotY={hsCar.RotY:F2} rotX={hsCar.RotX:F2}");
                 // procedural GLB round-trip keeps texture/materials
                 string earthGlb = Path.Combine(Path.GetTempPath(),
                     "jarvis-earth-roundtrip.glb");
@@ -1542,7 +1549,7 @@ public static class Program
                 {
                     var cm = GltfLoader.LoadCached(carPath);
                     Check("engine-premium-car-glb",
-                        cm.TriangleCount > 15000 && cm.Parts.Count > 20 &&
+                        cm.TriangleCount > 15000 && cm.Parts.Count > 20 && cm.Dimensions.Z > cm.Dimensions.Y * 1.8f && cm.Dimensions.X > cm.Dimensions.Y &&
                         cm.Parts.All(pt => pt.N.Count == pt.V.Count),
                         $"tris={cm.TriangleCount} parts={cm.Parts.Count} mats={cm.MaterialCount} tex={cm.TextureCount} dims={cm.Dimensions}");
                     foreach (var (vname, rotY, vmode) in new (string, float, HoloMode)[]

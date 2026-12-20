@@ -2497,9 +2497,9 @@ public static class GltfLoader
                 if (mn2.Contains("glass") || mn2.Contains("windshield"))
                 { part.Base = Color.FromArgb(255, 90, 140, 175);
                   part.Alpha = 150; part.Metallic = 0.1f; part.Roughness = 0.08f; }
-                else if (mn2.Contains("paint") || mn2.Contains("body_color")
+                else if (mn2.Contains("paint") || mn2.Contains("clearcoat") || mn2.Contains("carpaint") || mn2.Contains("body_color")
                          || mn2.Contains("body color"))
-                { part.Metallic = 0.28f; part.Roughness = 0.27f; }
+                { part.Metallic = 0.05f; part.Roughness = 0.30f; }
                 else if (mn2.Contains("chrome") || mn2.Contains("mirror")
                          || mn2.Contains("rim") || mn2.Contains("disc")
                          || mn2.Contains("hardware") || mn2.Contains("metal"))
@@ -2697,7 +2697,7 @@ public static class GltfLoader
 
         Matrix4x4 NodeXf(JsonElement node, int nodeIdx = -1)
         {
-            if (node.TryGetProperty("matrix", out var mx) && nodeIdx < 0)
+            if (node.TryGetProperty("matrix", out var mx)) // v5.1.2: matrix nodes (CarConcept axis) must not be ignored
             {
                 var v = mx.EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
                 return new Matrix4x4(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],

@@ -97,9 +97,13 @@ public sealed class HologramState
         if (n.Contains("brain")) return (-0.48f, 0.22f, 1.05f);
         if (n.Contains("saturn") || n.Contains("planet"))
             return (-0.42f, 0.24f, 1.0f);
+        bool car = n.Contains("car") || n.Contains("bmw") ||
+                   n.Contains("vehicle") || n.Contains("truck") ||
+                   n.Contains("bus") || n.Contains("train");
+        if (car) return (-0.82f, 0.18f, 1f); // 3/4 front, never top
         bool lengthZ = Mesh != null &&
             Mesh.Dimensions.Z > Mesh.Dimensions.X * 1.25f;
-        return lengthZ ? (-0.82f, 0.24f, 1f) : (-0.55f, 0.18f, 1f);
+        return lengthZ ? (-0.82f, 0.20f, 1f) : (-0.55f, 0.18f, 1f);
     }
     public void Show(Mesh mesh, string name)
     {
@@ -142,7 +146,12 @@ public sealed class HologramState
             float step = Math.Min(Spin360, dt * 1.9f);
             RotY += step; Spin360 -= step;
         }
-        else if (AutoRotate && !SpinPaused && Build > 0.4f) RotY += dt * 0.55f;
+        else if (AutoRotate && !SpinPaused && Build > 0.4f)
+        {
+            RotY += dt * 0.55f;
+            if (ViewName == "orbit") // auto-rotate around Y only, ease pitch home
+                RotX += (DefaultCamera().rotX - RotX) * Math.Min(1f, dt * 2.5f);
+        }
         Explode += Math.Clamp(ExplodeTarget - Explode, -dt * 1.6f, dt * 1.6f);
     }
 }

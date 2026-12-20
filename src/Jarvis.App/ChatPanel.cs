@@ -20,7 +20,7 @@ public static class ChatPanelPolicy
 {
     // Command text -> true=show, false=hide, null=not a chat command.
     // "chat" alone toggles (handled by caller via IsToggleCommand).
-    // v5.1.1: chat/history intents are LOCAL, before brain/tool.
+    // v5.1.2: chat/history intents are LOCAL, before brain/tool.
     // "open chat history" must never reach Ollama as a folder tool.
     public static string Normalize(string t)
     {

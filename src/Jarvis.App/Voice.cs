@@ -309,13 +309,14 @@ public sealed class VoiceService
             psi.ArgumentList.Add("--length-scale");
             psi.ArgumentList.Add((1.0 / Math.Clamp(speed, 0.5, 2.0)).ToString("0.00", System.Globalization.CultureInfo.InvariantCulture));
         }
-        _piper = Process.Start(psi) ?? throw new InvalidOperationException("piper start failed");
-        using var kill = ct.Register(() => { try { _piper.Kill(); } catch { } });
-        await _piper.StandardInput.WriteLineAsync(CleanForSpeech(text));
-        _piper.StandardInput.Close();
-        string err = await _piper.StandardError.ReadToEndAsync(ct);
-        await _piper.WaitForExitAsync(ct);
-        int exit = _piper.ExitCode; _piper = null;
+        var proc = Process.Start(psi) ?? throw new InvalidOperationException("piper start failed");
+        _piper = proc;
+        using var kill = ct.Register(() => { try { proc.Kill(); } catch { } });
+        await proc.StandardInput.WriteLineAsync(CleanForSpeech(text));
+        proc.StandardInput.Close();
+        string err = await proc.StandardError.ReadToEndAsync(ct);
+        await proc.WaitForExitAsync(ct);
+        int exit = proc.ExitCode; if (_piper == proc) _piper = null;
         if (exit != 0 || !File.Exists(outWav) || new FileInfo(outWav).Length < 1000)
             throw new InvalidOperationException("Piper synth failed: " +
                 (err.Length > 160 ? err[..160] : err));
@@ -329,7 +330,21 @@ public sealed class VoiceService
             "jarvisnew-reply-" + Guid.NewGuid().ToString("N") + ".wav");
         _replyWav = wav;
         try { await SynthToWavAsync(text, wav, speed, ct); }
-        catch { try { File.Delete(wav); } catch { } _replyWav = null; throw; }
+        catch (Exception piperEx)
+        {
+            JarvisCore.Log("piper failed, windows speech fallback: " + piperEx.Message);
+            try
+            {
+                using var synth = new System.Speech.Synthesis.SpeechSynthesizer();
+                synth.Rate = (int)Math.Clamp((speed - 1) * 5, -5, 5);
+                synth.SetOutputToWaveFile(wav);
+                synth.Speak(CleanForSpeech(text));
+                synth.SetOutputToNull();
+                if (!File.Exists(wav) || new FileInfo(wav).Length < 1000)
+                    throw new InvalidOperationException("windows speech produced no audio");
+            }
+            catch { try { File.Delete(wav); } catch { } _replyWav = null; throw; }
+        }
         ct.ThrowIfCancellationRequested();
         _reader = new WaveFileReader(wav);
         _out = new WaveOutEvent();

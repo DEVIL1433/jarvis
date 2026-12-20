@@ -553,7 +553,7 @@ public sealed partial class MainWindow : Window
         { OnClearChat(this, new RoutedEventArgs()); return; }
         if (lowTrim is "export chat" or "export chats")
         { OnExportChat(this, new RoutedEventArgs()); return; }
-        // v5.1.1 chat/history local priority before brain/tool/web
+        // v5.1.2 chat/history local priority before brain/tool/web
         if (ChatPanelPolicy.IsToggleCommand(q) ||
             ChatPanelPolicy.ParseCommand(q) is not null)
         {
@@ -1862,7 +1862,7 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             JarvisCore.Log("voice speak failed: " + ex.Message);
-            ReplyText.Text += "\n[Voice] Piper could not speak: " + ex.Message;
+            ReplyText.Text += "\n[Voice] Voice unavailable, Sir.";
             if (_state == JarvisState.Speaking) _state = JarvisState.Idle;
             MaybeRestartWake();
         }

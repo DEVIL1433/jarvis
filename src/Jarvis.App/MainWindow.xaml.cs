@@ -204,6 +204,8 @@ public sealed partial class MainWindow : Window
                 return "PC te approval pai nai, Sir. Phone theke eta hobe na.";
             if (PriceIntent.Parse(text) is { } phonePrice)
                 return await PriceAnswer.AnswerAsync(phonePrice);
+            if (await BrainV5.TryHandleAsync(text, AskApprovalAsync) is { } b5p)
+                return b5p.reply;
             if (await Training.TryHandleAsync(text, AskApprovalAsync) is { } trp)
                 return trp.reply;
             if (await V48.TryHandleAsync(text, AskApprovalAsync) is { } v48p)
@@ -602,6 +604,15 @@ public sealed partial class MainWindow : Window
             SetReply($"[{sc.tag}] " + sc.reply.Split('\n')[0], sc.reply);
             _state = JarvisState.Speaking;
             SpeakReply(sc.reply.Length > 220 ? sc.reply[..220] : sc.reply);
+            return;
+        }
+        // v5.0 brain upgrade (learning loop/feedback/trace/planner/router)
+        if (await BrainV5.TryHandleAsync(q, AskApprovalAsync) is { } b5)
+        {
+            JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", b5.reply);
+            SetReply($"[{b5.tag}] " + b5.reply.Split('\n')[0], b5.reply);
+            _state = JarvisState.Speaking;
+            SpeakReply(b5.reply.Length > 220 ? b5.reply[..220] : b5.reply);
             return;
         }
         // v4.2 features 1-9 (MCP/learning/skills/research/dictation/

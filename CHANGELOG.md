@@ -3,6 +3,18 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.0.0] - 2026-12-20
+
+### Added
+- OpenJarvis-level brain upgrade (ideas only, no copied code): learning loop — every brain answer is traced (secret-scrubbed, capped) with a heuristic eval score; `good answer` / `bad answer` feedback updates source/topic weights and style preference, which feed future prompts and routing.
+- Hybrid vector memory: 512-dim token+trigram hash embeddings + keyword + recency over memory facts and chats (`brain search <word>`).
+- Agent planner: `plan task <task>` does plan -> validate/check (invalid steps dropped = fix loop) -> approval -> execute safe steps -> per-step check report.
+- Model router stats: `model router` shows per-source answers, average latency, eval, feedback, and labelled cost/energy estimates.
+- Daily self-test: `brain benchmark` runs deterministic local checks (math/logic/offline/price/no-tool-leak/fuzzy/eval/vector/planner) and stores the score trend.
+- Memory consolidation: `consolidate memory` reports near-duplicate groups and possible conflicts and saves a summary; `consolidate memory delete` deletes duplicates only with approval.
+- Skill learning: `learn skill from last task` saves the last successful plan as a reusable skill, approval-gated.
+- Trace viewer: `trace` shows recent answers with source/eval/feedback; `brain eval` and `brain v5` show learning status.
+
 ## [4.9.0] - 2026-12-20
 
 ### Added

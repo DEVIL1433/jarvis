@@ -991,7 +991,10 @@ public sealed class BrainRouter
             return new BrainReply(reasoned, src);
         }
         if (OfflineKnowledge.TryAnswer(question) is string offline)
+        {
+            BrainV5.Record(question, offline, "Offline", 0, _s.Dir);
             return new BrainReply(offline + GeminiReminder(), "Offline");
+        }
         var v42 = V42Settings.Load(_s.Dir);
         string route = BrainSpeed.Route(question, v42, _s.HasKey);
         string cacheModel = route + "|" + _s.Provider + "|" + _s.ModelFor(_s.Provider) + "|" + _s.OllamaModel;
@@ -1007,6 +1010,8 @@ public sealed class BrainRouter
         string providerQuestion = SmartBrain.ContextFor(question);
         string learnHint = new SelfLearningStore(_s.Dir).ContextHint();
         if (learnHint.Length > 0) providerQuestion = learnHint + "\n" + providerQuestion;
+        string v5Hint = BrainV5.ContextHint(_s.Dir);
+        if (v5Hint.Length > 0) providerQuestion = v5Hint + "\n" + providerQuestion;
         providerQuestion = Reasoning.WrapQuestion(providerQuestion, v42, plan);
         OllamaEnsureResult? ensure = null;
         var order = new List<string>();
@@ -1049,6 +1054,7 @@ public sealed class BrainRouter
                         foreach (string chunk in BrainSpeed.Chunks(answer)) onChunk(chunk);
                     if (history.Count == 0 && v42.AnswerCache)
                         BrainSpeed.CachePut(question, cacheModel, answer, _s.Dir);
+                    BrainV5.Record(question, answer, _cloud.Name, 0, _s.Dir);
                     return new BrainReply(answer, _cloud.Name);
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
@@ -1092,6 +1098,7 @@ public sealed class BrainRouter
                         foreach (string chunk in BrainSpeed.Chunks(answer)) onChunk(chunk);
                     if (history.Count == 0 && v42.AnswerCache)
                         BrainSpeed.CachePut(question, cacheModel, answer, _s.Dir);
+                    BrainV5.Record(question, answer, "Ollama", 0, _s.Dir);
                     return new BrainReply(answer, "Ollama");
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }

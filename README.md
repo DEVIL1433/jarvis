@@ -53,7 +53,7 @@ and keeps it in its own library for instant offline use next time.
 
 ## 🚀 Install
 
-1. Download **`JarvisNew-Setup-v4.9.0.exe`** from the
+1. Download **`JarvisNew-Setup-v5.0.0.exe`** from the
    [latest release](https://github.com/DEVIL1433/jarvis/releases/latest).
 2. Run it — it installs for your user only, no admin password needed.
 3. Open **Jarvis New** from the Desktop shortcut.

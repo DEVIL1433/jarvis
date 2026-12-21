@@ -173,10 +173,10 @@ public sealed class HologramState
         Explode = ExplodeTarget = 0;
         Wireframe = false; SpinPaused = false;
         PanX = 0; PanY = 0; TargetY = 0; Spin360 = 0; ViewName = "orbit";
-        Tint = null; TintName = "";
+        Tint = null; TintName = ""; IsAvatar = false;
         if (IsSolar) { SolarSelected = "Earth"; SolarPaused = false; SolarTime = 2.0; ScaleFactor = 1f; }
     }
-    public void Clear() { Mesh = null; Name = ""; Build = 0; Tint = null; TintName = ""; }
+    public void Clear() { Mesh = null; Name = ""; Build = 0; Tint = null; TintName = ""; IsAvatar = false; }
     public void ResetCamera()
     {
         (RotY, RotX, ScaleFactor) = DefaultCamera();

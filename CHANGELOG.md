@@ -3,6 +3,11 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.6.1] - 2026-12-21
+
+### Fixed
+- Old hologram structure restored: normal objects (human/car/rocket/earth/robot etc.) stay on the home blue core scene with floating Agenda/Memory/System/Clock cards, top toolbar (Realistic/Front/Back/Left/Right/Top/Bottom/Wireframe/Reset/Info), MODEL INFO card, right glass chat and bottom Ask pill. The solar system scene only keeps its solar title/list/info/detail/control structure. Rendering quality, camera, materials, solar quality and the `solor system` fuzzy fix are kept.
+
 ## [5.5.0] - 2026-12-21
 
 ### Added

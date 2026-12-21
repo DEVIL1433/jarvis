@@ -446,7 +446,8 @@ public sealed partial class MainWindow : Window
         if (_thinkingText != null)
             _thinkingText.Text = "Jarvis is thinking" + new string('.', 1 + (_thinkingDots++ % 3));
         UpdateWakeIndicator();
-        // v3.0 hologram toolbar + info panel
+        // Old structure: top toolbar + MODEL INFO panel for normal
+        // objects; solar scene has its own structure instead.
         bool holoUi = _holo.Active;
         HoloToolbar.Visibility = holoUi && !_holo.IsSolar ? Visibility.Visible : Visibility.Collapsed;
         HoloInfoPanel.Visibility = holoUi && !_holo.IsSolar && _holo.InfoVisible

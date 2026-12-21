@@ -936,8 +936,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.5.0.0" &&
-                    AppInfo.AboutText().Contains("5.5.0.0"));
+                Check("prod-version-about", AppInfo.Version == "5.6.1.0" &&
+                    AppInfo.AboutText().Contains("5.6.1.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -963,7 +963,7 @@ public static class Program
                 Check("prod-update-check-local", !noneNewer && foundNewer &&
                     updateText.Contains("9.9.9") &&
                     updateText.Contains("github.com/DEVIL1433/jarvis") &&
-                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.5.0.exe") == new Version(5,5,0,0) &&
+                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.6.1.exe") == new Version(5,6,1,0) &&
                     UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v99999.exe") == null, updateText);
                 // v5.3 audit checks
                 var auditFails = FriendlyError.SelfTest();
@@ -1748,6 +1748,43 @@ public static class Program
                       !HologramCommands.IsSolarIntent("system status");
                 Check("solar-intent-exact-words", solarWordsOk,
                     string.Join(" | ", solarWords));
+            }
+            // v5.6.1 old structure restored (dynamo: "i need my old
+            // structure"): normal objects use home scene + top
+            // toolbar views/modes + model info; solar ONLY keeps
+            // its title/list/info/detail/control scene.
+            {
+                var oldModels = new ModelStore();
+                var rocket56 = new HologramState();
+                string? rRocket = HologramCommands.TryHandle(
+                    "show rocket", rocket56, oldModels);
+                string? rFront = HologramCommands.TryHandle(
+                    "front view", rocket56, oldModels);
+                string? rWire = HologramCommands.TryHandle(
+                    "wireframe", rocket56, oldModels);
+                string? rInfo = HologramCommands.TryHandle(
+                    "model info", rocket56, oldModels);
+                string? rReal = HologramCommands.TryHandle(
+                    "realistic mode", rocket56, oldModels);
+                var solar56 = new HologramState();
+                HologramCommands.TryHandle("solor system", solar56,
+                                           oldModels);
+                bool oldOk = rRocket != null && rocket56.Active &&
+                    !rocket56.IsSolar && rocket56.Name == "rocket" &&
+                    rFront != null && rocket56.ViewName == "front" &&
+                    rWire != null && rocket56.Wireframe &&
+                    rInfo != null && rInfo.Contains("Polygons") &&
+                    rocket56.InfoVisible &&
+                    rReal != null &&
+                    rocket56.Mode == HoloMode.Realistic &&
+                    solar56.IsSolar &&
+                    SolarSystemRenderer.Bodies.Length == 9 &&
+                    SolarSystemRenderer.HitTest(solar56, 120, 381) ==
+                        "select:Earth";
+                Check("old-structure-v561", oldOk,
+                    $"rocket={rocket56.Name} view={rocket56.ViewName} " +
+                    $"wire={rocket56.Wireframe} mode={rocket56.Mode} " +
+                    $"solar={solar56.IsSolar}");
             }
             // object renders: solid mesh centre must be non-blank/varied
             foreach (var (obj, brightMin) in new (string, int)[]

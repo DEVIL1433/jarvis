@@ -223,6 +223,10 @@ public sealed class HologramScene
             DrawComets(ds, cx, cy, rr, time);
         }
 
+        // Old structure (dynamo order): solar scene ONLY gets the
+        // solar title/list/info/detail/control structure; every
+        // other object stays on the home core scene with floating
+        // cards, top toolbar and model info card.
         if (holoActive && holo!.IsSolar)
             SolarSystemRenderer.Draw(ds, holo, time, holoQuality);
         else if (holoActive) HologramRenderer.Draw(ds, holo!, time, holoQuality, _dot);

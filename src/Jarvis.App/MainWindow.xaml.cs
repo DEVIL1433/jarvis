@@ -17,6 +17,11 @@ public sealed partial class MainWindow : Window
     float _morph, _morphTarget;
     readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(250) };
     CancellationTokenSource? _askCts;
+    int _questionGen; // v5.4 question re-entrancy: latest question wins
+    int _speakGen;    // v5.4 speech race: latest reply wins
+    readonly WheelGate _wheelGate = new(); // v5.4 wheel 4x fix
+    DateTime _wakeFailUntil = DateTime.MinValue; // wake mic loop backoff
+    int _wakeFailCount;
     readonly VoiceService _voice = new();
     VoiceSettings _voiceSettings = VoiceSettings.Load();
     bool _spaceHeld, _wakeArmed;
@@ -189,7 +194,16 @@ public sealed partial class MainWindow : Window
         {
             if (_state == JarvisState.Listening) _state = JarvisState.Idle;
             ReplyText.Text = "[Voice] " + msg;
-            MaybeRestartWake();
+            // v5.4 wake mic loop fix: a failing mic (no device / no
+            // permission) must not re-arm in a tight loop. Back off
+            // 5s, 15s, 30s... and only then retry wake.
+            _wakeArmed = false;
+            _wakeFailCount++;
+            _wakeFailUntil = DateTime.Now.AddSeconds(
+                Math.Min(60, 5 * _wakeFailCount));
+            _ = Task.Delay(TimeSpan.FromSeconds(
+                    Math.Min(60, 5 * _wakeFailCount)))
+                .ContinueWith(_ => DispatcherQueue.TryEnqueue(MaybeRestartWake));
         });
         _voice.PlaybackFinished += () => DispatcherQueue.TryEnqueue(() =>
         {
@@ -202,6 +216,10 @@ public sealed partial class MainWindow : Window
         _voice.WakeSegmentEmpty += () => DispatcherQueue.TryEnqueue(MaybeRestartWake);
         PhoneControl.Handler = async text =>
         {
+            // v5.4: safety-setting/credential/code/update commands are
+            // PC-only, never from the phone (even with approval).
+            if (PhoneGuard.BlockedFromPhone(text))
+                return "Eta phone theke hobe na, Sir. PC te nije koro (settings/permission/code/update PC-only).";
             // H3: permission/mail/post/trade from phone needs PC Approve.
             if (PhoneGuard.NeedsPcApproval(text) &&
                 !await ConfirmAsync("phone_pc_approval",
@@ -430,8 +448,8 @@ public sealed partial class MainWindow : Window
         UpdateWakeIndicator();
         // v3.0 hologram toolbar + info panel
         bool holoUi = _holo.Active;
-        HoloToolbar.Visibility = holoUi ? Visibility.Visible : Visibility.Collapsed;
-        HoloInfoPanel.Visibility = holoUi && _holo.InfoVisible
+        HoloToolbar.Visibility = holoUi && !_holo.IsSolar ? Visibility.Visible : Visibility.Collapsed;
+        HoloInfoPanel.Visibility = holoUi && !_holo.IsSolar && _holo.InfoVisible
             ? Visibility.Visible : Visibility.Collapsed;
         if (holoUi && _holo.Mesh != null)
         {
@@ -540,6 +558,11 @@ public sealed partial class MainWindow : Window
     async void SendQuestion(string q)
     {
         if (q.Length == 0) return;
+        // v5.4 re-entrancy: a new question supersedes the previous
+        // one. The old flow checks its generation after awaits and
+        // quietly stops instead of overwriting the new reply/state.
+        int gen = ++_questionGen;
+        bool Stale() => gen != _questionGen;
         AskBox.Text = "";
         // v2.6.2 typo-tolerant commands: safe corrections just run
         // ('setting' -> settings); destructive/ambiguous ask first.
@@ -822,15 +845,18 @@ public sealed partial class MainWindow : Window
             return;
         }
         _state = JarvisState.Thinking; ReplyText.Text = "Thinking… (Esc to cancel)";
-        _askCts?.Cancel(); _askCts = new CancellationTokenSource();
+        _askCts?.Cancel();
+        var askCts = new CancellationTokenSource(); _askCts = askCts;
         string reply, brain;
         try
         {
-            // v4.2 streaming reply: tokens fill the thinking bubble live.
+            // v4.2 streaming reply: tokens fill the thinking bubble live
+            // (v5.4 StreamGate inside BrainRouter checks before display).
             var history = JarvisCore.RecentHistory();
-            var streamed = await new BrainRouter().AskAsync(q, history, _askCts.Token,
+            var streamed = await new BrainRouter().AskAsync(q, history, askCts.Token,
                 chunk => DispatcherQueue.TryEnqueue(() =>
                 {
+                    if (Stale()) return; // superseded question
                     // v4.6.1 never stream raw tool JSON to the user
                     if (ToolSuggestion.LooksLikeToolJson(chunk) ||
                         chunk.TrimStart().StartsWith("{"))
@@ -843,11 +869,17 @@ public sealed partial class MainWindow : Window
                         _thinkingText.Text = chunk.Length > 900 ? chunk[^900..] : chunk;
                     ReplyText.Text = chunk.Split('\n')[0];
                 }));
+            if (Stale()) return;
             reply = streamed.Text; brain = streamed.Brain;
             RouterTelemetry.Record("question", brain, 0);
             // save only after tool-JSON sanitising below
         }
-        catch (OperationCanceledException) { SetReply("[Local] Cancelled, Sir.", "Cancelled, Sir."); _state = JarvisState.Idle; return; }
+        catch (OperationCanceledException)
+        {
+            if (Stale()) return;
+            SetReply("[Local] Cancelled, Sir.", "Cancelled, Sir.");
+            _state = JarvisState.Idle; return;
+        }
         catch (Exception ex)
         {
             JarvisCore.Log("brain fallback: " + ex.Message);
@@ -857,10 +889,31 @@ public sealed partial class MainWindow : Window
         // Brain tool suggestion: strict JSON only, validated by registry+policy.
         // v2.6: only for clear commands with sane args. A question can
         // never trigger a tool (the "online search" file-search bug).
-        if (ToolSuggestion.TryParse(reply) is { } suggestion &&
-            Router.SuggestionAllowed(q, suggestion.tool, suggestion.args, out string blockReason))
+        // v5.4: the suggested tool+args must match the user's words.
+        // Allow = run (L0/L1 no approval). Confirm = ask Approve/Deny
+        // with the exact tool+args first. Refuse = never run.
+        var parsedSuggestion = ToolSuggestion.TryParse(reply);
+        var decision = parsedSuggestion is { } ps
+            ? Router.DecideSuggestion(q, ps.tool, ps.args, out string blockReason)
+            : Router.SuggestionDecision.Refuse;
+        bool suggestionApproved = decision == Router.SuggestionDecision.Allow;
+        if (decision == Router.SuggestionDecision.Confirm &&
+            parsedSuggestion is { } cs)
+        {
+            string argsText = string.Join(", ", cs.args.Select(kv =>
+                kv.Key + "=" + SecretRedactor.Redact(kv.Value)));
+            suggestionApproved = await ConfirmAsync("brain_tool_confirm",
+                $"Brain wants to run tool '{cs.tool}' ({argsText}). " +
+                "This does not clearly match your words. Run it?",
+                cs.tool);
+            if (Stale()) return;
+            if (!suggestionApproved)
+                JarvisCore.Log($"tool suggestion confirm denied tool={cs.tool}");
+        }
+        if (parsedSuggestion is { } suggestion && suggestionApproved)
         {
             var result = await Tools.ExecuteAsync(suggestion.tool, suggestion.args, "brain-suggestion");
+            if (Stale()) return;
             reply = result.Ok
                 ? ToolSuggestion.Sanitize(result.Text, "Done, Sir.")
                 : ChatPanelPolicy.FriendlyToolFailure(q);
@@ -896,6 +949,7 @@ public sealed partial class MainWindow : Window
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
             SetReply($"[{brain}] {reply}", reply);
         }
+        if (Stale()) return;
         if (low.Contains("rocket")) { _holo.Show(MeshLibrary.Build("rocket"), "rocket"); _morphTarget = 1; _state = JarvisState.Object; }
         else if (low == "core" || low.Contains("back to core")) { _holo.Clear(); _morphTarget = 0; _state = JarvisState.Idle; }
         else _state = JarvisState.Speaking;
@@ -947,7 +1001,7 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                return "Avatar model could not load, Sir: " + ex.Message;
+                return "Avatar model could not load, Sir: " + FriendlyError.Safe(ex);
             }
         }
         _avatarHolo.Show(mesh, $"avatar {_avatar.Who}");
@@ -1221,15 +1275,25 @@ public sealed partial class MainWindow : Window
             sv.VerticalOffset, delta, sv.ScrollableHeight);
         sv.ChangeView(null, next, null, disableAnimation: true);
     }
+    // v5.4: one physical wheel event reaches up to four
+    // handledEventsToo handlers; the gate lets only the first act.
+    bool WheelOnce(Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
+    {
+        var pt = e.GetCurrentPoint(RootGrid);
+        return _wheelGate.TryAccept(pt.Timestamp,
+            pt.Properties.MouseWheelDelta, pt.Position.X, pt.Position.Y);
+    }
     void OnChatWheel(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
         if (!_chatOpen || SettingsPanel.Visibility == Visibility.Visible) return;
+        if (!WheelOnce(e)) { e.Handled = true; return; }
         ScrollBy(ChatScroll, WheelDelta(e, ChatPanel));
         e.Handled = true;
     }
     void OnSettingsWheel(object sender, Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e)
     {
         if (SettingsPanel.Visibility != Visibility.Visible) return;
+        if (!WheelOnce(e)) { e.Handled = true; return; }
         ScrollBy(SettingsScroll, WheelDelta(e, SettingsPanel));
         e.Handled = true;
     }
@@ -1240,6 +1304,7 @@ public sealed partial class MainWindow : Window
         // widened for tilt) or Settings overlay is open.
         try
         {
+            if (!WheelOnce(e)) { e.Handled = true; return; }
             if (SettingsPanel.Visibility == Visibility.Visible)
             { ScrollBy(SettingsScroll, WheelDelta(e, SceneGrid)); e.Handled = true; return; }
             var pt = e.GetCurrentPoint(SceneGrid).Position;
@@ -1408,7 +1473,7 @@ public sealed partial class MainWindow : Window
         { ReplyText.Text = "[Local] Chat export cancelled, Sir."; return; }
         try { SetReply("[Local] Chat exported, Sir: " + ChatStore.Export(),
                        "Chat exported, Sir."); }
-        catch (Exception ex) { ReplyText.Text = "[Local] Chat export failed: " + ex.Message; }
+        catch (Exception ex) { ReplyText.Text = "[Local] Chat export failed: " + FriendlyError.Safe(ex); }
     }
     async void OnClearChat(object sender, RoutedEventArgs e)
     {
@@ -1468,7 +1533,7 @@ public sealed partial class MainWindow : Window
         try {
             var r = await new BrainRouter().TestSelectedAsync();
             SetupStatus.Text = $"[{r.Brain}] {r.Text} Finish setup, Sir.";
-        } catch (Exception ex) { SetupStatus.Text = "Key saved, test failed: " + ex.Message; }
+        } catch (Exception ex) { SetupStatus.Text = "Key saved, test failed: " + FriendlyError.Safe(ex); }
     }
     async void OnSetupLocalBrain(object sender, RoutedEventArgs e)
     {
@@ -1485,7 +1550,7 @@ public sealed partial class MainWindow : Window
             });
             SetupStatus.Text = msg + " Finish setup, Sir.";
         } catch (Exception ex) {
-            SetupStatus.Text = "Local setup stopped: " + ex.Message;
+            SetupStatus.Text = "Local setup stopped: " + FriendlyError.Safe(ex);
         }
     }
     void OnSetupOffline(object sender, RoutedEventArgs e)
@@ -1517,7 +1582,7 @@ public sealed partial class MainWindow : Window
             await _voice.SpeakAsync("Jarvis voice online, Sir.", _voiceSettings.Speed);
             SetupStatus.Text = "Voice test playing, Sir. " + VoicePaths.StatusText();
         }
-        catch (Exception ex) { SetupStatus.Text = "Voice test failed: " + ex.Message; }
+        catch (Exception ex) { SetupStatus.Text = "Voice test failed: " + FriendlyError.Safe(ex); }
     }
     async void OnBackupNow(object sender, RoutedEventArgs e)
     {
@@ -1528,7 +1593,7 @@ public sealed partial class MainWindow : Window
                 folder))
         { SettingsStatus.Text = "Backup cancelled, Sir."; return; }
         try { SettingsStatus.Text = "Backup saved, Sir: " + BackupService.CreateBackup(); }
-        catch (Exception ex) { SettingsStatus.Text = "Backup failed: " + ex.Message; }
+        catch (Exception ex) { SettingsStatus.Text = "Backup failed: " + FriendlyError.Safe(ex); }
     }
     void OnHealthCheck(object sender, RoutedEventArgs e) =>
         SettingsStatus.Text = HealthCheck.Run();
@@ -1588,7 +1653,7 @@ public sealed partial class MainWindow : Window
                     folder))
                 return ("Backup cancelled, Sir.", "Local");
             try { return ("Backup saved, Sir: " + BackupService.CreateBackup(), "Local"); }
-            catch (Exception ex) { return ("Backup failed, Sir: " + ex.Message, "Local"); }
+            catch (Exception ex) { return ("Backup failed, Sir: " + FriendlyError.Safe(ex), "Local"); }
         }
         if (t is "restore" or "restore jarvis" or "restore info" or "restore backup")
         {
@@ -1653,7 +1718,7 @@ public sealed partial class MainWindow : Window
                 (AppWindow.Presenter as Microsoft.UI.Windowing.OverlappedPresenter)?.Minimize();
                 return ("Minimized, Sir. Click Jarvis New in the taskbar to return.", "Local");
             }
-            catch (Exception ex) { return ("Could not minimize, Sir: " + ex.Message, "Local"); }
+            catch (Exception ex) { return ("Could not minimize, Sir: " + FriendlyError.Safe(ex), "Local"); }
         }
         if (t is "quit" or "exit" or "close jarvis" or "quit jarvis")
         { _reallyQuit = true; Close(); return ("Closing, Sir.", "Local"); }
@@ -1674,7 +1739,7 @@ public sealed partial class MainWindow : Window
         if (!await ConfirmAsync("memory_export", "Export all memories to a text file", folder))
         { SettingsStatus.Text = "Export cancelled, Sir."; return; }
         try { SettingsStatus.Text = "Memory exported, Sir: " + _memory.ExportTo(folder); }
-        catch (Exception ex) { SettingsStatus.Text = "Export failed: " + ex.Message; }
+        catch (Exception ex) { SettingsStatus.Text = "Export failed: " + FriendlyError.Safe(ex); }
     }
 
     async void OnClearMemory(object sender, RoutedEventArgs e)
@@ -1793,7 +1858,7 @@ public sealed partial class MainWindow : Window
             if (!await ConfirmAsync("memory_export", "Export all memories to a text file", folder))
                 return ("Export cancelled, Sir.", "Memory");
             try { return ("Memory exported, Sir: " + _memory.ExportTo(folder), "Memory"); }
-            catch (Exception ex) { return ("Export failed, Sir: " + ex.Message, "Memory"); }
+            catch (Exception ex) { return ("Export failed, Sir: " + FriendlyError.Safe(ex), "Memory"); }
         }
 
         // ---- Chat search / today summary ----
@@ -1935,14 +2000,46 @@ public sealed partial class MainWindow : Window
 
     async void SpeakReply(string reply)
     {
-        if (!_voiceSettings.SpeakReplies || _voiceSettings.Muted) { MaybeRestartWake(); return; }
+        // v5.4 speech race + stuck-Speaking fix: latest reply wins;
+        // muted/empty/failed speech always returns the state to Idle
+        // (callers set Speaking before calling), and a watchdog
+        // clears Speaking if playback-finished never arrives.
+        int gen = ++_speakGen;
+        if (!_voiceSettings.SpeakReplies || _voiceSettings.Muted ||
+            string.IsNullOrWhiteSpace(reply))
+        {
+            if (_state == JarvisState.Speaking)
+                _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
+            MaybeRestartWake();
+            return;
+        }
         try
         {
             _state = JarvisState.Speaking;
             await _voice.SpeakAsync(reply.Length > 400 ? reply[..400] : reply, _voiceSettings.Speed);
+            if (gen != _speakGen) return; // newer reply took over
+            if (!_voice.IsSpeaking)
+            {
+                if (_state == JarvisState.Speaking)
+                    _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
+                MaybeRestartWake();
+                return;
+            }
+            // Watchdog: poll until playback ends (normal path is the
+            // PlaybackFinished event); never stay Speaking forever.
+            for (int i = 0; i < 240 && gen == _speakGen &&
+                            _voice.IsSpeaking; i++)
+                await Task.Delay(500);
+            if (gen == _speakGen && _state == JarvisState.Speaking &&
+                !_voice.IsSpeaking)
+            {
+                _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
+                MaybeRestartWake();
+            }
         }
         catch (Exception ex)
         {
+            if (gen != _speakGen) return;
             JarvisCore.Log("voice speak failed: " + ex.Message);
             ReplyText.Text += "\n[Voice] Voice unavailable, Sir.";
             if (_state == JarvisState.Speaking) _state = JarvisState.Idle;
@@ -2058,7 +2155,7 @@ public sealed partial class MainWindow : Window
             catch (Exception ex)
             {
                 DispatcherQueue.TryEnqueue(() =>
-                { ShowFromTray(); SetReply("[Dictation] Failed, Sir: " + ex.Message, "Dictation failed, Sir."); });
+                { ShowFromTray(); SetReply("[Dictation] Failed, Sir: " + FriendlyError.Safe(ex), "Dictation failed, Sir."); });
             }
             return;
         }
@@ -2109,7 +2206,7 @@ public sealed partial class MainWindow : Window
             }
             catch (Exception ex)
             {
-                ReplyText.Text = "[Voice] Could not transcribe: " + ex.Message;
+                ReplyText.Text = "[Voice] Could not transcribe: " + FriendlyError.Safe(ex);
                 _state = JarvisState.Idle;
                 MaybeRestartWake();
             }
@@ -2119,9 +2216,11 @@ public sealed partial class MainWindow : Window
     void StartWake()
     {
         if (_voice.IsListening || _voice.IsSpeaking || _state == JarvisState.Thinking) return;
+        if (DateTime.Now < _wakeFailUntil) return; // mic backoff
         _wakeArmed = true;
         _voice.StartListening(wakeMode: true);
         if (!_voice.IsListening) _wakeArmed = false;
+        else _wakeFailCount = 0;
     }
 
     (int batt, bool charging) BatteryNow()
@@ -2140,6 +2239,7 @@ public sealed partial class MainWindow : Window
         _wakePausedBattery = _voiceSettings.WakeWord && !charging && batt >= 0 && batt < 30;
         if (WakePolicy.ShouldRun(_voiceSettings.WakeWord, _prod.SafeMode, batt, charging)
             && !_voice.IsListening && !_voice.IsSpeaking
+            && DateTime.Now >= _wakeFailUntil
             && _state != JarvisState.Thinking && SettingsPanel.Visibility != Visibility.Visible)
             StartWake();
     }
@@ -2409,7 +2509,7 @@ public sealed partial class MainWindow : Window
             var r = await new BrainRouter().TestSelectedAsync();
             SettingsStatus.Text = $"[{r.Brain}] {r.Text}";
         }
-        catch (Exception ex) { SettingsStatus.Text = "Test failed: " + ex.Message; }
+        catch (Exception ex) { SettingsStatus.Text = "Test failed: " + FriendlyError.Safe(ex); }
     }
     async void OnTestVoice(object sender, RoutedEventArgs e)
     {
@@ -2420,7 +2520,7 @@ public sealed partial class MainWindow : Window
             await _voice.SpeakAsync("Jarvis voice online, Sir.", _voiceSettings.Speed);
             SettingsStatus.Text = "Voice test playing, Sir. " + VoicePaths.StatusText();
         }
-        catch (Exception ex) { SettingsStatus.Text = "Voice test failed: " + ex.Message; }
+        catch (Exception ex) { SettingsStatus.Text = "Voice test failed: " + FriendlyError.Safe(ex); }
     }
 
     void OnSend(object sender, RoutedEventArgs e) => Send();
@@ -2615,7 +2715,22 @@ public sealed partial class MainWindow : Window
     {
         if (!_holo.Active || SettingsPanel.Visibility == Visibility.Visible) return;
         var pt = e.GetCurrentPoint(SceneGrid).Position;
-        if (!HoloDragMath.InHoloZone(pt.X, pt.Y)) return;
+        if (_holo.IsSolar && SolarSystemRenderer.HitTest(_holo, pt.X, pt.Y) is string act)
+        {
+            if (act.StartsWith("select:"))
+            {
+                _holo.SolarSelected = act[7..];
+                var b = SolarSystemRenderer.Bodies.First(x => x.Name == _holo.SolarSelected);
+                ReplyText.Text = $"[Hologram] {b.Name} selected, Sir. Diameter {b.Diameter}, distance {b.Distance}, temp {b.Temp}.";
+            }
+            else if (act == "pause") { _holo.SolarPaused = true; ReplyText.Text = "[Hologram] Solar system paused, Sir."; }
+            else if (act == "rotate") { _holo.SolarPaused = false; ReplyText.Text = "[Hologram] Solar system rotating, Sir."; }
+            else if (act == "reset")
+            { _holo.SolarTime = 2.0; _holo.SolarSelected = "Earth"; _holo.SolarPaused = false; _holo.ResetCamera(); _holo.ScaleFactor = 1f;
+              ReplyText.Text = "[Hologram] Solar system reset, Sir."; }
+            RefreshCards(); return;
+        }
+        if (!HoloDragMath.InHoloZone(pt.X, pt.Y) && !_holo.IsSolar) return;
         if ((DateTime.Now - _lastTap).TotalMilliseconds < 350)
         { // double-click reset view
             _holo.ResetCamera();
@@ -2660,7 +2775,7 @@ public sealed partial class MainWindow : Window
             if (paths.Count == 0) { SetReply("[Local] Drop a file, Sir, not a folder.", "Drop a file, Sir."); return; }
             foreach (string path in paths) await HandleFileAsync(path);
         }
-        catch (Exception ex) { SetReply("[Local] Drop failed, Sir: " + ex.Message, "Drop failed, Sir."); }
+        catch (Exception ex) { SetReply("[Local] Drop failed, Sir: " + FriendlyError.Safe(ex), "Drop failed, Sir."); }
     }
     async void OnAttach(object sender, RoutedEventArgs e)
     {
@@ -2676,7 +2791,7 @@ public sealed partial class MainWindow : Window
             var files = await picker.PickMultipleFilesAsync();
             foreach (var f in files.Take(3)) await HandleFileAsync(f.Path);
         }
-        catch (Exception ex) { SetReply("[Local] Attach failed, Sir: " + ex.Message, "Attach failed, Sir."); }
+        catch (Exception ex) { SetReply("[Local] Attach failed, Sir: " + FriendlyError.Safe(ex), "Attach failed, Sir."); }
     }
     async Task HandleFileAsync(string path)
     {
@@ -2759,8 +2874,9 @@ public sealed partial class MainWindow : Window
                 "Take ONE screenshot of your screen now and read it " +
                 "(Jarvis hides first; image stays in memory, never saved or shared" +
                 (AiVision.Supported(BrainSettings.Load())
-                    ? $"; sent to {BrainSettings.Load().Selected.Display} vision"
-                    : "; local OCR only") + ")",
+                    ? $"; sent to {BrainSettings.Load().Selected.Display} vision " +
+                      "(hide passwords/OTP on screen first)"
+                    : "; local OCR only, text secret-redacted before any cloud brain") + ")",
                 "Primary screen"))
         {
             SetReply("[Local] Screen look cancelled, Sir.", "Screen look cancelled, Sir.");
@@ -2806,7 +2922,7 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             if (!wasHidden) ShowFromTray();
-            SetReply("[Local] Screen look failed, Sir: " + ex.Message,
+            SetReply("[Local] Screen look failed, Sir: " + FriendlyError.Safe(ex),
                      "Screen look failed, Sir.");
             _state = JarvisState.Idle;
         }

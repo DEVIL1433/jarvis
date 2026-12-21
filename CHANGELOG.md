@@ -3,6 +3,31 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.5.0] - 2026-12-21
+
+### Added
+- Reference-quality solar-system hologram: animated sun with corona/granulation, 8 textured planets on tilted glowing orbits, asteroid belt, star field/nebula, labels, planet list, selected-planet info card, sun info card and rotate/pause/reset controls. Say `show solar system`, `select saturn`, `pause`, `rotate`, `reset solar`, or click a planet/list/control.
+- All holograms get layered cyan bloom and depth dust behind the object.
+
+## [5.4.0] - 2026-12-21
+
+### Fixed
+- Brain tool suggestions must match the user's words: a clear command naming the tool and its arguments may run (level 0/1 without approval); a mismatch asks Approve/Deny with the exact tool and arguments first; questions, unknown/blocked tools, private URLs and destructive tools the user did not ask for are refused.
+- `open_url` blocks private, localhost, link-local and cloud-metadata targets, and resolves the host first. Website/research/web-model/skill/price/update/Ollama fetches use DNS-rebinding-pinned connections (connect only to validated public IPs, TLS still checked against the host name, redirects re-validated per hop).
+- Phone control: `facebook post:`, `phone off` and other risky phrasings can no longer bypass PC approval; settings/permission/code/update commands are PC-only from the phone. PINs are PBKDF2-hashed, weak PINs are refused, a 30-minute IP-bound session token replaces sending the PIN on every request, and the plain-http LAN risk is warned about plainly.
+- Ollama installer is Authenticode-verified (signature chain + signer) before it runs, with a redirect host allowlist; the Jarvis update installer is re-hashed immediately before launch.
+- Cloud-brain prompts are secret-redacted at the provider boundary (history, memory context, mail and screen text); local Ollama is untouched. Streaming replies are buffered and quality-checked before display, so tool JSON, URL-only and refusal answers never appear while streaming.
+- Mouse-wheel scrolling no longer applies one notch up to four times; speech, wake-word and question re-entrancy races and the stuck Speaking state are fixed.
+- GLB loading guards node-children cycles, depth, and negative/out-of-range indices and offsets; the hologram static-frame cache no longer clips the bob/reflection and keys on avatar pose and device.
+
+## [5.3.0] - 2026-12-21
+
+### Fixed
+- Full audit fix: installer keeps training/brain5/safemode/crash/backup-before-fresh data on fresh/keep-data uninstall, verifies payload before shortcuts/registry, blocks downgrade, closes running Jarvis gracefully, requires Windows build 17763+ x64, fails on `/testdir` without a value, respects GUI checkbox options and disables Close during install/uninstall.
+- Backup includes training/brain5/state with a WAL-safe SQLite snapshot, never any `*.dpapi`, and deletes partial zip on failure. Autostart counts only the exact exe path. Update check unified on GitHub Releases (DEVIL1433/jarvis).
+- Security/UI/voice/hologram/brain/tools: friendly redacted user errors (no raw exception/tool-JSON/secret/path leak), Bengali voice download redirect host allowlist + size cap + tmp cleanup, update-release parsing null-safe, public-IP no-redirect, tool args secret redaction, data-dir override restricted to JarvisNew folders, voice sample/stop thread guards, avatar/mesh finite/null guards, settings wrong-type tolerance.
+- Build pipeline checks exit codes, DLL/setup hashes and GUI alive; payload scan rejects any `*.db`/`*.dpapi`.
+
 ## [5.2.0] - 2026-12-20
 
 ### Added

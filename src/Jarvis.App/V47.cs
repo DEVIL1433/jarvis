@@ -26,6 +26,10 @@ public static class SecretRedactor
         (new Regex(@"(?i)\bBearer\s+[A-Za-z0-9._\-]{8,}", RegexOptions.Compiled), "Bearer " + Mask),
         (new Regex(@"\bsk-[A-Za-z0-9_\-]{16,}\b", RegexOptions.Compiled), Mask),
         (new Regex(@"\bgh[pousr]_[A-Za-z0-9]{20,}\b", RegexOptions.Compiled), Mask),
+        (new Regex(@"\bsk-ant-[A-Za-z0-9_\-]{16,}\b", RegexOptions.Compiled), Mask),
+        (new Regex(@"\bgsk_[A-Za-z0-9_\-]{16,}\b", RegexOptions.Compiled), Mask),
+        (new Regex(@"\bxai-[A-Za-z0-9_\-]{16,}\b", RegexOptions.Compiled), Mask),
+        (new Regex(@"\bgithub_pat_[A-Za-z0-9_]{20,}\b", RegexOptions.Compiled), Mask),
         (new Regex(@"\bAKIA[A-Z0-9]{16}\b", RegexOptions.Compiled), Mask),
         (new Regex(@"\bAIza[A-Za-z0-9_\-]{20,}\b", RegexOptions.Compiled), Mask),
         (new Regex(@"\bxox[baprs]-[A-Za-z0-9\-]{10,}\b", RegexOptions.Compiled), Mask),
@@ -67,6 +71,24 @@ public static class SecretRedactor
 
     public static bool ContainsSecret(string? text) =>
         !string.IsNullOrEmpty(text) && Redact(text) != text;
+
+    // v5.4 cloud-bound redaction: everything Redact does, plus
+    // memory/mail/screen shapes that must not leave the PC in a cloud
+    // prompt: Aadhaar-style 12-digit numbers, long OTP/PIN runs next
+    // to their label, and email addresses in bulk context are kept
+    // only when the user typed them in the current question (caller
+    // redacts history/context, see Providers/Brain).
+    public static string RedactForCloud(string? text)
+    {
+        string s = Redact(text);
+        // Aadhaar: 4-4-4 digit groups (spaces or dashes).
+        s = Regex.Replace(s, @"\b\d{4}[ \-]\d{4}[ \-]\d{4}\b", Mask);
+        // Labelled codes with spaces: "otp is 4 8 2 9 1 3".
+        s = Regex.Replace(s,
+            @"(?i)\b(otp|pin|code)\b(\s*(?:is|:|=)\s*)(?:\d[ \-]?){4,8}\d",
+            "$1$2" + Mask);
+        return s;
+    }
 
     public static List<string> SelfTest()
     {
@@ -222,14 +244,104 @@ public static class PhoneGuard
         return true;
     }
 
-    // Phone may chat/ask, but changing permission level or reading mail
-    // needs a human Approve on the PC itself (wired in MainWindow).
+    // v5.4: plain http on the LAN is NOT encrypted. Anyone on the same
+    // WiFi could read the PIN/session and commands. Said plainly in
+    // the start reply, the phone page and Settings; risky commands
+    // still need a human Approve on the PC itself.
+    public const string PlaintextWarning =
+        "Warning, Sir: phone control is plain http on your WiFi (not " +
+        "encrypted). Use only your own trusted WiFi, turn it off when " +
+        "done ('phone off'), and risky commands still need PC Approve.";
+
+    static string NormPhone(string text) =>
+        Regex.Replace((text ?? "").Trim().ToLowerInvariant(),
+            @"\s+", " ").TrimEnd('.', '!', '?').Trim();
+
+    // Commands a phone may NEVER run, even with PC approval: changing
+    // the safety settings themselves, credentials, code execution and
+    // self-update. These are PC-only.
+    public static bool BlockedFromPhone(string text)
+    {
+        string t = NormPhone(text);
+        return Regex.IsMatch(t,
+            @"^(permission level|set permission|settings|open settings|safe mode|autostart|update jarvis|download update|run code|create .* model|export (memory|chat|training)|backup jarvis)\b") ||
+               Regex.IsMatch(t,
+            @"\b(api key|password|token|secret|otp|pin set|set pin|brain setup)\b.*\b(set|save|show|tell|what|give)\b");
+    }
+
+    // Phone may chat/ask, but anything that sends, posts, trades,
+    // types, clicks, opens, deletes, reads private data or changes
+    // PC/phone state needs a human Approve on the PC itself (wired in
+    // MainWindow). v5.4: every real command phrasing is covered --
+    // "facebook post: hi" and "phone off" used to slip past the old
+    // keyword list ("post on facebook" / "phone control off" only).
     public static bool NeedsPcApproval(string text)
     {
-        string t = (text ?? "").Trim().ToLowerInvariant();
-        return Regex.IsMatch(t, @"^(permission level|set permission)\b") ||
-               Regex.IsMatch(t, @"\b(gmail|read email|read mail|inbox|summarize inbox|summarise inbox|send email|post on facebook|post on instagram|real buy|real sell|phone control off|settings)\b");
+        string t = NormPhone(text);
+        if (BlockedFromPhone(t)) return true; // caller blocks outright
+        return Regex.IsMatch(t,
+            @"\b(gmail|inbox|read email|read mail|latest email|email poro|mail poro|send email|send mail|" +
+            @"post on facebook|post to facebook|facebook post|post on instagram|post to instagram|instagram post|" +
+            @"real buy|real sell|paper buy|paper sell|buy \S+ \d|sell \S+ \d|" +
+            @"phone off|phone on|phone control|type |click |pilot click|open app|close window|focus |" +
+            @"copy file|move file|rename file|delete file|delete |forget |remember that|search memory|what do you remember|" +
+            @"screenshot|screen|camera|clipboard|lock pc|sleep pc|shutdown|shut down|restart pc|reboot|" +
+            @"visit |open https?://|light on|light off|audit log|list windows|installed apps|scan |" +
+            @"consolidate memory|memory clean|learn skill|install skill|enable skill|disable skill|run skill|run plugin|agent:)\b") ||
+               Regex.IsMatch(t, @"^(open|visit|go to) \S+\.[a-z]{2,}");
     }
+
+    // ---- v5.4 phone session: PIN is sent once, then a short-lived
+    // random session token (hashed at rest in memory, bound to the
+    // phone IP, 30 min sliding expiry) replaces it, so the PIN does
+    // not ride every plaintext request. Stop() revokes all sessions.
+    static readonly Dictionary<string, (string ip, DateTime until)> _sessions = new();
+    public static readonly TimeSpan SessionTtl = TimeSpan.FromMinutes(30);
+
+    public static string IssueSession(string ip, DateTime? now = null)
+    {
+        string token = Convert.ToHexString(
+            RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        string hash = Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes(token)));
+        lock (_sessions)
+        {
+            // Cap live sessions; drop expired ones first.
+            var t = now ?? DateTime.Now;
+            foreach (string k in _sessions
+                         .Where(kv => kv.Value.until <= t)
+                         .Select(kv => kv.Key).ToList())
+                _sessions.Remove(k);
+            if (_sessions.Count >= 4) _sessions.Clear();
+            _sessions[hash] = (ip, t.Add(SessionTtl));
+        }
+        return token;
+    }
+
+    public static bool ValidateSession(string? token, string ip,
+        DateTime? now = null)
+    {
+        if (string.IsNullOrEmpty(token) || token.Length != 64) return false;
+        string hash = Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes(token)));
+        lock (_sessions)
+        {
+            var t = now ?? DateTime.Now;
+            if (!_sessions.TryGetValue(hash, out var s)) return false;
+            if (t >= s.until)
+            {
+                _sessions.Remove(hash);
+                return false;
+            }
+            // Wrong IP: refuse but keep the session, so a stray
+            // request cannot kill the real phone's session.
+            if (s.ip != ip) return false;
+            _sessions[hash] = (ip, t.Add(SessionTtl)); // sliding
+            return true;
+        }
+    }
+
+    public static void RevokeSessions() { lock (_sessions) _sessions.Clear(); }
 
     public static List<string> SelfTest()
     {
@@ -247,6 +359,38 @@ public static class PhoneGuard
         if (CsrfOk(null, null, "192.168.1.5:8899", null)) f.Add("phone-csrf-header-required");
         if (!NeedsPcApproval("permission level full") || !NeedsPcApproval("gmail inbox") ||
             NeedsPcApproval("what is xss")) f.Add("phone-pc-approval-policy");
+        // v5.4 bypass phrasings must need PC approval / be blocked.
+        foreach (string cmd in new[]
+                 {
+                     "facebook post: hello", "instagram post hi",
+                     "post to facebook hello", "phone off", "phone on",
+                     "send mail to a@b.com", "type hello", "click 100 200",
+                     "delete file x.txt", "real buy AAPL 1",
+                     "open https://example.com", "lock pc",
+                 })
+            if (!NeedsPcApproval(cmd)) f.Add("phone-approval-" + cmd.Split(' ')[0]);
+        if (NeedsPcApproval("what is the gold price") ||
+            NeedsPcApproval("remind me to call mom in 30 minutes"))
+            f.Add("phone-approval-safe-asks-free");
+        if (!BlockedFromPhone("permission level full") ||
+            !BlockedFromPhone("settings") ||
+            !BlockedFromPhone("update jarvis") ||
+            !BlockedFromPhone("run code") ||
+            BlockedFromPhone("facebook post: hello"))
+            f.Add("phone-blocked-pc-only");
+        // Session: issue/validate/bind/expire/revoke.
+        RevokeSessions();
+        string tok = IssueSession("192.168.1.9", now);
+        if (!ValidateSession(tok, "192.168.1.9", now.AddMinutes(5)) ||
+            ValidateSession(tok, "192.168.1.10", now.AddMinutes(5)) ||
+            ValidateSession("deadbeef", "192.168.1.9", now))
+            f.Add("phone-session-bind");
+        string tok2 = IssueSession("192.168.1.9", now);
+        if (ValidateSession(tok2, "192.168.1.9", now.AddMinutes(31)))
+            f.Add("phone-session-expires");
+        RevokeSessions();
+        if (ValidateSession(tok, "192.168.1.9", now))
+            f.Add("phone-session-revoked");
         return f;
     }
 }
@@ -286,6 +430,25 @@ public static class UpdateGuard
             if (!File.Exists(cand)) return cand;
         }
     }
+    // v5.4: re-hash the downloaded installer immediately before it is
+    // launched (the approval wait is a TOCTOU window: the file in
+    // Downloads could be swapped after the download-time check).
+    public static async Task<bool> VerifyFileHashAsync(string path,
+        string? digest, CancellationToken ct = default)
+    {
+        if (!DigestOk(digest) || !File.Exists(path)) return false;
+        try
+        {
+            await using var fs = File.OpenRead(path);
+            string hash = Convert.ToHexString(
+                await SHA256.HashDataAsync(fs, ct)).ToLowerInvariant();
+            return CryptographicOperations.FixedTimeEquals(
+                Encoding.ASCII.GetBytes(hash),
+                Encoding.ASCII.GetBytes(digest![7..].ToLowerInvariant()));
+        }
+        catch { return false; }
+    }
+
     public static List<string> SelfTest()
     {
         var f = new List<string>();
@@ -299,6 +462,25 @@ public static class UpdateGuard
             HostAllowed(new Uri("http://github.com/x")) ||
             HostAllowed(new Uri("https://github.com:8443/x")) ||
             HostAllowed(new Uri("https://user@github.com/x"))) f.Add("update-host-allowlist");
+        // Re-hash before launch: good file passes, swapped file fails.
+        string tmp = Path.Combine(Path.GetTempPath(),
+            "jarvis-update-" + Guid.NewGuid().ToString("N") + ".exe");
+        try
+        {
+            File.WriteAllText(tmp, "installer-bytes");
+            string digest = "sha256:" + Convert.ToHexString(
+                SHA256.HashData(Encoding.UTF8.GetBytes("installer-bytes")))
+                .ToLowerInvariant();
+            bool okHash = VerifyFileHashAsync(tmp, digest)
+                .GetAwaiter().GetResult();
+            File.WriteAllText(tmp, "swapped-bytes!!");
+            bool badHash = VerifyFileHashAsync(tmp, digest)
+                .GetAwaiter().GetResult();
+            if (!okHash || badHash ||
+                VerifyFileHashAsync(tmp, null).GetAwaiter().GetResult())
+                f.Add("update-rehash-before-launch");
+        }
+        finally { try { File.Delete(tmp); } catch { } }
         return f;
     }
 }
@@ -361,15 +543,96 @@ public static class SsrfGuard
         return true;
     }
 
+    // v5.4 open_url (browser launch): https, no userinfo, and never a
+    // private/localhost/metadata target. Non-443 public ports are
+    // allowed here (a real site may use one); fetches Jarvis makes
+    // itself stay 443-only via UrlShapeOk.
+    public static bool BrowserUrlOk(Uri uri)
+    {
+        if (uri.Scheme != "https" || !string.IsNullOrEmpty(uri.UserInfo) ||
+            uri.Host.Length == 0)
+            return false;
+        string host = uri.Host.TrimEnd('.').ToLowerInvariant();
+        if (host is "localhost" or "metadata.google.internal" ||
+            host.EndsWith(".local") || host.EndsWith(".internal") ||
+            host.EndsWith(".lan") || host.EndsWith(".home") ||
+            host.EndsWith(".localhost"))
+            return false;
+        if (IPAddress.TryParse(uri.Host, out var ip) && IsNonPublic(ip))
+            return false;
+        return true;
+    }
+
+    // Resolve and require EVERY address public (a name that returns
+    // one public + one private address is a rebinding attempt).
+    public static async Task<IPAddress[]?> ResolvePublicAsync(
+        string host, CancellationToken ct)
+    {
+        try
+        {
+            var addrs = await Dns.GetHostAddressesAsync(host, ct);
+            if (addrs.Length == 0 || addrs.Any(IsNonPublic)) return null;
+            return addrs;
+        }
+        catch { return null; }
+    }
+
     public static async Task<bool> PublicHttpsAsync(Uri uri, CancellationToken ct)
     {
         if (!UrlShapeOk(uri)) return false;
-        try
+        return await ResolvePublicAsync(uri.Host, ct) != null;
+    }
+
+    // v5.4 DNS-rebinding pinning: the socket connects ONLY to an
+    // address that was resolved and validated public in the same
+    // connect, so a second (rebound) DNS answer can never steer the
+    // connection to a private IP. TLS SNI/certificate validation
+    // still use the original host name (SocketsHttpHandler does TLS
+    // after ConnectCallback with the request host). Redirects are
+    // never auto-followed: callers re-validate every hop, and each
+    // hop connects through this same pinned callback.
+    // allowRedirect only for fixed public hosts (web search/price):
+    // every redirect hop still connects through the pinned callback,
+    // so a redirect to a private address is blocked at connect time.
+    // User-URL fetchers keep manual hops + shape/host re-validation.
+    public static HttpClient PinnedClient(int timeoutSec = 20,
+        bool allowRedirect = false)
+    {
+        var handler = new SocketsHttpHandler
         {
-            var addrs = await Dns.GetHostAddressesAsync(uri.Host, ct);
-            return addrs.Length > 0 && addrs.All(a => !IsNonPublic(a));
-        }
-        catch { return false; }
+            AllowAutoRedirect = allowRedirect,
+            ConnectTimeout = TimeSpan.FromSeconds(10),
+            PooledConnectionLifetime = TimeSpan.FromMinutes(2),
+            ConnectCallback = async (ctx, ct) =>
+            {
+                var addrs = await ResolvePublicAsync(
+                    ctx.DnsEndPoint.Host, ct)
+                    ?? throw new HttpRequestException(
+                        "blocked: host resolves to a non-public address");
+                Exception? last = null;
+                foreach (var addr in addrs)
+                {
+                    var socket = new Socket(addr.AddressFamily,
+                        SocketType.Stream, ProtocolType.Tcp)
+                    { NoDelay = true };
+                    try
+                    {
+                        await socket.ConnectAsync(
+                            new IPEndPoint(addr, ctx.DnsEndPoint.Port), ct);
+                        return new NetworkStream(socket, ownsSocket: true);
+                    }
+                    catch (Exception ex)
+                    {
+                        last = ex;
+                        socket.Dispose();
+                        if (ct.IsCancellationRequested) throw;
+                    }
+                }
+                throw last ?? new HttpRequestException("connect failed");
+            },
+        };
+        return new HttpClient(handler)
+            { Timeout = TimeSpan.FromSeconds(timeoutSec) };
     }
 
     public static List<string> SelfTest()
@@ -388,6 +651,24 @@ public static class SsrfGuard
         if (UrlShapeOk(new Uri("https://user:pass@example.com/x"))) f.Add("ssrf-userinfo");
         if (UrlShapeOk(new Uri("https://localhost/x"))) f.Add("ssrf-localhost");
         if (!UrlShapeOk(new Uri("https://example.com/x"))) f.Add("ssrf-public-ok");
+        // v5.4 browser open_url shape.
+        foreach (string bad in new[]
+                 {
+                     "https://localhost/x", "https://127.0.0.1/x",
+                     "https://192.168.1.1/admin", "https://10.0.0.5/",
+                     "https://169.254.169.254/latest/meta-data/",
+                     "https://metadata.google.internal/",
+                     "https://[::1]/", "https://router.local/",
+                     "https://user:pass@example.com/",
+                     "http://example.com/",
+                 })
+            if (BrowserUrlOk(new Uri(bad))) f.Add("open-url-block-" + bad);
+        if (!BrowserUrlOk(new Uri("https://example.com/x")) ||
+            !BrowserUrlOk(new Uri("https://example.com:8443/x")))
+            f.Add("open-url-public-ok");
+        using var pinned = PinnedClient(5);
+        if (pinned.Timeout != TimeSpan.FromSeconds(5))
+            f.Add("ssrf-pinned-client-made");
         return f;
     }
 }

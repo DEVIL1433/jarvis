@@ -93,24 +93,75 @@ public sealed class AssistantSettings
         }
         catch { return null; }
     }
-    // H3: NEW pins must be 8+ chars. Existing shorter pins still verify
-    // (CheckPhonePin) so nobody is locked out; Settings asks to upgrade.
+    // H3/v5.4: NEW pins must be 8+ chars and not weak (all-same,
+    // straight sequence, repeated pattern). Stored as PBKDF2-HMAC-
+    // SHA256 (210k iterations, DPAPI-wrapped at rest). Existing
+    // legacy salted-SHA256 pins still verify once and are upgraded
+    // to PBKDF2 on success, so nobody is locked out.
+    public static bool IsWeakPhonePin(string? pin)
+    {
+        if (pin == null || pin.Length < 8) return true;
+        if (pin.All(c => c == pin[0])) return true;
+        bool seqUp = true, seqDown = true;
+        for (int i = 1; i < pin.Length; i++)
+        {
+            if (pin[i] != pin[i - 1] + 1) seqUp = false;
+            if (pin[i] != pin[i - 1] - 1) seqDown = false;
+        }
+        if (seqUp || seqDown) return true;
+        // Repeated half/pattern: 12341234, abababab, 12121212.
+        for (int k = 1; k <= pin.Length / 2; k++)
+            if (pin.Length % k == 0 &&
+                string.Concat(Enumerable.Repeat(pin[..k], pin.Length / k)) == pin)
+                return true;
+        return false;
+    }
+
+    const int PinIterations = 210_000;
+    void SavePhonePinPbkdf2(string pin)
+    {
+        byte[] salt = RandomNumberGenerator.GetBytes(16);
+        byte[] hash = Rfc2898DeriveBytes.Pbkdf2(pin, salt, PinIterations,
+            HashAlgorithmName.SHA256, 32);
+        SaveSecret("phone-pin",
+            $"pbkdf2${PinIterations}${Convert.ToBase64String(salt)}${Convert.ToBase64String(hash)}");
+    }
+
     public bool SetPhonePin(string pin)
     {
-        if (pin == null || pin.Length < 8) return false;
-        byte[] salt = RandomNumberGenerator.GetBytes(16);
-        byte[] hash = SHA256.HashData(salt.Concat(Encoding.UTF8.GetBytes(pin)).ToArray());
-        SaveSecret("phone-pin", Convert.ToBase64String(salt) + ":" + Convert.ToBase64String(hash));
+        if (IsWeakPhonePin(pin)) return false;
+        SavePhonePinPbkdf2(pin);
         return true;
     }
     public bool CheckPhonePin(string pin)
     {
         string? stored = LoadSecret("phone-pin");
-        if (stored == null || pin.Length < 4) return false;
-        var p = stored.Split(':'); if (p.Length != 2) return false;
-        byte[] salt = Convert.FromBase64String(p[0]);
-        byte[] hash = SHA256.HashData(salt.Concat(Encoding.UTF8.GetBytes(pin)).ToArray());
-        return CryptographicOperations.FixedTimeEquals(hash, Convert.FromBase64String(p[1]));
+        if (stored == null || pin == null || pin.Length < 4) return false;
+        try
+        {
+            if (stored.StartsWith("pbkdf2$"))
+            {
+                var p = stored.Split('$');
+                if (p.Length != 4 ||
+                    !int.TryParse(p[1], out int iter) ||
+                    iter is < 50_000 or > 2_000_000) return false;
+                byte[] salt = Convert.FromBase64String(p[2]);
+                byte[] want = Convert.FromBase64String(p[3]);
+                byte[] hash = Rfc2898DeriveBytes.Pbkdf2(pin, salt, iter,
+                    HashAlgorithmName.SHA256, want.Length);
+                return CryptographicOperations.FixedTimeEquals(hash, want);
+            }
+            // Legacy salted SHA256: verify, then upgrade in place.
+            var lp = stored.Split(':'); if (lp.Length != 2) return false;
+            byte[] lsalt = Convert.FromBase64String(lp[0]);
+            byte[] lhash = SHA256.HashData(
+                lsalt.Concat(Encoding.UTF8.GetBytes(pin)).ToArray());
+            bool ok = CryptographicOperations.FixedTimeEquals(
+                lhash, Convert.FromBase64String(lp[1]));
+            if (ok && !IsWeakPhonePin(pin)) SavePhonePinPbkdf2(pin);
+            return ok;
+        }
+        catch { return false; }
     }
     public bool HasPhonePin => HasSecret("phone-pin");
 }
@@ -137,18 +188,62 @@ public static class Bengali
     public static async Task<string> DownloadVoiceAsync(CancellationToken ct = default)
     {
         // Official rhasspy/piper-voices bn_BD-google-medium (CC BY-SA 4.0).
+        // v5.3: manual https redirects to allowlisted hosts only,
+        // size cap, tmp cleanup, validate before replacing.
         string baseUrl = "https://huggingface.co/rhasspy/piper-voices/resolve/main/bn/bn_BD/google/medium/";
         Directory.CreateDirectory(VoicePaths.VoiceDir);
-        using var http = new HttpClient { Timeout = TimeSpan.FromMinutes(5) };
+        using var http = NetGuard.CredentialClient(300);
+        bool HostOk(Uri u) => u.Scheme == "https" &&
+            (u.Host == "huggingface.co" || u.Host.EndsWith(".huggingface.co") ||
+             u.Host.EndsWith(".hf.co") || u.Host.Contains("cdn-lfs"));
         foreach (string f in new[] { VoiceFile, VoiceFile + ".json" })
         {
             string dst = Path.Combine(VoicePaths.VoiceDir, f);
             if (File.Exists(dst) && new FileInfo(dst).Length > 1000) continue;
-            using var resp = await http.GetAsync(baseUrl + f, HttpCompletionOption.ResponseHeadersRead, ct);
-            resp.EnsureSuccessStatusCode();
-            await using var fs = File.Create(dst + ".tmp");
-            await resp.Content.CopyToAsync(fs, ct);
-            fs.Close(); File.Move(dst + ".tmp", dst, true);
+            string tmp = dst + ".tmp-" + Guid.NewGuid().ToString("N")[..8];
+            try
+            {
+                var uri = new Uri(baseUrl + f);
+                bool done = false;
+                for (int hop = 0; hop <= 5 && !done; hop++)
+                {
+                    if (!HostOk(uri)) throw new InvalidOperationException("voice download host blocked");
+                    using var resp = await http.GetAsync(uri,
+                        HttpCompletionOption.ResponseHeadersRead, ct);
+                    if ((int)resp.StatusCode is >= 300 and < 400 &&
+                        resp.Headers.Location != null)
+                    {
+                        uri = resp.Headers.Location.IsAbsoluteUri
+                            ? resp.Headers.Location : new Uri(uri, resp.Headers.Location);
+                        continue;
+                    }
+                    resp.EnsureSuccessStatusCode();
+                    if (resp.Content.Headers.ContentLength > 250_000_000)
+                        throw new InvalidOperationException("voice file too big");
+                    long total = 0;
+                    await using (var fs = File.Create(tmp))
+                    await using (var stream = await resp.Content.ReadAsStreamAsync(ct))
+                    {
+                        var buf = new byte[81920]; int read;
+                        while ((read = await stream.ReadAsync(buf, ct)) > 0)
+                        {
+                            total += read;
+                            if (total > 250_000_000)
+                                throw new InvalidOperationException("voice file too big");
+                            await fs.WriteAsync(buf.AsMemory(0, read), ct);
+                        }
+                    }
+                    if (total < 1000) throw new InvalidOperationException("voice file too small");
+                    if (f.EndsWith(".json"))
+                    {
+                        using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(tmp, ct));
+                    }
+                    File.Move(tmp, dst, true);
+                    done = true;
+                }
+                if (!done) throw new InvalidOperationException("voice download too many redirects");
+            }
+            finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
         }
         return "Bengali voice ready, Sir (bn_BD-google-medium, Piper). Say: bengali te bolo ami bhalo achi.";
     }
@@ -668,10 +763,12 @@ public static class PhoneControl
         _ = Loop(_cts.Token);
         s.PhoneEnabled = true; s.Save();
         return "Phone control ON, Sir. Same WiFi te phone browser e kholo: " + Link() +
-               " PIN lagbe. LAN only, internet e na. Risky kaj e PC te Approve lagbe.";
+               " PIN lagbe. LAN only, internet e na. Risky kaj e PC te Approve lagbe. " +
+               PhoneGuard.PlaintextWarning;
     }
     public static string Stop()
     {
+        PhoneGuard.RevokeSessions(); // v5.4: sessions die with the server
         try { _cts?.Cancel(); _listener?.Stop(); _listener?.Close(); } catch { }
         _listener = null;
         var s = AssistantSettings.Load(); s.PhoneEnabled = false; s.Save();
@@ -723,19 +820,29 @@ public static class PhoneControl
             { await Reply(ctx, 413, JsonSerializer.Serialize(new { reply = "Too big" })); return; }
             using var doc = JsonDocument.Parse(Encoding.UTF8.GetString(buffer, 0, total));
             string pin = doc.RootElement.TryGetProperty("pin", out var p) ? p.GetString() ?? "" : "";
+            string session = doc.RootElement.TryGetProperty("session", out var sp) ? sp.GetString() ?? "" : "";
             string text = doc.RootElement.TryGetProperty("text", out var t) ? t.GetString() ?? "" : "";
-            if (!AssistantSettings.Load().CheckPhonePin(pin))
+            // v5.4: PIN once -> IP-bound 30-min session token; after
+            // that the PIN itself is not sent on every request.
+            string? issued = null;
+            if (!PhoneGuard.ValidateSession(session, ip))
             {
-                PhoneGuard.RecordFail(ip);
-                await Reply(ctx, 401, JsonSerializer.Serialize(new { reply = "Wrong PIN" }));
-                return;
+                if (!AssistantSettings.Load().CheckPhonePin(pin))
+                {
+                    PhoneGuard.RecordFail(ip);
+                    await Reply(ctx, 401, JsonSerializer.Serialize(new { reply = "Wrong PIN" }));
+                    return;
+                }
+                issued = PhoneGuard.IssueSession(ip);
             }
             PhoneGuard.RecordSuccess(ip);
             if (text.Length == 0 || text.Length > 500)
             { await Reply(ctx, 400, JsonSerializer.Serialize(new { reply = "Bad text" })); return; }
             string reply = Handler != null ? await Handler(text) : "Jarvis busy, Sir.";
             reply = ToolSuggestion.Sanitize(reply, "Sir, answer ta pelam na.");
-            await Reply(ctx, 200, JsonSerializer.Serialize(new { reply }));
+            await Reply(ctx, 200, JsonSerializer.Serialize(
+                issued != null ? new { reply, session = issued }
+                               : (object)new { reply }));
         }
         catch { try { await Reply(ctx, 500, "error"); } catch { } }
     }
@@ -752,12 +859,12 @@ public static class PhoneControl
     }
     const string Page = @"<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>
 <title>Jarvis Phone</title><body style='background:#020a18;color:#eaf6ff;font-family:sans-serif;padding:20px'>
-<h2>🔵 Jarvis Phone Control</h2><p>Same WiFi only. PIN + command.</p>
+<h2>🔵 Jarvis Phone Control</h2><p>Same WiFi only. PIN + command.</p><p style='color:#ffb020'>Warning: plain http on your WiFi, not encrypted. Use only your own trusted WiFi. Risky commands need PC Approve.</p>
 <input id=pin type=password inputmode=numeric placeholder=PIN style='width:100%;padding:14px;font-size:18px'>
 <input id=txt placeholder='hello / morning briefing / remind me...' style='width:100%;padding:14px;font-size:18px;margin-top:10px'>
 <button onclick=send() style='width:100%;padding:14px;font-size:18px;margin-top:10px;background:#0a5cff;color:white;border:0;border-radius:10px'>Send</button>
 <pre id=out style='white-space:pre-wrap;margin-top:16px'></pre>
-<script>async function send(){out.textContent='...';let r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Jarvis-Phone':'1'},body:JSON.stringify({pin:pin.value,text:txt.value})});let j=await r.json().catch(()=>({reply:'error'}));out.textContent=j.reply}</script>";
+<script>let sess='';async function send(){out.textContent='...';let r=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Jarvis-Phone':'1'},body:JSON.stringify({pin:sess?'':pin.value,session:sess,text:txt.value})});let j=await r.json().catch(()=>({reply:'error'}));if(j.session){sess=j.session;pin.value=''}out.textContent=j.reply}</script>";
 }
 
 public static class Connectors
@@ -904,8 +1011,7 @@ public static class SmartHome
 
 public static class AutoUpdate
 {
-    static readonly HttpClient Http = new(new HttpClientHandler
-        { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromMinutes(10) };
+    static readonly HttpClient Http = SsrfGuard.PinnedClient(600);
     public sealed record Release(string Tag, string Url, string AssetUrl,
         string AssetName, string? Digest);
     public static async Task<Release?> LatestAsync(CancellationToken ct = default)
@@ -915,23 +1021,32 @@ public static class AutoUpdate
         req.Headers.UserAgent.ParseAdd("JarvisNew");
         using var resp = await Http.SendAsync(req, ct);
         if (!resp.IsSuccessStatusCode) return null;
+        if (resp.Content.Headers.ContentLength > 2_000_000) return null;
         using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
         var r = doc.RootElement;
-        string tag = r.GetProperty("tag_name").GetString() ?? "";
-        string url = r.GetProperty("html_url").GetString() ?? "";
-        foreach (var a in r.GetProperty("assets").EnumerateArray())
-        {
-            string name = a.GetProperty("name").GetString() ?? "";
-            if (name.EndsWith(".exe"))
-                return new Release(tag, url,
-                    a.GetProperty("browser_download_url").GetString() ?? "", name,
-                    a.TryGetProperty("digest", out var d) ? d.GetString() : null);
-        }
+        string Str(JsonElement e, string n) =>
+            e.TryGetProperty(n, out var v) && v.ValueKind == JsonValueKind.String
+                ? v.GetString() ?? "" : "";
+        string tag = Str(r, "tag_name");
+        string url = Str(r, "html_url");
+        if (!url.StartsWith("https://github.com/DEVIL1433/jarvis", StringComparison.Ordinal))
+            url = UpdateCheck.GitHubReleasesUrl;
+        if (r.TryGetProperty("assets", out var assets) &&
+            assets.ValueKind == JsonValueKind.Array)
+            foreach (var a in assets.EnumerateArray())
+            {
+                string name = Str(a, "name");
+                if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                    return new Release(tag, url,
+                        Str(a, "browser_download_url"), name,
+                        a.TryGetProperty("digest", out var d) &&
+                        d.ValueKind == JsonValueKind.String ? d.GetString() : null);
+            }
         return new Release(tag, url, "", "", null);
     }
     public static bool IsNewer(string tag)
     {
-        string t = tag.TrimStart('v');
+        string t = (tag ?? "").Trim().TrimStart('v', 'V');
         return Version.TryParse(t, out var v) &&
                Version.TryParse(AppInfo.VersionShort, out var cur) && v > cur;
     }
@@ -1015,11 +1130,12 @@ public static class AutoUpdate
             }
             return "Update download: too many redirects, Sir.";
         }
-        catch
+        catch (Exception ex)
         {
             try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
-            throw;
+            return "Update download failed, Sir: " + FriendlyError.Safe(ex);
         }
+        finally { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
     }
 }
 
@@ -1270,6 +1386,12 @@ public static class Assistant10
             if (!await Approve(approver, "update_install",
                     $"Launch installer {rel.AssetName} now (upgrade keeps your data)", path))
                 return ("Update", $"Downloaded, Sir: {path}. Install korte file ta open koro.");
+            // v5.4: re-hash immediately before launch (approval wait
+            // is a swap window). Mismatch = never launch.
+            if (!await UpdateGuard.VerifyFileHashAsync(path, rel.Digest))
+                return ("Update",
+                    "Installer hash mismatch, Sir. File ta launch kori nai. " +
+                    "Downloads theke delete kore abar 'update jarvis' bolo.");
             PcControl.Launch(path);
             return ("Update", "Installer open holo, Sir. Upgrade e data thakbe.");
         }
@@ -1294,8 +1416,11 @@ public static class Assistant10
         string tmp = Path.Combine(Path.GetTempPath(), "jarvis-a10-" + Guid.NewGuid().ToString("N")[..6]);
         var s = new AssistantSettings(tmp);
         Check("phone-pin-short-refused", !s.SetPhonePin("1234"));
-        s.SetPhonePin("12345678");
-        Check("phone-pin", s.CheckPhonePin("12345678") && !s.CheckPhonePin("99999999"));
+        Check("phone-pin-weak-refused",
+            !s.SetPhonePin("12345678") && !s.SetPhonePin("11111111") &&
+            !s.SetPhonePin("12341234") && !s.SetPhonePin("87654321"));
+        s.SetPhonePin("73928461");
+        Check("phone-pin", s.CheckPhonePin("73928461") && !s.CheckPhonePin("99999999"));
         s.SaveSecret("ha-token", "dummy-token");
         Check("secret-dpapi", s.LoadSecret("ha-token") == "dummy-token");
         try { Directory.Delete(tmp, true); } catch { }

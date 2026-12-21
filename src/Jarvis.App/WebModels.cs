@@ -365,7 +365,8 @@ public static class WebModels
 
     public static bool HostAllowed(string url) =>
         Uri.TryCreate(url, UriKind.Absolute, out var u) &&
-        u.Scheme == "https" && AllowedHosts.Contains(u.Host);
+        u.Scheme == "https" && u.Port == 443 &&
+        string.IsNullOrEmpty(u.UserInfo) && AllowedHosts.Contains(u.Host);
 
     // GLB validation: magic, version, declared length, JSON chunk,
     // asset 2.0, no external refs, triangle cap. Returns triangles.
@@ -412,7 +413,13 @@ public static class WebModels
                     int accIdx = prim.TryGetProperty("indices", out var ia)
                         ? ia.GetInt32()
                         : prim.GetProperty("attributes").GetProperty("POSITION").GetInt32();
-                    tris += accessors[accIdx].GetProperty("count").GetInt64() / 3;
+                    if (accIdx < 0 || accIdx >= accessors.GetArrayLength())
+                        return (false, "bad accessor index", 0);
+                    long accCount = accessors[accIdx]
+                        .GetProperty("count").GetInt64();
+                    if (accCount < 0)
+                        return (false, "bad accessor count", 0);
+                    tris += accCount / 3;
                     if (tris > MaxTriangles)
                         return (false, "model too complex (triangle cap)", 0);
                 }
@@ -422,8 +429,7 @@ public static class WebModels
         catch (Exception ex) { return (false, "GLB parse failed: " + ex.Message, 0); }
     }
 
-    static HttpClient Client() => new(new HttpClientHandler
-    { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(45) };
+    static HttpClient Client() => SsrfGuard.PinnedClient(45);
 
     static async Task<byte[]?> GetBytesAsync(string url, long cap,
                                              CancellationToken ct)

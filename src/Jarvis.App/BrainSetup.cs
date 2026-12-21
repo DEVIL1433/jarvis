@@ -54,7 +54,25 @@ public sealed class BrainSetupState
 public static class BrainSetup
 {
     public const string OllamaInstallerUrl = "https://ollama.com/download/OllamaSetup.exe";
-    static readonly HttpClient Http = new() { Timeout = Timeout.InfiniteTimeSpan };
+    // v5.4: pinned SSRF client (no auto-redirect; hops re-validated
+    // against the host allowlist below). Model pull to loopback
+    // Ollama uses its own credential client, never this one.
+    static readonly HttpClient Http = SsrfGuard.PinnedClient(1800);
+    static readonly HttpClient LocalHttp = NetGuard.CredentialClient(1800);
+
+    // The official download redirects ollama.com -> github.com ->
+    // release-assets.githubusercontent.com. Anything else is refused.
+    static readonly HashSet<string> InstallerHosts =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "ollama.com", "www.ollama.com", "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "github-releases.githubusercontent.com",
+        };
+    public static bool InstallerHostAllowed(Uri u) =>
+        u.Scheme == "https" && u.Port == 443 &&
+        string.IsNullOrEmpty(u.UserInfo) && InstallerHosts.Contains(u.Host);
 
     public static string ChooseModel(double totalRamGb) =>
         totalRamGb >= 6.5 ? "llama3.2:3b" : "llama3.2:1b";
@@ -120,25 +138,60 @@ public static class BrainSetup
             Directory.CreateDirectory(setupDir);
             string exe = Path.Combine(setupDir, "OllamaSetup.exe");
             progress(new("download", 5, "Downloading official Ollama installer…"));
-            using (var resp = await Http.GetAsync(OllamaInstallerUrl,
-                       HttpCompletionOption.ResponseHeadersRead, ct))
+            var uri = new Uri(OllamaInstallerUrl);
+            for (int hop = 0; ; hop++)
             {
+                if (hop > 5 || !InstallerHostAllowed(uri))
+                    throw new InvalidOperationException(
+                        "Ollama download host not allowed, stopped.");
+                using var resp = await Http.GetAsync(uri,
+                    HttpCompletionOption.ResponseHeadersRead, ct);
+                if ((int)resp.StatusCode is >= 300 and < 400 &&
+                    resp.Headers.Location != null)
+                {
+                    uri = resp.Headers.Location.IsAbsoluteUri
+                        ? resp.Headers.Location
+                        : new Uri(uri, resp.Headers.Location);
+                    continue;
+                }
                 resp.EnsureSuccessStatusCode();
                 long total = resp.Content.Headers.ContentLength ?? 0;
+                if (total > 2_000_000_000L)
+                    throw new InvalidOperationException(
+                        "Ollama download too big, stopped.");
                 await using var src = await resp.Content.ReadAsStreamAsync(ct);
                 await using var dst = File.Create(exe + ".tmp");
                 byte[] buf = new byte[81920]; long done = 0; int n;
                 while ((n = await src.ReadAsync(buf, ct)) > 0)
                 {
-                    await dst.WriteAsync(buf.AsMemory(0, n), ct); done += n;
+                    done += n;
+                    if (done > 2_000_000_000L)
+                        throw new InvalidOperationException(
+                            "Ollama download too big, stopped.");
+                    await dst.WriteAsync(buf.AsMemory(0, n), ct);
                     if (total > 0) progress(new("download",
                         5 + PullPercent(done, total) / 4,
                         $"Downloading Ollama… {PullPercent(done, total)}%"));
                 }
+                break;
             }
             if (new FileInfo(exe + ".tmp").Length < 1_000_000)
+            {
+                try { File.Delete(exe + ".tmp"); } catch { }
                 throw new InvalidOperationException("Ollama download too small, stopped.");
+            }
             File.Move(exe + ".tmp", exe, true);
+            // v5.4: Authenticode-verify before running anything. A
+            // tampered/unsigned/wrong-signer installer is deleted and
+            // never executed.
+            progress(new("verify", 30, "Checking Ollama installer signature…"));
+            if (!AuthenticodeVerifier.Verify(exe, "Ollama", out string sigDetail))
+            {
+                try { File.Delete(exe); } catch { }
+                throw new InvalidOperationException(
+                    "Ollama installer signature check failed (" + sigDetail +
+                    "). Deleted, not run. Download Ollama yourself from ollama.com.");
+            }
             progress(new("install", 32, "Installing Ollama for this user (no admin)…"));
             // Ollama Windows installer is per-user; silent Inno switches.
             var psi = new ProcessStartInfo(exe,
@@ -182,7 +235,7 @@ public static class BrainSetup
             throw new InvalidOperationException("Ollama URL must be loopback — model pull blocked.");
         using var req = new HttpRequestMessage(HttpMethod.Post, s.OllamaUrl.TrimEnd('/') + "/api/pull")
             { Content = body };
-        using var resp = await Http.SendAsync(req,
+        using var resp = await LocalHttp.SendAsync(req,
             HttpCompletionOption.ResponseHeadersRead, ct);
         resp.EnsureSuccessStatusCode();
         await using var stream = await resp.Content.ReadAsStreamAsync(ct);
@@ -214,6 +267,12 @@ public static class BrainSetup
             "pull-parse");
         T(ParsePullLine("{\"status\":\"success\"}").pct == 100, "pull-success");
         T(OllamaInstallerUrl.StartsWith("https://ollama.com/"), "official-url");
+        T(InstallerHostAllowed(new Uri("https://ollama.com/download/OllamaSetup.exe")) &&
+          InstallerHostAllowed(new Uri("https://release-assets.githubusercontent.com/x")) &&
+          !InstallerHostAllowed(new Uri("https://evil.example/OllamaSetup.exe")) &&
+          !InstallerHostAllowed(new Uri("http://ollama.com/x")) &&
+          !InstallerHostAllowed(new Uri("https://ollama.com:8443/x")),
+          "installer-host-allowlist");
         var ready = new BrainSetupStatus(false, true, true, true, "llama3.2:3b", "ok");
         var notReady = new BrainSetupStatus(false, false, false, false, "llama3.2:3b", "no");
         T(!ShouldShowWizard(false, ready) && ShouldShowWizard(false, notReady) &&

@@ -77,7 +77,7 @@ public static class ChatPanelPolicy
     }
 
     public static List<ChatEntry> Visible(IEnumerable<ChatEntry> entries) =>
-        entries.Where(e => !IsSensitiveText(e.Text)).ToList();
+        (entries ?? Enumerable.Empty<ChatEntry>()).Where(e => e != null && !IsSensitiveText(e.Text)).ToList();
 }
 
 public static class ChatStore
@@ -89,7 +89,7 @@ public static class ChatStore
     {
         string d = dir ?? JarvisCore.DataDir;
         Directory.CreateDirectory(d);
-        using var c = new SqliteConnection($"Data Source={DbPath(dir)}");
+        using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = DbPath(dir), Pooling = false }.ToString());
         c.Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText =
@@ -101,8 +101,9 @@ public static class ChatStore
     // Last N chats, oldest first (panel order), sensitive rows hidden.
     public static List<ChatEntry> LoadLast(int n = 50, string? dir = null)
     {
+        n = Math.Clamp(n, 1, 500);
         Ensure(dir);
-        using var c = new SqliteConnection($"Data Source={DbPath(dir)}");
+        using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = DbPath(dir), Pooling = false }.ToString());
         c.Open();
         using var cmd = c.CreateCommand();
         // Over-fetch so filtering sensitive rows still leaves ~n visible.
@@ -113,7 +114,7 @@ public static class ChatStore
         using var r = cmd.ExecuteReader();
         var list = new List<ChatEntry>();
         while (r.Read())
-            list.Add(new ChatEntry(r.GetString(0), r.GetString(1), r.GetString(2)));
+            list.Add(new ChatEntry(r.IsDBNull(0) ? "user" : r.GetString(0), r.IsDBNull(1) ? "" : r.GetString(1), r.IsDBNull(2) ? "" : r.GetString(2)));
         list.Reverse();
         var visible = ChatPanelPolicy.Visible(list);
         return visible.Count <= n ? visible : visible.TakeLast(n).ToList();
@@ -122,7 +123,7 @@ public static class ChatStore
     public static void Add(string role, string text, string? dir = null)
     {
         Ensure(dir);
-        using var c = new SqliteConnection($"Data Source={DbPath(dir)}");
+        using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = DbPath(dir), Pooling = false }.ToString());
         c.Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText =
@@ -136,7 +137,7 @@ public static class ChatStore
     public static int Count(string? dir = null)
     {
         Ensure(dir);
-        using var c = new SqliteConnection($"Data Source={DbPath(dir)}");
+        using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = DbPath(dir), Pooling = false }.ToString());
         c.Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT COUNT(*) FROM messages";
@@ -147,7 +148,7 @@ public static class ChatStore
     public static int Clear(string? dir = null)
     {
         int n = Count(dir);
-        using var c = new SqliteConnection($"Data Source={DbPath(dir)}");
+        using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = DbPath(dir), Pooling = false }.ToString());
         c.Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText = "DELETE FROM messages";

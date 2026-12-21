@@ -622,13 +622,21 @@ public sealed class ToolExecutor
     public ToolStore Store => _store;
     public ToolSettings Settings => _settings;
 
-    static string ArgsSummary(Dictionary<string, string> args) =>
-        string.Join(", ", args.Where(kv => kv.Key != "dryRun")
-            .Select(kv => kv.Key + "=" + kv.Value));
+    static string ArgsSummary(Dictionary<string, string>? args) =>
+        args == null ? "" : string.Join(", ", args
+            .Where(kv => kv.Key != "dryRun")
+            .Select(kv => kv.Key + "=" +
+                (kv.Key.Contains("password", StringComparison.OrdinalIgnoreCase) ||
+                 kv.Key.Contains("token", StringComparison.OrdinalIgnoreCase) ||
+                 kv.Key.Contains("secret", StringComparison.OrdinalIgnoreCase) ||
+                 kv.Key.Contains("api_key", StringComparison.OrdinalIgnoreCase) ||
+                 kv.Key.Contains("apikey", StringComparison.OrdinalIgnoreCase)
+                    ? "***" : SecretRedactor.Redact(kv.Value ?? ""))));
 
     public async Task<ToolResult> ExecuteAsync(string toolId, Dictionary<string, string> args, string source = "local")
     {
         toolId = (toolId ?? "").Trim().ToLowerInvariant();
+        args ??= new Dictionary<string, string>();
         string summary = ArgsSummary(args);
         if (!_settings.ToolsEnabled)
         {
@@ -726,12 +734,14 @@ public static class ToolRegistry
         };
     }
 
+    // v5.4: https only, no userinfo, and never a private / localhost /
+    // link-local / cloud-metadata target (SsrfGuard.BrowserUrlOk).
     public static bool IsValidHttpsUrl(string url, out Uri? uri)
     {
         uri = null;
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var u)) return false;
-        if (u.Scheme != Uri.UriSchemeHttps || string.IsNullOrEmpty(u.Host) ||
-            !string.IsNullOrEmpty(u.UserInfo)) return false;
+        if (!Uri.TryCreate((url ?? "").Trim(), UriKind.Absolute, out var u))
+            return false;
+        if (!SsrfGuard.BrowserUrlOk(u)) return false;
         uri = u;
         return true;
     }
@@ -862,14 +872,25 @@ public static class ToolRegistry
             if (!ctx.DryRun) Launch(ResolveApp("explorer")!, root);
             return Task.FromResult($"Opening {folder} folder, Sir.");
         }),
-        ["open_url"] = new("open_url", 1, "Open https URL", (a, ctx) =>
+        ["open_url"] = new("open_url", 1, "Open https URL", async (a, ctx) =>
         {
             string url = Arg(a, "url");
             if (!IsValidHttpsUrl(url, out var uri))
-                throw new InvalidOperationException("only https:// URLs with a host are allowed");
+                throw new InvalidOperationException(
+                    "only public https:// URLs are allowed (private/localhost/metadata blocked)");
             if (!ctx.DryRun)
-                Process.Start(new ProcessStartInfo(uri!.ToString()) { UseShellExecute = true });
-            return Task.FromResult($"Opening {uri!.Host}, Sir.");
+            {
+                // Resolve first: a public name pointing at a private
+                // address (rebinding) is refused before the browser
+                // ever sees it. (The browser resolves again itself, so
+                // this is best-effort, not a pin.)
+                if (await SsrfGuard.ResolvePublicAsync(uri!.Host, default) == null)
+                    throw new InvalidOperationException(
+                        "that site resolves to a private address, Sir. Blocked.");
+                Process.Start(new ProcessStartInfo(uri.ToString())
+                    { UseShellExecute = true });
+            }
+            return $"Opening {uri!.Host}, Sir.";
         }),
         ["volume"] = new("volume", 1, "Volume up/down/mute/set", (a, ctx) =>
         {

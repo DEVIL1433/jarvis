@@ -79,6 +79,8 @@ public sealed class VoiceService
 
     WaveInEvent? _mic;
     readonly List<float> _samples = new();
+    readonly object _samplesGate = new();
+    readonly object _stopGate = new();
     bool _speechSeen;
     int _silenceMs, _totalMs;
     WaveOutEvent? _out;
@@ -90,7 +92,11 @@ public sealed class VoiceService
     public bool IsListening => _mic != null;
     bool _wakeMode; int _speechMs;
     public bool IsWakeListening => _mic != null && _wakeMode;
-    public bool IsSpeaking => _out != null;
+    // v5.4: speaking includes the synth phase, so wake listening
+    // never starts (and kills Piper) while a reply is being made.
+    volatile bool _synthActive;
+    int _speakGen;
+    public bool IsSpeaking => _out != null || _synthActive;
 
     // v5.2 lip-sync: RMS amplitude envelope of the reply wav
     // (50 ms windows), sampled against playback elapsed time so
@@ -107,8 +113,9 @@ public sealed class VoiceService
                 ? _ampEnvelope[idx] : 0f;
         }
     }
-    public static float[] AmplitudeEnvelope(float[] samples16k)
+    public static float[] AmplitudeEnvelope(float[]? samples16k)
     {
+        if (samples16k == null || samples16k.Length == 0) return Array.Empty<float>();
         const int win = 800; // 50 ms at 16 kHz
         var env = new float[Math.Max(1, samples16k.Length / win)];
         for (int i = 0; i < env.Length; i++)
@@ -130,7 +137,7 @@ public sealed class VoiceService
         if (_mic != null) return;
         StopSpeaking();
         _wakeMode = wakeMode; _speechMs = 0;
-        _samples.Clear(); _speechSeen = false; _silenceMs = 0; _totalMs = 0;
+        lock (_samplesGate) _samples.Clear(); _speechSeen = false; _silenceMs = 0; _totalMs = 0;
         try
         {
             if (WaveInEvent.DeviceCount == 0)
@@ -144,7 +151,7 @@ public sealed class VoiceService
             _mic.RecordingStopped += (s, e) =>
             {
                 if (e.Exception != null)
-                    Error?.Invoke("Mic error: " + e.Exception.Message +
+                    Error?.Invoke("Mic error: " + FriendlyError.Safe(e.Exception) +
                         " — allow microphone access in Windows Settings > Privacy > Microphone.");
             };
             _mic.StartRecording();
@@ -152,7 +159,7 @@ public sealed class VoiceService
         catch (Exception ex)
         {
             _mic = null;
-            Error?.Invoke("Mic could not start: " + ex.Message +
+            Error?.Invoke("Mic could not start: " + FriendlyError.Safe(ex) +
                 " — allow microphone access in Windows Settings > Privacy > Microphone.");
         }
     }
@@ -164,7 +171,10 @@ public sealed class VoiceService
         for (int i = 0; i < n; i++)
         {
             float v = BitConverter.ToInt16(e.Buffer, i * 2) / 32768f;
-            _samples.Add(v);
+            lock (_samplesGate)
+            {
+                if (_samples.Count < 16000 * 20) _samples.Add(v); // 20s cap
+            }
             sum += v * v;
         }
         float rms = n > 0 ? (float)Math.Sqrt(sum / n) : 0;
@@ -198,17 +208,20 @@ public sealed class VoiceService
         if (mic == null) return;
         try { mic.StopRecording(); } catch { }
         mic.Dispose();
-        if (send && _samples.Count > 4000) UtteranceReady?.Invoke(_samples.ToArray());
+        float[] snapshot;
+        lock (_samplesGate) { snapshot = _samples.ToArray(); _samples.Clear(); }
+        if (send && snapshot.Length > 4000) UtteranceReady?.Invoke(snapshot);
         else if (silentRestart && wasWake) WakeSegmentEmpty?.Invoke();
         else if (send) Error?.Invoke("I heard nothing, Sir. Try again, closer to the mic.");
-        _samples.Clear();
     }
 
     public void CancelListening() => StopListening(send: false);
 
     // ---- Speech to text: Whisper local, Windows speech fallback ----
-    public async Task<(string text, string engine)> TranscribeAsync(float[] samples16k, CancellationToken ct = default)
+    public async Task<(string text, string engine)> TranscribeAsync(float[]? samples16k, CancellationToken ct = default)
     {
+        if (samples16k == null || samples16k.Length == 0)
+            throw new InvalidOperationException("no audio samples");
         if (VoicePaths.WhisperReady)
         {
             _whisper ??= WhisperFactory.FromPath(VoicePaths.WhisperModel);
@@ -253,8 +266,9 @@ public sealed class VoiceService
         catch { return ""; }
     }
 
-    public static void WriteWav16k(string path, float[] samples)
+    public static void WriteWav16k(string path, float[]? samples)
     {
+        samples ??= Array.Empty<float>();
         using var writer = new WaveFileWriter(path, new WaveFormat(16000, 16, 1));
         var bytes = new byte[samples.Length * 2];
         for (int i = 0; i < samples.Length; i++)
@@ -270,6 +284,9 @@ public sealed class VoiceService
     {
         using var reader = new WaveFileReader(path);
         var fmt = reader.WaveFormat;
+        if (fmt.Channels <= 0 || fmt.SampleRate <= 0 ||
+            fmt.BitsPerSample is not (16 or 32))
+            return Array.Empty<float>();
         var raw = new List<float>();
         var buf = new byte[8192];
         int read;
@@ -290,7 +307,7 @@ public sealed class VoiceService
                 raw.Add((float)(acc / fmt.Channels));
             }
         }
-        if (fmt.SampleRate == 16000) return raw.ToArray();
+        if (raw.Count == 0 || fmt.SampleRate == 16000) return raw.ToArray();
         // Linear resample to 16kHz.
         int outLen = (int)((long)raw.Count * 16000 / fmt.SampleRate);
         var outSamples = new float[outLen];
@@ -310,7 +327,7 @@ public sealed class VoiceService
     public static string CleanForSpeech(string text)
     {
         var sb = new StringBuilder();
-        foreach (char c in text)
+        foreach (char c in text ?? "")
         {
             if (c is '*' or '#' or '`' or '_' or '[' or ']') continue;
             sb.Append(c);
@@ -351,48 +368,90 @@ public sealed class VoiceService
         int exit = proc.ExitCode; if (_piper == proc) _piper = null;
         if (exit != 0 || !File.Exists(outWav) || new FileInfo(outWav).Length < 1000)
             throw new InvalidOperationException("Piper synth failed: " +
-                (err.Length > 160 ? err[..160] : err));
+                FriendlyError.Safe(new Exception(err), "voice synth failed"));
         return outWav;
     }
 
-    public async Task SpeakAsync(string text, double speed = 1.0, CancellationToken ct = default)
+    public async Task SpeakAsync(string? text, double speed = 1.0, CancellationToken ct = default)
     {
-        StopSpeaking();
+        text = CleanForSpeech(text ?? "");
+        if (text.Length == 0) return;
+        // v5.4 speech race: each SpeakAsync gets a generation. A
+        // superseded synth never starts playback, and a stale
+        // PlaybackStopped never stops the newer reply.
+        int gen = Interlocked.Increment(ref _speakGen);
+        StopSpeaking(keepGen: true);
+        _synthActive = true;
         string wav = Path.Combine(Path.GetTempPath(),
             "jarvisnew-reply-" + Guid.NewGuid().ToString("N") + ".wav");
         _replyWav = wav;
-        try { await SynthToWavAsync(text, wav, speed, ct); }
-        catch (Exception piperEx)
+        try
         {
-            JarvisCore.Log("piper failed, windows speech fallback: " + piperEx.Message);
-            try
+            try { await SynthToWavAsync(text, wav, speed, ct); }
+            catch (Exception piperEx)
             {
-                using var synth = new System.Speech.Synthesis.SpeechSynthesizer();
-                synth.Rate = (int)Math.Clamp((speed - 1) * 5, -5, 5);
-                synth.SetOutputToWaveFile(wav);
-                synth.Speak(CleanForSpeech(text));
-                synth.SetOutputToNull();
-                if (!File.Exists(wav) || new FileInfo(wav).Length < 1000)
-                    throw new InvalidOperationException("windows speech produced no audio");
+                if (gen != Volatile.Read(ref _speakGen)) return;
+                JarvisCore.Log("piper failed, windows speech fallback: " + piperEx.Message);
+                try
+                {
+                    using var synth = new System.Speech.Synthesis.SpeechSynthesizer();
+                    synth.Rate = (int)Math.Clamp((speed - 1) * 5, -5, 5);
+                    synth.SetOutputToWaveFile(wav);
+                    synth.Speak(CleanForSpeech(text));
+                    synth.SetOutputToNull();
+                    if (!File.Exists(wav) || new FileInfo(wav).Length < 1000)
+                        throw new InvalidOperationException("windows speech produced no audio");
+                }
+                catch
+                {
+                    try { File.Delete(wav); } catch { }
+                    if (_replyWav == wav) _replyWav = null;
+                    throw;
+                }
             }
-            catch { try { File.Delete(wav); } catch { } _replyWav = null; throw; }
+            if (gen != Volatile.Read(ref _speakGen) ||
+                ct.IsCancellationRequested)
+            {
+                try { File.Delete(wav); } catch { }
+                return; // superseded while synthesising: stay silent
+            }
+            try { _ampEnvelope = AmplitudeEnvelope(ReadWavTo16kMono(wav)); }
+            catch { _ampEnvelope = Array.Empty<float>(); }
+            var reader = new WaveFileReader(wav);
+            var outDev = new WaveOutEvent();
+            outDev.Init(reader);
+            outDev.PlaybackStopped += (s, e) =>
+            {
+                if (gen != Volatile.Read(ref _speakGen)) return;
+                StopSpeaking(keepGen: true);
+                PlaybackFinished?.Invoke();
+            };
+            _reader = reader;
+            _out = outDev;
+            _ampStart = DateTime.Now;
+            outDev.Play();
         }
-        ct.ThrowIfCancellationRequested();
-        try { _ampEnvelope = AmplitudeEnvelope(ReadWavTo16kMono(wav)); }
-        catch { _ampEnvelope = Array.Empty<float>(); }
-        _reader = new WaveFileReader(wav);
-        _out = new WaveOutEvent();
-        _out.Init(_reader);
-        _out.PlaybackStopped += (s, e) =>
+        finally
         {
-            StopSpeaking();
-            PlaybackFinished?.Invoke();
-        };
-        _ampStart = DateTime.Now;
-        _out.Play();
+            if (gen == Volatile.Read(ref _speakGen)) _synthActive = false;
+        }
     }
 
-    public void StopSpeaking()
+    bool _stopping;
+    public void StopSpeaking() => StopSpeaking(keepGen: false);
+    void StopSpeaking(bool keepGen)
+    {
+        if (!keepGen) Interlocked.Increment(ref _speakGen);
+        _synthActive = false;
+        lock (_stopGate)
+        {
+            if (_stopping) return;
+            _stopping = true;
+        }
+        try { StopSpeakingLocked(); }
+        finally { lock (_stopGate) _stopping = false; }
+    }
+    void StopSpeakingLocked()
     {
         _ampEnvelope = Array.Empty<float>();
         try { _piper?.Kill(); } catch { }

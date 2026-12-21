@@ -1,5 +1,5 @@
-# v3.4.0 premium real-GLB car + installer pipeline (runs on the user laptop).
-# 1) build-laptop.ps1: publish v3.4.0, deploy live with backup, selftest, GUI launch
+# v5.3.0 ALL-hologram quality upgrade + installer pipeline (runs on dynamo laptop).
+# 1) build-laptop.ps1: publish v5.3.0, deploy live with backup, selftest, GUI launch
 # 2) stage payload (publish + voice + uninstaller), personal-data scan, zip
 # 3) compile installer stub (Framework csc), append payload zip + footer
 # 4) TEST install into JarvisNewTestInstall only, run its selftest isolated
@@ -10,10 +10,10 @@ $ErrorActionPreference = "Continue"
 $tools = "$env:LOCALAPPDATA\JarvisNewTools"
 $build = "$env:LOCALAPPDATA\JarvisNewBuild"
 $live = "$env:LOCALAPPDATA\JarvisNew"
-$log = "$tools\v340.log"
-"V340 START $(Get-Date -Format o)" | Set-Content $log
+$log = "$tools\v530.log"
+"V530 START $(Get-Date -Format o)" | Set-Content $log
 function Log($m) { $m | Add-Content $log; Write-Output $m }
-function Fail($m) { Log "V340 FAIL: $m"; exit 1 }
+function Fail($m) { Log "V530 FAIL: $m"; exit 1 }
 
 $b = Get-CimInstance Win32_Battery
 Log "battery=$($b.EstimatedChargeRemaining) status=$($b.BatteryStatus) freeGB=$([math]::Round((Get-PSDrive C).Free/1GB,1))"
@@ -57,18 +57,32 @@ foreach ($m in $humans) {
   } else { Fail "preseed $slug missing" }
 }
 
+# v4.0 preseed Bengali Piper voice (official rhasspy/piper-voices bn_BD)
+Log "STEP0b preseed bengali voice"
+$voiceDir = "$live\voice"; New-Item -ItemType Directory -Force $voiceDir | Out-Null
+foreach ($f in @("bn_BD-google-medium.onnx","bn_BD-google-medium.onnx.json")) {
+  $dst = "$voiceDir\$f"
+  if (-not (Test-Path $dst) -or (Get-Item $dst).Length -lt 1000) {
+    try { Invoke-WebRequest -UseBasicParsing "https://huggingface.co/rhasspy/piper-voices/resolve/main/bn/bn_BD/google/medium/$f" -OutFile "$dst.tmp" -TimeoutSec 300; Move-Item "$dst.tmp" $dst -Force }
+    catch { Log "bn voice download fail $f : $_" }
+  }
+  Log "bnVoice $f exists=$(Test-Path $dst) bytes=$(if(Test-Path $dst){(Get-Item $dst).Length})"
+}
 # ---- 1) publish + deploy live + selftest + GUI (existing proven script) ----
 Log "STEP1 build-laptop.ps1"
 & powershell -NoProfile -ExecutionPolicy Bypass -File "$build\build-laptop.ps1"
+$buildExit = $LASTEXITCODE
+Log "buildLaptopExit=$buildExit"
+if ($buildExit -ne 0) { Fail "build-laptop exit $buildExit" }
 $buildLog = Get-Content "$tools\build.log" -Raw
 if ($buildLog -notmatch "BUILD DONE") { Fail "build-laptop did not finish" }
 if ($buildLog -notmatch "SELFTEST PASS") { Fail "live selftest not PASS" }
 if ($buildLog -notmatch "guiAlive=true") { Fail "live GUI not alive" }
-if ($buildLog -notmatch "liveDllVersion=3.4.0.0") { Fail "live DLL not 3.4.0.0" }
+if ($buildLog -notmatch "liveDllVersion=5.3.0.0") { Fail "live DLL not 5.3.0.0" }
 $checks = ([regex]::Matches($buildLog, "(?m)^PASS ")).Count
 $fails = ([regex]::Matches($buildLog, "(?m)^FAIL ")).Count
 Log "liveSelftest PASS=$checks FAIL=$fails"
-Get-Content "$live\selftest.log" | Where-Object { $_ -match "prod-|theme-|window-|chat-|route-|web-|webmodel-|engine-|fuzzy-|top5-|holo-|BRAIN|render-blue|render-orange|BENCH|SELFTEST" } |
+Get-Content "$live\selftest.log" | Where-Object { $_ -match "brain-v51|brain-v50|training-|v48-|v47-|price-|sysctl-|providers-|brainsetup-|reasoning-|assistant9-|assistant10-|prod-|theme-|window-|chat-|route-|web-|webmodel-|engine-|fuzzy-|top5-|holo-|BRAIN|render-blue|render-orange|BENCH|SELFTEST" } |
     ForEach-Object { Log "live: $_" }
 
 # ---- 2) stage payload ----
@@ -103,12 +117,16 @@ $refs = @("/reference:System.Windows.Forms.dll","/reference:System.Drawing.dll",
 if ($LASTEXITCODE -ne 0) { Fail "uninstaller compile failed" }
 Log "uninstallerBytes=$((Get-Item "$payload\Uninstall-JarvisNew.exe").Length)"
 @"
-Jarvis New v3.4.0.0
+Jarvis New v5.3.0.0
 User-scope install to %LOCALAPPDATA%\JarvisNew. No admin needed.
 Unsigned exe: Windows SmartScreen may warn (More info -> Run anyway).
 Upgrade keeps data. Fresh backs data up inside the install folder first.
-First run shows setup wizard. F11 / Alt+Enter = full screen / window mode.
-Say Jarvis + command (wake word), Ctrl+Space show/hide, drop file/PDF/photo, what is on my screen, list objects (50). Car/BMW: real detailed model. Human/man/woman: normal shirt+pant person; man without shirt = athletic; soldier = soldier model. Unknown object: Jarvis searches web free model catalogs, downloads, adds to library (Settings Web models).
+First run brain wizard: pick AI provider (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) + paste its key OR local brain auto setup (downloads official Ollama per-user + llama3.2 model with progress, approval first) OR offline only. Settings: provider picker, per-provider encrypted key + model, custom base URL, Test brain, delete key. Vision only on supported provider/model. Settings Brain setup button anytime. F11 / Alt+Enter = full screen / window mode.
+v5.3.0 full audit fix: installer keeps training/brain5/safemode/crash/backup folders, verify before shortcuts/registry, downgrade blocked, graceful close, Windows build 17763+ x64 check, /testdir missing value fails, GUI close disabled during install; backup includes training/brain5/state with WAL-safe DB snapshot and partial-zip cleanup; autostart exact-path; unified GitHub update check; friendly redacted errors, voice/avatar null+thread guards. Avatar mode: say 'avatar mode' / 'avatar man' / 'avatar woman' for a 3D man/woman at centre with lip-sync, blink, head/hand animation (Settings toggle, default off = blue core); 'core mode' brings the core back. Say Jarvis + command (wake word), Ctrl+Space show/hide, drop file/PDF/photo, what is on my screen, list objects (61). v5.3 hologram quality: finer geometry on all 61 objects, bevelled bodies, PBR clearcoat/bounce light, contact shadow + reflection, correct 3/4 camera for every object (never top), premium real models for car/human/plane/glasses/watch/camera/chair/sofa/lamp/cup/truck/plant/engine (free catalogs, licence shown, honest procedural fallback). Car/BMW: real detailed model. Human/man/woman: normal shirt+pant person; man without shirt = athletic; soldier = soldier model. Unknown object: Jarvis searches web free model catalogs, downloads, adds to library (Settings Web models).
+v5.0 brain upgrade: learning loop good/bad feedback trace eval, 512-dim hybrid vector memory (brain search), planner plan task (plan-execute-check-fix approval), model router cost/latency/energy estimate, brain benchmark daily score, consolidate memory, learn skill from last task (approval), trace viewer. v4.9 training: train hacking (defensive/lab)/trading (paper)/coding/networking/custom topic, lessons, quiz, flashcards, XP/level/streak, daily practice, mistake notebook, teach-back, add training file PDF/txt/md/code local RAG pack, training search, export training dataset JSONL secret-scrubbed, create jarvis-hacking/trading model (Ollama Modelfile, approval).
+v4.7 security+features: secret redaction gate, approval queue, phone lockout/CSRF/8-char PIN + PC approval for mail/permission, safe update (digest/host/size/no-overwrite), SSRF hardening, installer zip-slip/reparse/caps, forget approval, dictation dictionary/history, MCP catalog, monitor agents, local RAG citations, voice-ID filter, memory viewer/graph, router stats. Price any item direct answer, tool JSON never leaks.
+v4.6 system control: open any installed app, list/focus/close windows, type/click/media, file copy/move/rename/delete (recycle, approval), Gmail inbox/read/summarize/send prepare-confirm (+custom SMTP/IMAP Settings), visit/read/summarize website, Facebook/Instagram post prepare-confirm (token+ID in Settings, no password), market price/watchlist/paper trade virtual, real trade prepare-confirm only (broker not connected = no order). Permission Safe/Normal/Full, audit log, emergency stop Ctrl+Shift+Esc / stop all. Shell/admin blocked.
+v4.0 all-10: smart brain profile, morning briefing, code helper, study mode, Bengali voice, phone control, connectors, Home Assistant, auto-update.
 Uninstall: Uninstall-JarvisNew.exe (keep-data option default on).
 "@ | Set-Content "$payload\INSTALL.txt"
 
@@ -116,12 +134,12 @@ Uninstall: Uninstall-JarvisNew.exe (keep-data option default on).
 $forbidden = @()
 Get-ChildItem $payload -Recurse -File | ForEach-Object {
     $rel = $_.FullName.Substring($payload.Length + 1)
-    if ($_.Name -eq "jarvis.db" -or $_.Name -eq "brain-key.dpapi" -or
+    if ($_.Name -like "*.db" -or $_.Name -like "*.dpapi" -or $_.Name -like "*.db-wal" -or $_.Name -like "*.db-shm" -or $_.Name -eq "safemode.flag" -or $_.Name -eq "crash.log" -or $rel -like "backup-before-fresh-*" -or $_.Name -like "brain-key*.dpapi" -or $_.Name -in @("v42-settings.json","reasoning-cache.json","answer-cache.json","skills-store-state.json","assistant10.json","phone-pin.dpapi","brain-setup.json","dictation-dictionary.json","dictation-history.json","monitor-settings.json","rag-index.json","voice-id-profile.json","router-telemetry.json","assistant-settings.json","web-settings.json") -or $_.Name -like "secret-*.dpapi" -or
         $_.Name -like "*-settings.json" -or $_.Name -like "*.log" -or
         $_.Name -like "render-*.png" -or $_.Name -eq "voice-test.wav" -or
         $_.Name -like "*.bak-*" -or $rel -like "skills\*" -or
         $rel -like "plugins\*" -or $rel -like "models\*" -or
-        $rel -like "captures\*") { $forbidden += $rel }
+        $rel -like "captures\*" -or $rel -like "training\*" -or $rel -like "brain5\*" -or $_.Name -like "training-*.json" -or $_.Name -like "training-*.jsonl") { $forbidden += $rel }
 }
 Log "payloadScan forbiddenCount=$($forbidden.Count) $($forbidden -join ',')"
 if ($forbidden.Count -gt 0) { Fail "personal data in payload" }
@@ -141,11 +159,11 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.CompressionLevel]::Optimal, $false)
 Log "payloadZipMB=$([math]::Round((Get-Item $payloadZip).Length/1MB,1)) sha256=$((Get-FileHash $payloadZip).Hash)"
 
-$stub = "$build\JarvisNew-Setup-v3.4.0-stub.exe"
+$stub = "$build\JarvisNew-Setup-v5.3.0-stub.exe"
 & $csc /nologo /target:winexe /platform:x64 /optimize+ "/win32icon:$build\src\Jarvis.App\Assets\jarvis.ico" $refs `
     "/out:$stub" "$build\installer\JarvisNewSetup.cs" >> $log 2>&1
 if ($LASTEXITCODE -ne 0) { Fail "installer stub compile failed" }
-$setupExe = "$build\JarvisNew-Setup-v3.4.0.exe"
+$setupExe = "$build\JarvisNew-Setup-v5.3.0.exe"
 $outFs = [System.IO.File]::Create($setupExe)
 try {
     $stubBytes = [System.IO.File]::ReadAllBytes($stub)
@@ -183,7 +201,7 @@ Log "testIconFile exists=$(Test-Path "$testDir\Assets\jarvis.ico")"
 $testReg = $null
 try { $testReg = (Get-ItemProperty "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\JarvisNewTestInstall" -ErrorAction Stop).DisplayVersion } catch { }
 Log "testRegistryVersion=$testReg"
-if ($testReg -ne "3.4.0.0") { Fail "test registry entry wrong" }
+if ($testReg -ne "5.3.0.0") { Fail "test registry entry wrong" }
 $realRegMid = $null
 try { $realRegMid = (Get-ItemProperty "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\JarvisNew" -ErrorAction Stop).DisplayVersion } catch { $realRegMid = "(none)" }
 Log "realUninstallRegAfterTest=$realRegMid (before=$realRegBefore)"
@@ -192,6 +210,10 @@ $lnkMid = if (Test-Path $desktopLnk) { (Get-FileHash $desktopLnk).Hash } else { 
 Log "desktopShortcutUnchanged=$($lnkMid -eq $lnkBefore)"
 if ($lnkMid -ne $lnkBefore) { Fail "test install touched Desktop shortcut" }
 
+# v5.3: /testdir missing value must fail (exit 2), never real install
+$pBad = Start-Process $setupExe -ArgumentList @("/silent","/testdir") -Wait -PassThru
+Log "testdirMissingExit=$($pBad.ExitCode)"
+if ($pBad.ExitCode -eq 0) { Fail "testdir missing value should fail" }
 # Test selftest isolated: data dir = test folder (fresh db, included voice).
 Log "STEP4b test selftest isolated"
 $bat = "$testDir\run-selftest.bat"
@@ -244,15 +266,17 @@ if ($testRegAfter -ne "(gone)") { Fail "test registry entry not removed" }
 # ---- 5) Downloads artifacts ----
 Log "STEP5 Downloads artifacts"
 $downloads = "$env:USERPROFILE\Downloads"
-$dlExe = "$downloads\JarvisNew-Setup-v3.4.0.exe"
+$dlExe = "$downloads\JarvisNew-Setup-v5.3.0.exe"
 Copy-Item $setupExe $dlExe -Force
 Log "downloadsExe=$dlExe MB=$([math]::Round((Get-Item $dlExe).Length/1MB,1)) sha256=$((Get-FileHash $dlExe).Hash)"
+if ((Get-FileHash $dlExe).Hash -ne (Get-FileHash $setupExe).Hash) { Fail "downloads exe hash mismatch" }
+if ((Get-Item $dlExe).VersionInfo.FileVersion -ne "5.3.0.0") { Fail "downloads exe version mismatch" }
 $zipStage = "$build\zip-stage"
 if (Test-Path $zipStage) { Remove-Item $zipStage -Recurse -Force }
 New-Item -ItemType Directory -Force $zipStage | Out-Null
-Copy-Item $setupExe "$zipStage\JarvisNew-Setup-v3.4.0.exe"
+Copy-Item $setupExe "$zipStage\JarvisNew-Setup-v5.3.0.exe"
 Copy-Item "$payload\INSTALL.txt" "$zipStage\README-INSTALL.txt"
-$dlZip = "$downloads\JarvisNew-Setup-v3.4.0.zip"
+$dlZip = "$downloads\JarvisNew-Setup-v5.3.0.zip"
 if (Test-Path $dlZip) { Remove-Item $dlZip -Force }
 [System.IO.Compression.ZipFile]::CreateFromDirectory($zipStage, $dlZip,
     [System.IO.Compression.CompressionLevel]::Fastest, $false)
@@ -264,7 +288,7 @@ Log "liveGuiAlive=$($null -ne $proc) title=$(if($proc){$proc.MainWindowTitle}) r
 Log "liveDllVersion=$((Get-Item "$live\JarvisNew.dll").VersionInfo.FileVersion) liveExeVersion=$((Get-Item "$live\JarvisNew.exe").VersionInfo.FileVersion)"
 $b2 = Get-CimInstance Win32_Battery
 Log "batteryEnd=$($b2.EstimatedChargeRemaining) status=$($b2.BatteryStatus) freeGB=$([math]::Round((Get-PSDrive C).Free/1GB,1))"
-Log "protoExists=$(Test-Path "$env:LOCALAPPDATA\JarvisNewPrototype\JarvisNewPrototype.exe") oldBackupExists=$(Test-Path '$env:USERPROFILE\Jarvis-backup\RESTORE.txt')"
+Log "protoExists=$(Test-Path "$env:LOCALAPPDATA\JarvisNewPrototype\JarvisNewPrototype.exe") oldBackupExists=$(Test-Path 'C:\Users\devil\Jarvis-full-backup-2026-12-11\RESTORE.txt')"
 try { Log "oldJarvisStatus=$((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8898/api/status -TimeoutSec 5).StatusCode)" }
 catch { Log "oldJarvisStatus=fail (nothing old touched)" }
 
@@ -277,7 +301,7 @@ foreach ($lnkPath in @("$env:USERPROFILE\Desktop\Jarvis New.lnk",
     $l = $shL.CreateShortcut($lnkPath)
     $l.TargetPath = "$live\JarvisNew.exe"; $l.WorkingDirectory = $live
     $l.IconLocation = "$live\Assets\jarvis.ico,0"
-    $l.Description = "Jarvis New hologram assistant v3.4.0.0"; $l.Save()
+    $l.Description = "Jarvis New hologram assistant v5.3.0.0"; $l.Save()
     Log "liveShortcut $lnkPath icon=$($l.IconLocation)"
 }
 try { Start-Process "$env:SystemRoot\System32\ie4uinit.exe" -ArgumentList "-show" -Wait -WindowStyle Hidden; Log "iconCacheRefresh=ie4uinit -show done" } catch { Log "iconCacheRefresh fail: $_" }
@@ -297,6 +321,10 @@ Start-Sleep -Seconds 14
 Unregister-ScheduledTask -TaskName $wtask -Confirm:$false -ErrorAction SilentlyContinue
 $proc2 = Get-Process JarvisNew -ErrorAction SilentlyContinue | Select-Object -First 1
 Log "windowGuiAlive=$($null -ne $proc2) title=$(if($proc2){$proc2.MainWindowTitle}) responding=$(if($proc2){$proc2.Responding})"
+if ($null -eq $proc2) { Fail "final GUI not alive" }
+if ((Get-Item "$live\JarvisNew.dll").VersionInfo.FileVersion -ne "5.3.0.0") { Fail "final live DLL not 5.3.0.0" }
+Log "liveDllSha256=$((Get-FileHash "$live\JarvisNew.dll").Hash) publishDllSha256=$((Get-FileHash "$publish\JarvisNew.dll").Hash)"
+if ((Get-FileHash "$live\JarvisNew.dll").Hash -ne (Get-FileHash "$publish\JarvisNew.dll").Hash) { Fail "live DLL hash != publish DLL hash" }
 Get-Content "$live\jarvis.log" -Tail 20 -ErrorAction SilentlyContinue |
     Where-Object { $_ -match "windowMode|chatPanel|draw ok|heartbeat" } | ForEach-Object { Log "liveLog: $_" }
 try {
@@ -322,4 +350,4 @@ try {
 } catch { Log "windowShot fail: $_" }
 $b3 = Get-CimInstance Win32_Battery
 Log "batteryFinal=$($b3.EstimatedChargeRemaining) status=$($b3.BatteryStatus)"
-Log "V340 DONE"
+Log "V530 DONE"

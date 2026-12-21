@@ -83,7 +83,7 @@ public static class PriceIntent
 
 public static class PriceAnswer
 {
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    static readonly HttpClient Http = SsrfGuard.PinnedClient(15, allowRedirect: true);
 
     static async Task<double?> UsdInrAsync(CancellationToken ct)
     {

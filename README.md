@@ -53,7 +53,7 @@ and keeps it in its own library for instant offline use next time.
 
 ## 🚀 Install
 
-1. Download **`JarvisNew-Setup-v5.2.0.exe`** from the
+1. Download **`JarvisNew-Setup-v5.5.0.exe`** from the
    [latest release](https://github.com/DEVIL1433/jarvis/releases/latest).
 2. Run it — it installs for your user only, no admin password needed.
 3. Open **Jarvis New** from the Desktop shortcut.
@@ -78,6 +78,7 @@ settings                     theme orange          core
 system control help          gmail inbox           price AAPL
 paper buy AAPL 2             stop all              audit log
 brain health                 brain regression      error notebook
+show solar system            select saturn         pause / rotate / reset solar
 memory clean                 router decision ...   bad answer because ...
 ```
 

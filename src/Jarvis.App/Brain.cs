@@ -216,10 +216,13 @@ public sealed class GeminiProvider : IAIProvider
     public async Task<string> GenerateAsync(IReadOnlyList<ChatTurn> history, string question, CancellationToken ct)
     {
         string key = _s.LoadKeyFor("gemini") ?? throw new InvalidOperationException("no Gemini key saved");
+        // v5.4 cloud redaction before anything leaves the PC.
         var contents = new List<object>();
         foreach (var t in history.TakeLast(12))
-            contents.Add(new { role = t.Role == "user" ? "user" : "model", parts = new[] { new { text = t.Text } } });
-        contents.Add(new { role = "user", parts = new[] { new { text = question } } });
+            contents.Add(new { role = t.Role == "user" ? "user" : "model",
+                parts = new[] { new { text = SecretRedactor.RedactForCloud(t.Text) } } });
+        contents.Add(new { role = "user",
+            parts = new[] { new { text = SecretRedactor.RedactForCloud(question) } } });
         var v42 = V42Settings.Load(_s.Dir);
         bool hard = Reasoning.NormalizeMode(v42.ReasoningMode) == "Hard";
         var genCfg = new Dictionary<string, object>
@@ -259,10 +262,13 @@ public sealed class GeminiProvider : IAIProvider
         string question, Action<string> onChunk, CancellationToken ct)
     {
         string key = _s.LoadKeyFor("gemini") ?? throw new InvalidOperationException("no Gemini key saved");
+        // v5.4 cloud redaction before anything leaves the PC.
         var contents = new List<object>();
         foreach (var t in history.TakeLast(12))
-            contents.Add(new { role = t.Role == "user" ? "user" : "model", parts = new[] { new { text = t.Text } } });
-        contents.Add(new { role = "user", parts = new[] { new { text = question } } });
+            contents.Add(new { role = t.Role == "user" ? "user" : "model",
+                parts = new[] { new { text = SecretRedactor.RedactForCloud(t.Text) } } });
+        contents.Add(new { role = "user",
+            parts = new[] { new { text = SecretRedactor.RedactForCloud(question) } } });
         var v42 = V42Settings.Load(_s.Dir);
         bool hard = Reasoning.NormalizeMode(v42.ReasoningMode) == "Hard";
         var genCfg = new Dictionary<string, object>
@@ -298,7 +304,7 @@ public sealed class GeminiProvider : IAIProvider
         while ((line = await reader.ReadLineAsync(ct)) != null)
         {
             string piece = ParseStreamLine(line);
-            if (piece.Length > 0) { sb.Append(piece); onChunk(sb.ToString()); }
+            if (piece.Length > 0 && sb.Length < 200000) { sb.Append(piece); onChunk(sb.ToString()); }
         }
         string text = sb.ToString().Trim();
         if (text.Length == 0) throw new InvalidOperationException("Gemini empty reply");
@@ -330,7 +336,10 @@ public sealed class OllamaProvider : IAIProvider
         if (!resp.IsSuccessStatusCode)
             throw new InvalidOperationException($"Ollama HTTP {(int)resp.StatusCode} (model '{_s.OllamaModel}' present?)");
         using var doc = JsonDocument.Parse(json);
-        string text = doc.RootElement.GetProperty("message").GetProperty("content").GetString()?.Trim() ?? "";
+        string text = doc.RootElement.TryGetProperty("message", out var msgEl) &&
+            msgEl.TryGetProperty("content", out var contentEl) &&
+            contentEl.ValueKind == System.Text.Json.JsonValueKind.String
+            ? contentEl.GetString()?.Trim() ?? "" : "";
         if (text.Length == 0) throw new InvalidOperationException("Ollama empty reply");
         return text;
     }
@@ -368,8 +377,7 @@ public sealed class OllamaProvider : IAIProvider
                     msg.TryGetProperty("content", out var c) &&
                     c.GetString() is string piece && piece.Length > 0)
                 {
-                    sb.Append(piece);
-                    onChunk(sb.ToString());
+                    if (sb.Length < 200000) { sb.Append(piece); onChunk(sb.ToString()); }
                 }
             }
             catch { /* partial NDJSON line */ }
@@ -965,11 +973,24 @@ public sealed class BrainRouter
         IReadOnlyList<ChatTurn> history, string question,
         Action<string>? onChunk, CancellationToken ct)
     {
-        if (onChunk != null && V42Settings.Load(_s.Dir).Streaming)
-            return await provider.GenerateStreamingAsync(history, question, onChunk, ct);
-        string text = await provider.GenerateAsync(history, question, ct);
+        // v5.4 streaming quality gate: chunks are buffered/checked by
+        // StreamGate before display, so tool JSON / URL-only / refusal
+        // / secret text never appears in the bubble while streaming.
+        // The final GateAllows check still runs on the full answer.
+        Action<string>? gated = null;
         if (onChunk != null)
-            foreach (string chunk in BrainSpeed.Chunks(text)) onChunk(chunk);
+        {
+            var gate = new StreamGate();
+            gated = chunk =>
+            {
+                if (gate.Feed(chunk) is string safe) onChunk(safe);
+            };
+        }
+        if (gated != null && V42Settings.Load(_s.Dir).Streaming)
+            return await provider.GenerateStreamingAsync(history, question, gated, ct);
+        string text = await provider.GenerateAsync(history, question, ct);
+        if (gated != null)
+            foreach (string chunk in BrainSpeed.Chunks(text)) gated(chunk);
         return text;
     }
 
@@ -1002,7 +1023,11 @@ public sealed class BrainRouter
             BrainSpeed.CacheGet(question, cacheModel, _s.Dir) is string cached)
         {
             if (onChunk != null)
-                foreach (string chunk in BrainSpeed.Chunks(cached)) onChunk(chunk);
+            {
+                var gate = new StreamGate();
+                foreach (string chunk in BrainSpeed.Chunks(cached))
+                    if (gate.Feed(chunk) is string safe) onChunk(safe);
+            }
             return new BrainReply(cached, "Cache");
         }
         var plan = Reasoning.Plan(question, v42);

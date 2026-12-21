@@ -263,8 +263,8 @@ public static class MarketData
 
 public static class SystemControl
 {
-    static readonly HttpClient Http = new(new HttpClientHandler
-        { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
+    // v5.4 pinned SSRF client: connect only to validated public IPs.
+    static readonly HttpClient Http = SsrfGuard.PinnedClient(30);
     static void Audit(string tool, string summary, bool? approved, string result) =>
         new ToolStore().Audit(tool, summary, 2, approved, result);
     public static string Level() =>

@@ -25,18 +25,22 @@ public sealed class AvatarAnimator
 
     public static float BlinkAt(double t)
     {
-        double phase = t % 3.7;
+        t = FriendlyError.Finite(t);
+        double phase = Math.Abs(t) % 3.7;
         if (phase > 0.24) return 0f;
         return (float)Math.Sin(phase / 0.24 * Math.PI); // close+open
     }
     // Piper amplitude (0..1 RMS envelope) -> mouth opening with a
     // noise floor so silence closes the mouth fully.
     public static float MouthForAmplitude(float amp) =>
-        Math.Clamp((amp - 0.04f) * 2.6f, 0f, 1f);
+        Math.Clamp((FriendlyError.Finite(amp) - 0.04f) * 2.6f, 0f, 1f);
 
     public void Update(double dt, JarvisState state, float amplitude,
                        float micLevel)
     {
+        dt = Math.Clamp(FriendlyError.Finite(dt), 0, 0.25);
+        amplitude = Math.Clamp(FriendlyError.Finite(amplitude), 0f, 1f);
+        micLevel = Math.Clamp(FriendlyError.Finite(micLevel), 0f, 1f);
         _t += dt;
         Blink = BlinkAt(_t);
         Breath = (float)Math.Sin(_t * 1.55);
@@ -162,7 +166,7 @@ public sealed class AvatarAnimator
     public static (bool handled, bool enable, string? who) ParseCommand(
         string q)
     {
-        string t = q.ToLowerInvariant().Trim().TrimEnd('.', '!', '?').Trim();
+        string t = (q ?? "").ToLowerInvariant().Trim().TrimEnd('.', '!', '?').Trim();
         return t switch
         {
             "avatar mode" or "avatar on" or "show avatar" or

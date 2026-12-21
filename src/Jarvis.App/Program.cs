@@ -857,11 +857,13 @@ public static class Program
                 const string testValue = "JarvisNewSelfTestTemp";
                 bool realBefore = Autostart.IsEnabled();
                 Autostart.Set(true, @"C:\Temp\JarvisNew.exe", testValue);
-                bool tempOn = Autostart.IsEnabled(testValue) &&
-                    (Autostart.CurrentValue(testValue) ?? "").Contains("JarvisNew.exe");
+                bool tempOn = Autostart.IsEnabled(testValue, @"C:\Temp\JarvisNew.exe") &&
+                    !Autostart.IsEnabled(testValue, @"C:\Other\JarvisNew.exe") &&
+                    Autostart.ValueMatchesExe("\"C:\\Temp\\JarvisNew.exe\"", @"C:\Temp\JarvisNew.exe") &&
+                    !Autostart.ValueMatchesExe("\"C:\\Temp\\JarvisNewTestInstall\\JarvisNew.exe\"", @"C:\Temp\JarvisNew.exe");
                 Autostart.Set(false, valueName: testValue);
                 Check("prod-autostart-temp-registry", tempOn &&
-                    !Autostart.IsEnabled(testValue) && Autostart.IsEnabled() == realBefore,
+                    !Autostart.IsEnabled(testValue, @"C:\Temp\JarvisNew.exe") && Autostart.IsEnabled() == realBefore,
                     $"realAutostart={realBefore} (unchanged)");
                 // backup: db/settings/skills/plugins/models-list, NEVER key
                 string dataDir = Path.Combine(pRoot, "data");
@@ -876,6 +878,14 @@ public static class Program
                 File.WriteAllText(Path.Combine(dataDir, "skills", "focus-mode.json"), "{}");
                 File.WriteAllText(Path.Combine(dataDir, "plugins", "security-checkup.json"), "{}");
                 File.WriteAllBytes(Path.Combine(dataDir, "models", "sample-heart.glb"), new byte[10]);
+                Directory.CreateDirectory(Path.Combine(dataDir, "training"));
+                Directory.CreateDirectory(Path.Combine(dataDir, "brain5"));
+                File.WriteAllText(Path.Combine(dataDir, "training", "training-state.json"), "{}");
+                File.WriteAllText(Path.Combine(dataDir, "brain5", "brain5-state.json"), "{}");
+                File.WriteAllText(Path.Combine(dataDir, "assistant10.json"), "{}");
+                File.WriteAllText(Path.Combine(dataDir, "safemode.flag"), "x");
+                File.WriteAllText(Path.Combine(dataDir, "secret-phone.dpapi"), "SECRET-DUMMY-4");
+                File.WriteAllText(Path.Combine(dataDir, "jarvis.db-wal"), "wal-dummy");
                 string backupDir = Path.Combine(pRoot, "backups");
                 string zip1 = BackupService.CreateBackup(dataDir, backupDir);
                 var entries = BackupService.ListEntries(zip1);
@@ -885,10 +895,13 @@ public static class Program
                     entries.Contains("skills/focus-mode.json") &&
                     entries.Contains("plugins/security-checkup.json") &&
                     entries.Contains("models-list.txt") &&
+                    entries.Contains("training/training-state.json") &&
+                    entries.Contains("brain5/brain5-state.json") &&
+                    entries.Contains("assistant10.json") &&
                     entries.Contains("backup-manifest.txt"),
                     string.Join(",", entries));
                 Check("prod-backup-never-key",
-                    !entries.Any(e => e.Contains("brain-key")) &&
+                    !entries.Any(e => e.Contains("brain-key") || e.EndsWith(".dpapi")) &&
                     !File.ReadAllText(zip1).Contains("SECRET-DUMMY"));
                 string zip2 = BackupService.CreateBackup(dataDir, backupDir);
                 Check("prod-backup-no-overwrite", zip2 != zip1 && File.Exists(zip1) && File.Exists(zip2),
@@ -923,8 +936,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.2.0.0" &&
-                    AppInfo.AboutText().Contains("5.2.0.0"));
+                Check("prod-version-about", AppInfo.Version == "5.5.0.0" &&
+                    AppInfo.AboutText().Contains("5.5.0.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -948,7 +961,63 @@ public static class Program
                 File.WriteAllText(Path.Combine(dlDir, "JarvisNew-Setup-v9.9.9.exe"), "x");
                 var (foundNewer, updateText) = UpdateCheck.Check(dlDir);
                 Check("prod-update-check-local", !noneNewer && foundNewer &&
-                    updateText.Contains("9.9.9"), updateText);
+                    updateText.Contains("9.9.9") &&
+                    updateText.Contains("github.com/DEVIL1433/jarvis") &&
+                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.5.0.exe") == new Version(5,5,0,0) &&
+                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v99999.exe") == null, updateText);
+                // v5.3 audit checks
+                var auditFails = FriendlyError.SelfTest();
+                Check("audit-v530-friendly", auditFails.Count == 0, string.Join(",", auditFails));
+                Check("audit-v530-avatar-voice-nulls",
+                    AvatarAnimator.ParseCommand(null!).handled == false &&
+                    AvatarAnimator.BlinkAt(double.NaN) >= 0 &&
+                    AvatarAnimator.MouthForAmplitude(float.NaN) == 0 &&
+                    VoiceService.AmplitudeEnvelope(null).Length == 0 &&
+                    VoiceService.CleanForSpeech(null!) == "");
+                Check("audit-v530-backup-forbidden",
+                    BackupService.IsForbiddenName("anything.dpapi") &&
+                    BackupService.IsForbiddenName("brain-key.dpapi"));
+                // v5.4 audit-bug fixes
+                var v54fails = AuditV54.SelfTest();
+                Check("audit-v540-stream-wheel-authenticode",
+                    v54fails.Count == 0, string.Join(",", v54fails));
+                var routerFails = Router.SelfTest();
+                Check("audit-v540-suggestion-intent",
+                    routerFails.Count == 0, string.Join(",", routerFails));
+                Check("audit-v540-open-url-private-blocked",
+                    !ToolRegistry.IsValidHttpsUrl("https://192.168.1.1/admin", out _) &&
+                    !ToolRegistry.IsValidHttpsUrl("https://localhost/x", out _) &&
+                    !ToolRegistry.IsValidHttpsUrl("https://169.254.169.254/", out _) &&
+                    ToolRegistry.IsValidHttpsUrl("https://example.com/x", out _));
+                Check("audit-v540-hologram-cache-pad",
+                    HologramRenderer.CachePad >= 16 &&
+                    HologramRenderer.CacheHeight > 1080 &&
+                    HologramRenderer.CacheDrawRect(9).destY == 9 - HologramRenderer.CachePad &&
+                    HologramRenderer.CacheDrawRect(-9).destY == -9 - HologramRenderer.CachePad);
+                // GLB cycle + negative/out-of-range index guards: a
+                // crafted .gltf must fail cleanly (or load safely),
+                // never hang/crash the loader.
+                {
+                    string glbDir = Path.Combine(pRoot, "glb-v540");
+                    Directory.CreateDirectory(glbDir);
+                    string cyclePath = Path.Combine(glbDir, "cycle.gltf");
+                    File.WriteAllText(cyclePath,
+                        "{\"asset\":{\"version\":\"2.0\"}," +
+                        "\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," +
+                        "\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}");
+                    bool cycleSafe;
+                    try { GltfLoader.Load(cyclePath); cycleSafe = true; }
+                    catch (InvalidDataException) { cycleSafe = true; }
+                    string badIdxPath = Path.Combine(glbDir, "badidx.gltf");
+                    File.WriteAllText(badIdxPath,
+                        "{\"asset\":{\"version\":\"2.0\"}," +
+                        "\"scene\":0,\"scenes\":[{\"nodes\":[-1,9999]}]}");
+                    bool badIdxSafe;
+                    try { GltfLoader.Load(badIdxPath); badIdxSafe = true; }
+                    catch (InvalidDataException) { badIdxSafe = true; }
+                    Check("audit-v540-glb-cycle-index-guards",
+                        cycleSafe && badIdxSafe);
+                }
                 // crash log + scrub
                 CrashLog.Write(new InvalidOperationException("boom api_key=abc123"), "selftest", pRoot);
                 string crash = CrashLog.LastLines(5, pRoot);
@@ -1648,6 +1717,22 @@ public static class Program
                         $"{new FileInfo(aout).Length} bytes mouth={ahs.AvatarMouth:F2} tris={am.TriangleCount}");
                 }
             }
+            {
+                var ss = new HologramState();
+                string? sr1 = HologramCommands.TryHandle("show solar system", ss, new ModelStore());
+                string? sr2 = HologramCommands.TryHandle("select saturn", ss, new ModelStore());
+                string? sr3 = HologramCommands.TryHandle("pause", ss, new ModelStore());
+                string? sr4 = HologramCommands.TryHandle("rotate", ss, new ModelStore());
+                string? sr5 = HologramCommands.TryHandle("reset solar", ss, new ModelStore());
+                Check("solar-v55-commands",
+                    ss.IsSolar && ss.SolarSelected == "Earth" && !ss.SolarPaused &&
+                    sr1 != null && sr2 != null && sr2.Contains("Saturn") &&
+                    sr3 != null && sr4 != null && sr5 != null &&
+                    SolarSystemRenderer.Bodies.Length == 9 &&
+                    SolarSystemRenderer.HitTest(ss, 120, 252 + 3 * 43) == "select:Earth" &&
+                    SolarSystemRenderer.HitTest(ss, 1750, 776) == "pause",
+                    $"sel={ss.SolarSelected} paused={ss.SolarPaused} bodies={SolarSystemRenderer.Bodies.Length}");
+            }
             // object renders: solid mesh centre must be non-blank/varied
             foreach (var (obj, brightMin) in new (string, int)[]
             {
@@ -1656,6 +1741,7 @@ public static class Program
                 ("black hole", 250), ("moon", 300), ("sun", 400),
                 ("brain", 300), ("planet", 250), ("galaxy", 120),
                 ("plane", 300), ("train", 300), ("phone", 250),
+                ("solar system", 500),
             })
             {
                 var hs = new HologramState();

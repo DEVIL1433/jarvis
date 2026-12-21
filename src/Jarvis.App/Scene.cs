@@ -223,7 +223,9 @@ public sealed class HologramScene
             DrawComets(ds, cx, cy, rr, time);
         }
 
-        if (holoActive) HologramRenderer.Draw(ds, holo!, time, holoQuality, _dot);
+        if (holoActive && holo!.IsSolar)
+            SolarSystemRenderer.Draw(ds, holo, time, holoQuality);
+        else if (holoActive) HologramRenderer.Draw(ds, holo!, time, holoQuality, _dot);
 
         // light beam core -> platform (exact base already has it; morph only)
         if (!holoActive && (!exactBase || dim > 0.3f)) using (var beam = new CanvasLinearGradientBrush(ds, C(90, 255, 170, 70), C(0, 255, 120, 20)))
@@ -233,7 +235,7 @@ public sealed class HologramScene
             ds.FillRectangle(cx - 3, cy + rr * 0.7f, 6, 800 - (cy + rr * 0.7f), beam);
         }
 
-        if (drawCards) { if (cinematic) DrawTexturedCards(ds, assets!, state, reply, pillText, exactBase, hideRightCards); else DrawCards(ds, state, reply, hideRightCards); }
+        if (drawCards && !(holoActive && holo!.IsSolar)) { if (cinematic) DrawTexturedCards(ds, assets!, state, reply, pillText, exactBase, hideRightCards); else DrawCards(ds, state, reply, hideRightCards); }
         ds.Transform = Matrix3x2.Identity;
     }
 

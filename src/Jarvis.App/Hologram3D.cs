@@ -74,6 +74,11 @@ public sealed class HologramState
     public bool AutoRotate = true;
     public bool SpinPaused;
     public bool SuppressLabel; // reply strip showing: hide object label
+    // v5.5 solar-system scene state
+    public string SolarSelected = "Earth";
+    public bool SolarPaused;
+    public double SolarTime = 2.0;
+    public bool IsSolar => Name == "solar system";
     // v5.2 avatar pose (vertex deformation + mouth/blink overlay)
     public bool IsAvatar;
     public float AvatarMouth, AvatarBlink, AvatarHeadYaw,
@@ -169,6 +174,7 @@ public sealed class HologramState
         Wireframe = false; SpinPaused = false;
         PanX = 0; PanY = 0; TargetY = 0; Spin360 = 0; ViewName = "orbit";
         Tint = null; TintName = "";
+        if (IsSolar) { SolarSelected = "Earth"; SolarPaused = false; SolarTime = 2.0; ScaleFactor = 1f; }
     }
     public void Clear() { Mesh = null; Name = ""; Build = 0; Tint = null; TintName = ""; }
     public void ResetCamera()
@@ -196,6 +202,7 @@ public sealed class HologramState
         StillTime = (moved > 0.0004f || Dragging) ? 0 : StillTime + dt;
         _lastRotY = RotY; _lastRotX = RotX; _lastScale = ScaleFactor;
         Build = Math.Min(1f, Build + dt / 1.7f);
+        if (IsSolar && !SolarPaused) SolarTime += dt;
         if (Spin360 > 0)
         {
             float step = Math.Min(Spin360, dt * 1.9f);
@@ -372,6 +379,24 @@ public static class HologramCommands
                        ? ". Downloaded web models: " + string.Join(", ", downloaded)
                        : "") +
                    ". Say 'show me a car', or any other thing and I search the web for a free model.";
+        }
+        // ---- v5.5 solar system controls / planet select ----
+        if (holo.IsSolar)
+        {
+            if (t is "pause" or "pause solar" or "pause solar system" or "pause rotation")
+            { holo.SolarPaused = true; return "Solar system paused, Sir."; }
+            if (t is "resume" or "rotate" or "start rotating" or "resume solar")
+            { holo.SolarPaused = false; return "Solar system rotating, Sir."; }
+            if (t is "reset" or "reset solar" or "reset solar system")
+            { holo.SolarTime = 2.0; holo.SolarSelected = "Earth"; holo.SolarPaused = false; holo.ResetCamera(); holo.ScaleFactor = 1f; return "Solar system reset, Sir."; }
+            var selM = Regex.Match(t, @"^(?:select|show|open)? ?(sun|mercury|venus|earth|mars|jupiter|saturn|uranus|neptune)(?: planet)?$");
+            if (selM.Success)
+            {
+                string nm = char.ToUpper(selM.Groups[1].Value[0]) + selM.Groups[1].Value[1..];
+                holo.SolarSelected = nm;
+                var b = SolarSystemRenderer.Bodies.First(x => x.Name == nm);
+                return $"{nm} selected, Sir. {b.Kind}, diameter {b.Diameter}, distance {b.Distance}, temperature {b.Temp}.";
+            }
         }
         // ---- v3.0 professional engine commands ----
         if (t is "realistic mode" or "realistic" or "real mode" or "studio mode")
@@ -561,8 +586,19 @@ public static class HologramRenderer
     static CanvasRenderTarget? _modelCache;
     static (Mesh? mesh, HoloMode mode, float rotY, float rotX, float scale,
             float panX, float panY, float targetY, Color? tint, bool wire,
-            float explode, string quality, bool blue) _cacheKey;
+            float explode, string quality, bool blue,
+            bool avatar, float avMouth, float avYaw, float avPitch,
+            float avGesture, float avBreath) _cacheKey;
     static bool _cacheValid;
+    // v5.4 cache clip fix: the cache is rendered with vertical
+    // padding and drawn offset by (bob - pad), so the bob animation
+    // and the floor reflection are never clipped by the cache edge
+    // (old 1920x900 cache drawn at y=bob clipped top/bottom).
+    public const float CachePad = 32f;
+    public const float CacheWidth = 1920f;
+    public const float CacheHeight = 1080f + 2 * CachePad;
+    public static (float destY, float srcH) CacheDrawRect(float bob) =>
+        (bob - CachePad, CacheHeight);
 
     static CanvasDrawingSession? _brushDs;
     static CanvasRadialGradientBrush? _studioBrush, _glowBrush, _shadowBrush;
@@ -645,6 +681,23 @@ public static class HologramRenderer
             _shadowBrush.RadiusX = shRx * 0.58f; _shadowBrush.RadiusY = 30;
             ds.FillEllipse(cx, 790, shRx * 0.58f, 30, _shadowBrush);
         }
+        // v5.5 depth: layered cyan bloom + dust motes behind every object
+        if (!realistic && quality != "Low")
+        {
+            for (int i = 3; i >= 1; i--)
+                ds.DrawEllipse(cx, cy + bob, (300 + i * 46) * holo.ScaleFactor,
+                    (225 + i * 34) * holo.ScaleFactor,
+                    C((byte)(16 + i * 7), 80, 220, 255), 2.5f + i * 2f);
+            var dust = new Random(77);
+            for (int i = 0; i < 130; i++)
+            {
+                float a = (float)(dust.NextDouble() * Math.Tau);
+                float rr2 = (180 + (float)dust.NextDouble() * 300) * holo.ScaleFactor;
+                float tw = .5f + .5f * MathF.Sin((float)time * 2.2f + i);
+                ds.FillCircle(cx + MathF.Cos(a) * rr2, cy + bob + MathF.Sin(a) * rr2 * .72f,
+                    1.3f, C((byte)(70 * tw), 150, 235, 255));
+            }
+        }
         for (int i = 0; i < 2; i++)
         {
             float rx = (355 + i * 42) * holo.ScaleFactor, ry = rx * 0.30f;
@@ -659,25 +712,36 @@ public static class HologramRenderer
         {
             var key = (drawMesh, holo.Mode, holo.RotY, holo.RotX, holo.ScaleFactor,
                        holo.PanX, holo.PanY, holo.TargetY, holo.Tint, holo.Wireframe,
-                       holo.Explode, quality, JarvisTheme.Blue);
-            if (!_cacheValid || _modelCache == null || !_cacheKey.Equals(key))
+                       holo.Explode, quality, JarvisTheme.Blue,
+                       holo.IsAvatar,
+                       MathF.Round(holo.AvatarMouth, 2),
+                       MathF.Round(holo.AvatarHeadYaw, 2),
+                       MathF.Round(holo.AvatarHeadPitch, 2),
+                       MathF.Round(holo.AvatarGesture, 2),
+                       MathF.Round(holo.AvatarBreath, 2));
+            if (!_cacheValid || _modelCache == null || !_cacheKey.Equals(key) ||
+                _modelCache.Device != ds.Device)
             {
                 _modelCache?.Dispose();
-                _modelCache = new CanvasRenderTarget(ds, 1920, 900, 96);
+                _modelCache = new CanvasRenderTarget(
+                    ds, CacheWidth, CacheHeight, 96);
                 using (var cds = _modelCache.CreateDrawingSession())
                 {
                     cds.Clear(Color.FromArgb(0, 0, 0, 0));
                     cds.Antialiasing = CanvasAntialiasing.Antialiased;
                     if (quality == "High" && drawMesh.TriangleCount <= 22000)
-                        DrawMesh(cds, holo, drawMesh, cx, 806 + holo.PanY, scale,
+                        DrawMesh(cds, holo, drawMesh, cx,
+                                 806 + holo.PanY + CachePad, scale,
                                  realistic ? 0.27f : 0.20f, reflection: true, quality, moving: false);
-                    DrawMesh(cds, holo, drawMesh, cx, cy, scale, 1f,
+                    DrawMesh(cds, holo, drawMesh, cx, cy + CachePad, scale, 1f,
                              reflection: false, quality, moving: false);
                 }
                 _cacheKey = key; _cacheValid = true;
             }
             else LastCacheHit = true;
-            ds.DrawImage(_modelCache, new Windows.Foundation.Rect(0, bob, 1920, 900),
+            var (destY, srcH) = CacheDrawRect(bob);
+            ds.DrawImage(_modelCache,
+                         new Windows.Foundation.Rect(0, destY, CacheWidth, srcH),
                          _modelCache.Bounds, 1f);
         }
         else

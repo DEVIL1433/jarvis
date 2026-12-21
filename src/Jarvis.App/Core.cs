@@ -33,15 +33,36 @@ public static class JarvisCore
         get
         {
             string? over = Environment.GetEnvironmentVariable("JARVISNEW_DATA_DIR");
+            // v5.3: override only to a JarvisNew* folder under
+            // LocalAppData (isolated test install) — never old Jarvis
+            // or an arbitrary path via environment.
             if (!string.IsNullOrWhiteSpace(over) && Path.IsPathFullyQualified(over))
-                return over;
+            {
+                try
+                {
+                    string full = Path.GetFullPath(over);
+                    string local = Path.GetFullPath(Environment.GetFolderPath(
+                        Environment.SpecialFolder.LocalApplicationData))
+                        .TrimEnd('\\') + "\\";
+                    if (full.StartsWith(local, StringComparison.OrdinalIgnoreCase) &&
+                        new DirectoryInfo(full).Name.StartsWith("JarvisNew",
+                            StringComparison.OrdinalIgnoreCase))
+                        return full;
+                }
+                catch { }
+            }
             return Path.Combine(Environment.GetFolderPath(
                 Environment.SpecialFolder.LocalApplicationData), "JarvisNew");
         }
     }
     public static string DbPath => Path.Combine(DataDir, "jarvis.db");
 
+    static readonly object DbGate = new();
     public static void EnsureDb()
+    {
+        lock (DbGate) { EnsureDbLocked(); }
+    }
+    static void EnsureDbLocked()
     {
         Directory.CreateDirectory(DataDir);
         using var c = new SqliteConnection($"Data Source={DbPath}");
@@ -68,8 +89,8 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         c.Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText = "INSERT INTO messages(conversation_id,role,text,created_at) VALUES(1,$r,$t,$d)";
-        cmd.Parameters.AddWithValue("$r", role);
-        cmd.Parameters.AddWithValue("$t", SecretRedactor.Redact(text)); // H7
+        cmd.Parameters.AddWithValue("$r", role ?? "user");
+        cmd.Parameters.AddWithValue("$t", SecretRedactor.Redact(text ?? "")); // H7
         cmd.Parameters.AddWithValue("$d", DateTimeOffset.Now.ToString("o"));
         cmd.ExecuteNonQuery();
     }
@@ -97,7 +118,7 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         c.Open();
         using var cmd = c.CreateCommand();
         cmd.CommandText = "SELECT role,text FROM messages ORDER BY id DESC LIMIT $n";
-        cmd.Parameters.AddWithValue("$n", n);
+        cmd.Parameters.AddWithValue("$n", Math.Clamp(n, 1, 500));
         using var r = cmd.ExecuteReader();
         var list = new List<ChatTurn>();
         while (r.Read()) list.Add(new ChatTurn(r.GetString(0), r.GetString(1)));
@@ -113,7 +134,7 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         {
             if (b == '\n') break;
             if (b != '\r') buf.Add((byte)b);
-            if (buf.Count > 65536) break;
+            if (buf.Count > 1_048_576) break; // v5.3 cap
         }
         return Encoding.UTF8.GetString(buf.ToArray());
     }
@@ -205,14 +226,16 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         return p.Length == 4 ? (p[3], p[2]) : (line, "Local");
     }
 
+    static readonly object LogGate = new();
     public static void Log(string msg)
     {
+        lock (LogGate)
         try
         {
             Directory.CreateDirectory(DataDir);
             string path = Path.Combine(DataDir, "jarvis.log");
             LogRotation.Rotate(path, 2_000_000, keep: 3); // M8 log rotation
-            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {SecretRedactor.Redact(msg)}\n"); // H7
+            File.AppendAllText(path, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {SecretRedactor.Redact(msg ?? "")}\n"); // H7
         }
         catch { }
     }

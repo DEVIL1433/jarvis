@@ -16,8 +16,8 @@ namespace Jarvis.App;
 
 public static class AppInfo
 {
-    public const string Version = "5.2.0.0";
-    public const string VersionShort = "5.2.0";
+    public const string Version = "5.5.0.0";
+    public const string VersionShort = "5.5.0";
     public static string AboutText() =>
         $"Jarvis New v{Version}, Sir. Native Windows hologram assistant: " +
         "AI brain (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) " +
@@ -64,18 +64,29 @@ public sealed class ProdSettings
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(s.JsonPath));
                 var r = doc.RootElement;
-                if (r.TryGetProperty("FirstRunDone", out var a)) s.FirstRunDone = a.GetBoolean();
-                if (r.TryGetProperty("AutoQuality", out var b)) s.AutoQuality = b.GetBoolean();
-                if (r.TryGetProperty("SafeMode", out var c)) s.SafeMode = c.GetBoolean();
-                if (r.TryGetProperty("SetupCompletedAt", out var d)) s.SetupCompletedAt = d.GetString() ?? "";
-                if (r.TryGetProperty("Theme", out var th)) s.Theme = th.GetString() == "orange" ? "orange" : "blue";
-                if (r.TryGetProperty("StartFullScreen", out var fs)) s.StartFullScreen = fs.GetBoolean();
-                if (r.TryGetProperty("WindowX", out var wx)) s.WindowX = wx.GetInt32();
-                if (r.TryGetProperty("WindowY", out var wy)) s.WindowY = wy.GetInt32();
-                if (r.TryGetProperty("WindowWidth", out var ww)) s.WindowWidth = ww.GetInt32();
-                if (r.TryGetProperty("WindowHeight", out var wh)) s.WindowHeight = wh.GetInt32();
-                if (r.TryGetProperty("ChatPanelOpen", out var cp)) s.ChatPanelOpen = cp.GetBoolean();
-                if (r.TryGetProperty("MinimizeToTray", out var mt)) s.MinimizeToTray = mt.GetBoolean();
+                // v5.3: wrong-typed fields keep defaults, never nuke all settings.
+                bool B(string n, bool dflt) =>
+                    r.TryGetProperty(n, out var e) &&
+                    e.ValueKind is JsonValueKind.True or JsonValueKind.False
+                        ? e.GetBoolean() : dflt;
+                int I(string n, int dflt) =>
+                    r.TryGetProperty(n, out var e) && e.TryGetInt32(out int v) ? v : dflt;
+                s.FirstRunDone = B("FirstRunDone", s.FirstRunDone);
+                s.AutoQuality = B("AutoQuality", s.AutoQuality);
+                s.SafeMode = B("SafeMode", s.SafeMode);
+                if (r.TryGetProperty("SetupCompletedAt", out var d) &&
+                    d.ValueKind == JsonValueKind.String)
+                    s.SetupCompletedAt = d.GetString() ?? "";
+                if (r.TryGetProperty("Theme", out var th) &&
+                    th.ValueKind == JsonValueKind.String)
+                    s.Theme = th.GetString() == "orange" ? "orange" : "blue";
+                s.StartFullScreen = B("StartFullScreen", s.StartFullScreen);
+                s.WindowX = Math.Clamp(I("WindowX", 0), -10000, 10000);
+                s.WindowY = Math.Clamp(I("WindowY", 0), -10000, 10000);
+                s.WindowWidth = Math.Clamp(I("WindowWidth", 0), 0, 10000);
+                s.WindowHeight = Math.Clamp(I("WindowHeight", 0), 0, 10000);
+                s.ChatPanelOpen = B("ChatPanelOpen", s.ChatPanelOpen);
+                s.MinimizeToTray = B("MinimizeToTray", s.MinimizeToTray);
             }
             else if (IsExistingUser(s._dir))
             {
@@ -169,15 +180,44 @@ public static class Autostart
     public static string ExePath =>
         Environment.ProcessPath ?? Path.Combine(JarvisCore.DataDir, "JarvisNew.exe");
 
-    public static bool IsEnabled(string valueName = DefaultValueName)
+    // v5.3: autostart counts only when it points at THIS exe exactly.
+    // A stale value for another folder (test install / old copy) is OFF.
+    public static string? ParseExePath(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        string v = value.Trim();
+        if (v.StartsWith("\""))
+        {
+            int end = v.IndexOf('"', 1);
+            return end > 1 ? v[1..end] : null;
+        }
+        int exe = v.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+        return exe > 0 ? v[..(exe + 4)] : null;
+    }
+    public static bool ValueMatchesExe(string? value, string exePath)
+    {
+        string? parsed = ParseExePath(value);
+        if (parsed == null) return false;
+        try
+        {
+            return string.Equals(Path.GetFullPath(parsed),
+                Path.GetFullPath(exePath), StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+    public static bool IsEnabled(string valueName = DefaultValueName,
+        string? expectedExePath = null)
     {
         try
         {
             using var k = Registry.CurrentUser.OpenSubKey(RunKey);
-            return k?.GetValue(valueName) is string v && v.Length > 0;
+            return k?.GetValue(valueName) is string v &&
+                   ValueMatchesExe(v, expectedExePath ?? ExePath);
         }
         catch { return false; }
     }
+    public static bool HasStaleValue(string valueName = DefaultValueName) =>
+        CurrentValue(valueName) is string v && v.Length > 0 && !IsEnabled(valueName);
 
     public static string? CurrentValue(string valueName = DefaultValueName)
     {
@@ -200,7 +240,9 @@ public static class Autostart
 
     public static string StatusText() => IsEnabled()
         ? "Autostart with Windows: ON (HKCU Run, this user only)"
-        : "Autostart with Windows: OFF (default)";
+        : HasStaleValue()
+            ? "Autostart with Windows: OFF (stale entry for another folder ignored; say 'autostart on' to fix)"
+            : "Autostart with Windows: OFF (default)";
 }
 
 public static class CrashLog
@@ -224,9 +266,9 @@ public static class CrashLog
     }
 
     // Never let a key/token-shaped string into the crash log.
-    public static string Scrub(string s) =>
-        System.Text.RegularExpressions.Regex.Replace(s,
-            @"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*\S+", "$1=***");
+    public static string Scrub(string s) => SecretRedactor.Redact(
+        System.Text.RegularExpressions.Regex.Replace(s ?? "",
+            @"(?i)(api[_-]?key|token|secret|password)\s*[:=]\s*\S+", "$1=***"));
 
     public static string LastLines(int n = 12, string? dir = null)
     {
@@ -236,7 +278,7 @@ public static class CrashLog
             var lines = File.ReadAllLines(PathFor(dir));
             return string.Join("\n", lines.TakeLast(n));
         }
-        catch (Exception ex) { return "Crash log unreadable: " + ex.Message; }
+        catch (Exception ex) { return "Crash log unreadable, Sir: " + FriendlyError.Safe(ex); }
     }
 }
 
@@ -294,7 +336,8 @@ public static class BackupService
         (name.StartsWith("brain-key", StringComparison.OrdinalIgnoreCase) &&
          name.EndsWith(".dpapi", StringComparison.OrdinalIgnoreCase)) ||
         (name.StartsWith("secret-", StringComparison.OrdinalIgnoreCase) &&
-         name.EndsWith(".dpapi", StringComparison.OrdinalIgnoreCase));
+         name.EndsWith(".dpapi", StringComparison.OrdinalIgnoreCase)) ||
+        name.EndsWith(".dpapi", StringComparison.OrdinalIgnoreCase);
 
     public static string CreateBackup(string? dataDir = null, string? destFolder = null)
     {
@@ -308,12 +351,22 @@ public static class BackupService
             zipPath = Path.Combine(dest, $"jarvis-backup-{stamp}-{i}.zip"); // no overwrite
 
         var included = new List<string>();
+        string? dbSnapshot = null;
+        try
+        {
         using (var zip = ZipFile.Open(zipPath, ZipArchiveMode.Create))
         {
-            void AddFile(string fullPath, string entry)
+            void AddFile(string fullPath, string entry, bool skipInsideCheck = false)
             {
                 if (IsForbiddenName(Path.GetFileName(fullPath))) return;
                 if (!File.Exists(fullPath)) return;
+                if (new FileInfo(fullPath).Length > 200_000_000) return; // cap
+                if (skipInsideCheck)
+                {
+                    zip.CreateEntryFromFile(fullPath, entry.Replace('\\', '/'),
+                        CompressionLevel.Optimal);
+                    included.Add(entry); return;
+                }
                 if (PathSafety.IsReparse(fullPath)) return; // skip links
                 // Final target must stay inside data dir.
                 string? fin = PathSafety.FinalPath(fullPath);
@@ -350,12 +403,51 @@ public static class BackupService
                 }
             }
 
-            AddFile(Path.Combine(data, "jarvis.db"), "jarvis.db");
+            // v5.3 WAL-safe DB: SQLite online backup snapshot so
+            // un-checkpointed -wal data is not lost; raw+wal fallback.
+            string dbPath = Path.Combine(data, "jarvis.db");
+            bool dbDone = false;
+            if (File.Exists(dbPath))
+            {
+                try
+                {
+                    dbSnapshot = Path.Combine(dest,
+                        ".jarvis-db-snapshot-" + Guid.NewGuid().ToString("N") + ".tmp");
+                    var srcB = new SqliteConnectionStringBuilder
+                        { DataSource = dbPath, Pooling = false };
+                    var dstB = new SqliteConnectionStringBuilder
+                        { DataSource = dbSnapshot, Pooling = false };
+                    using var src = new SqliteConnection(srcB.ToString());
+                    using var dst = new SqliteConnection(dstB.ToString());
+                    src.Open(); dst.Open();
+                    src.BackupDatabase(dst);
+                    dst.Close(); src.Close();
+                    AddFile(dbSnapshot, "jarvis.db", skipInsideCheck: true);
+                    dbDone = included.Contains("jarvis.db");
+                }
+                catch { dbDone = false; }
+            }
+            if (!dbDone && File.Exists(dbPath))
+            {
+                AddFile(dbPath, "jarvis.db");
+                AddFile(dbPath + "-wal", "jarvis.db-wal");
+                AddFile(dbPath + "-shm", "jarvis.db-shm");
+            }
             foreach (string f in Directory.Exists(data)
                          ? Directory.GetFiles(data, "*-settings.json") : Array.Empty<string>())
                 AddFile(f, Path.GetFileName(f));
+            // v5.3 state files (never *.dpapi keys)
+            foreach (string name in new[]
+                { "brain-setup.json", "assistant10.json", "reasoning-cache.json",
+                  "answer-cache.json", "skills-store-state.json",
+                  "dictation-dictionary.json", "dictation-history.json",
+                  "rag-index.json", "voice-id-profile.json",
+                  "router-telemetry.json", "safemode.flag" })
+                AddFile(Path.Combine(data, name), name);
             AddFolder(Path.Combine(data, "skills"), "skills");
             AddFolder(Path.Combine(data, "plugins"), "plugins");
+            AddFolder(Path.Combine(data, "training"), "training");
+            AddFolder(Path.Combine(data, "brain5"), "brain5");
             // Models: list only (name + size), model files stay on the PC.
             var modelLines = new List<string>();
             string modelsDir = Path.Combine(data, "models");
@@ -374,7 +466,7 @@ public static class BackupService
             {
                 w.WriteLine($"Jarvis New backup v{AppInfo.Version}");
                 w.WriteLine($"Created: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
-                w.WriteLine("Contains: database, settings, skills, plugins, models list.");
+                w.WriteLine("Contains: database (WAL-safe snapshot), settings/state, skills, plugins, training, brain5, models list.");
                 w.WriteLine("NOT included (by design): brain-key*.dpapi (AI provider keys), " +
                             "voice models, hologram model files, logs.");
                 w.WriteLine("Files:");
@@ -382,6 +474,25 @@ public static class BackupService
             }
         }
         return zipPath;
+        }
+        catch
+        {
+            // v5.3: never leave a partial/corrupt backup zip behind.
+            try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+            throw;
+        }
+        finally
+        {
+            try { if (dbSnapshot != null && File.Exists(dbSnapshot)) File.Delete(dbSnapshot); }
+            catch { }
+            try
+            {
+                if (dbSnapshot != null)
+                    foreach (string suf in new[] { "-wal", "-shm", "-journal" })
+                        if (File.Exists(dbSnapshot + suf)) File.Delete(dbSnapshot + suf);
+            }
+            catch { }
+        }
     }
 
     public static List<string> ListEntries(string zipPath)
@@ -394,15 +505,28 @@ public static class BackupService
         "Restore is manual and approval-gated, Sir (never automatic):\n" +
         "1. Close Jarvis New.\n" +
         "2. Keep a copy of the current jarvis.db first.\n" +
-        "3. Unzip the backup and copy jarvis.db, *-settings.json, skills\\ " +
-        "and plugins\\ into " + JarvisCore.DataDir + ".\n" +
+        "3. Unzip the backup and copy jarvis.db, *-settings.json, state json, skills\\, " +
+        "plugins\\, training\\ and brain5\\ into " + JarvisCore.DataDir + ".\n" +
         "4. AI provider keys are not in any backup: paste again in Settings if needed.\n" +
         "5. Open Jarvis New and say 'health check'.";
 }
 
-// Local-file update check only. Honest: there is no Jarvis update server.
+// v5.3 unified update check: GitHub Releases (DEVIL1433/jarvis) is the
+// one source; this sync check also scans Downloads for an installer
+// already downloaded. 'check update' online path uses AutoUpdate.
 public static class UpdateCheck
 {
+    public const string GitHubReleasesUrl =
+        "https://github.com/DEVIL1433/jarvis/releases/latest";
+    public static Version? ParseInstallerVersion(string fileName)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(
+            fileName ?? "", @"v(\d{1,4})\.(\d{1,4})(?:\.(\d{1,4}))?(?:\.(\d{1,4}))?");
+        if (!m.Success) return null;
+        int P(int i) => m.Groups[i].Success &&
+            int.TryParse(m.Groups[i].Value, out int v) ? v : 0;
+        return new Version(P(1), P(2), P(3), P(4));
+    }
     public static (bool newerFound, string text) Check(string? folder = null)
     {
         string dir = folder ?? Path.Combine(
@@ -414,13 +538,8 @@ public static class UpdateCheck
             if (Directory.Exists(dir))
                 foreach (string f in Directory.GetFiles(dir, "JarvisNew-Setup-v*.exe"))
                 {
-                    var m = System.Text.RegularExpressions.Regex.Match(
-                        Path.GetFileName(f), @"v(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?");
-                    if (!m.Success) continue;
-                    var v = new Version(int.Parse(m.Groups[1].Value),
-                        int.Parse(m.Groups[2].Value),
-                        m.Groups[3].Success ? int.Parse(m.Groups[3].Value) : 0,
-                        m.Groups[4].Success ? int.Parse(m.Groups[4].Value) : 0);
+                    var v = ParseInstallerVersion(Path.GetFileName(f));
+                    if (v == null) continue;
                     if (best == null || v > best) { best = v; bestName = Path.GetFileName(f); }
                 }
         }
@@ -428,11 +547,11 @@ public static class UpdateCheck
         if (best != null && best > current)
             return (true, $"Newer installer found in Downloads: {bestName} " +
                 $"(v{best}), Sir. Current is v{AppInfo.Version}. " +
-                "Run it to upgrade; your data is kept. (Local file check only, no server.)");
+                "Run it to upgrade; your data is kept. Latest releases: " + GitHubReleasesUrl);
         return (false, $"No newer Jarvis installer in Downloads, Sir. " +
             $"Current v{AppInfo.Version}" +
             (bestName != null ? $", newest installer file is {bestName}." : ".") +
-            " Update check is local-file only; there is no update server.");
+            " Say check update for online GitHub check.");
     }
 }
 
@@ -443,7 +562,7 @@ public static class HealthCheck
         try
         {
             if (!File.Exists(dbPath)) return (0, 0);
-            using var c = new SqliteConnection($"Data Source={dbPath};Mode=ReadOnly");
+            using var c = new SqliteConnection(new SqliteConnectionStringBuilder { DataSource = dbPath, Mode = SqliteOpenMode.ReadOnly, Pooling = false }.ToString());
             c.Open();
             int Count(string sql)
             {
@@ -451,7 +570,7 @@ public static class HealthCheck
                 {
                     using var cmd = c.CreateCommand();
                     cmd.CommandText = sql;
-                    return Convert.ToInt32(cmd.ExecuteScalar());
+                    return (int)Math.Min(int.MaxValue, Convert.ToInt64(cmd.ExecuteScalar() ?? 0));
                 }
                 catch { return 0; }
             }

@@ -1,4 +1,4 @@
-// Jarvis New Setup v5.2.0.0 — GUI installer + uninstaller (same source).
+// Jarvis New Setup v5.5.0.0 — GUI installer + uninstaller (same source).
 // Clean Dark Pro style, orange accent. User-scope only, NO admin:
 // installs to %LOCALAPPDATA%\JarvisNew, Desktop + Start Menu shortcuts,
 // HKCU uninstall registry entry. Upgrade keeps all user data (database,
@@ -30,14 +30,14 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Jarvis New Setup")]
 [assembly: AssemblyProduct("Jarvis New")]
-[assembly: AssemblyVersion("5.2.0.0")]
-[assembly: AssemblyFileVersion("5.2.0.0")]
+[assembly: AssemblyVersion("5.5.0.0")]
+[assembly: AssemblyFileVersion("5.5.0.0")]
 
 namespace JarvisNewSetup
 {
     static class Program
     {
-        public const string Version = "5.2.0.0";
+        public const string Version = "5.5.0.0";
         public const string Magic = "JARVISNWPAYLOAD1"; // 16 bytes
         public static readonly Color Bg = Color.FromArgb(17, 17, 19);
         public static readonly Color Panel = Color.FromArgb(28, 28, 32);
@@ -55,6 +55,13 @@ namespace JarvisNewSetup
         static int Main(string[] args)
         {
             var opt = Options.Parse(args);
+            if (opt.ParseError != null)
+            {
+                if (!opt.Silent)
+                    MessageBox.Show("Jarvis New Setup: " + opt.ParseError,
+                        "Jarvis New Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return 2;
+            }
             string exeName = Path.GetFileNameWithoutExtension(
                 Process.GetCurrentProcess().MainModule.FileName) ?? "";
             bool uninstallMode = opt.Uninstall ||
@@ -93,6 +100,7 @@ namespace JarvisNewSetup
     {
         public bool Silent, Fresh, Uninstall, KeepData = true, Launch, NoShortcuts;
         public string TestDir;
+        public string ParseError;
         public string TargetDir
         {
             get
@@ -128,8 +136,14 @@ namespace JarvisNewSetup
                 else if (a == "/removedata" || a == "/removeall") o.KeepData = false;
                 else if (a == "/launch") o.Launch = true;
                 else if (a == "/no-shortcuts") o.NoShortcuts = true;
-                else if ((a == "/testdir" || a == "/dir") && i + 1 < args.Length)
-                    o.TestDir = args[++i];
+                else if (a == "/testdir" || a == "/dir")
+                {
+                    // v5.3: missing value must FAIL, never silently
+                    // fall back to the real install folder.
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("/"))
+                        o.ParseError = a + " needs a folder path value";
+                    else o.TestDir = args[++i];
+                }
             }
             return o;
         }
@@ -179,7 +193,11 @@ namespace JarvisNewSetup
             "reasoning-cache.json", "answer-cache.json", "skills-store-state.json",
             "assistant10.json", "dictation-dictionary.json", "dictation-history.json",
             "monitor-settings.json", "rag-index.json", "voice-id-profile.json",
-            "router-telemetry.json", "jarvis.log", "selftest.log"
+            "router-telemetry.json", "jarvis.log", "selftest.log",
+            // v5.3 audit: training/brain state was lost on fresh/uninstall
+            "training", "brain5", "safemode.flag", "crash.log",
+            "jarvis.db-wal", "jarvis.db-shm", "jarvis.db-journal",
+            "install.log", "install-info.txt"
         };
         // Patterns: secret-*.dpapi, brain-key*.dpapi, *-settings.json
         static bool IsDataItem(string name)
@@ -190,7 +208,11 @@ namespace JarvisNewSetup
             string n = name.ToLowerInvariant();
             return (n.StartsWith("secret-") && n.EndsWith(".dpapi")) ||
                    (n.StartsWith("brain-key") && n.EndsWith(".dpapi")) ||
-                   n.EndsWith("-settings.json") || n.EndsWith(".dpapi");
+                   n.EndsWith("-settings.json") || n.EndsWith(".dpapi") ||
+                   n.StartsWith("backup-before-fresh-") ||
+                   n == "training" || n == "brain5" ||
+                   n == "safemode.flag" || n == "crash.log" ||
+                   n.StartsWith("jarvis.db-") || n.EndsWith(".log");
         }
 
         public static bool IsJarvisNewFolder(string dir)
@@ -218,10 +240,13 @@ namespace JarvisNewSetup
                     int.TryParse(Convert.ToString(k.GetValue("CurrentBuild")), out build);
             }
             catch { }
-            log.Line("Windows build=" + build + " (need 10240+, Windows 10/11)");
-            if (build > 0 && build < 10240) { log.Line("FAIL: Windows too old"); ok = false; }
-            log.Line("64-bit Windows=" + Environment.Is64BitOperatingSystem);
-            if (!Environment.Is64BitOperatingSystem) { log.Line("FAIL: need 64-bit Windows"); ok = false; }
+            log.Line("Windows build=" + build + " (need 17763+, Windows 10 1809+/11)");
+            if (build > 0 && build < 17763) { log.Line("FAIL: Windows too old, need build 17763+"); ok = false; }
+            if (build == 0) { log.Line("FAIL: could not read Windows build"); ok = false; }
+            log.Line("64-bit Windows=" + Environment.Is64BitOperatingSystem +
+                     " 64-bit process=" + Environment.Is64BitProcess);
+            if (!Environment.Is64BitOperatingSystem || !Environment.Is64BitProcess)
+            { log.Line("FAIL: need 64-bit Windows (x64)"); ok = false; }
             try
             {
                 var drive = new DriveInfo(Path.GetPathRoot(target));
@@ -282,8 +307,17 @@ namespace JarvisNewSetup
                             StringComparison.OrdinalIgnoreCase))
                     {
                         log.Line("Closing running Jarvis New from target folder (pid " + p.Id + ")");
-                        p.Kill();
-                        p.WaitForExit(5000);
+                        // v5.3 graceful first so DB/settings flush.
+                        bool graceful = false;
+                        try { graceful = p.CloseMainWindow(); } catch { }
+                        if (graceful) p.WaitForExit(8000);
+                        if (!p.HasExited)
+                        {
+                            log.Line("Graceful close timed out, force closing pid " + p.Id);
+                            p.Kill();
+                            p.WaitForExit(5000);
+                        }
+                        else log.Line("Closed gracefully pid " + p.Id);
                     }
                     else log.Line("Jarvis New running from another folder: left alone");
                 }
@@ -304,10 +338,17 @@ namespace JarvisNewSetup
                     string n = Path.GetFileName(f);
                     if (IsDataItem(n) && !items.Contains(n)) items.Add(n);
                 }
+                foreach (string d in Directory.GetDirectories(target))
+                {
+                    string n = Path.GetFileName(d);
+                    if (IsDataItem(n) && !items.Contains(n)) items.Add(n);
+                }
             }
             catch { }
             foreach (string item in items)
             {
+                if (item.StartsWith("backup-before-fresh-",
+                        StringComparison.OrdinalIgnoreCase)) continue;
                 string src = Path.Combine(target, item);
                 if (!File.Exists(src) && !Directory.Exists(src)) continue;
                 Directory.CreateDirectory(backup);
@@ -358,6 +399,25 @@ namespace JarvisNewSetup
             if (!IsJarvisNewFolder(target))
             { log.Line("FAIL: target must be a JarvisNew folder under LocalAppData"); return false; }
             if (!CheckSystem(target, log)) return false;
+            // v5.3 block downgrade: newer installed version stays.
+            try
+            {
+                string existingExe = Path.Combine(target, "JarvisNew.exe");
+                string existingVer = File.Exists(existingExe)
+                    ? FileVersionInfo.GetVersionInfo(existingExe).FileVersion : null;
+                Version curV, newV;
+                if (existingVer != null &&
+                    Version.TryParse(existingVer, out curV) &&
+                    Version.TryParse(Program.Version, out newV) && curV > newV)
+                {
+                    log.Line("FAIL: downgrade blocked, installed v" + existingVer +
+                             " is newer than setup v" + Program.Version);
+                    return false;
+                }
+                if (existingVer != null)
+                    log.Line("Existing version=" + existingVer + " setup=" + Program.Version);
+            }
+            catch (Exception ex) { log.Line("Existing version check skipped: " + ex.Message); }
 
             long payloadBytes;
             string payloadZip = ExtractPayloadToTemp(log, out payloadBytes);
@@ -369,6 +429,7 @@ namespace JarvisNewSetup
                 if (opt.Fresh) FreshBackupData(target, log);
 
                 int files = 0; long bytes = 0;
+                var seenEntries = new HashSet<string>();
                 // H5 zip-slip: trailing-separator prefix, caps, reparse reject.
                 string targetFull = Path.GetFullPath(target).TrimEnd('\\') + "\\";
                 using (var zip = ZipFile.OpenRead(payloadZip))
@@ -407,6 +468,21 @@ namespace JarvisNewSetup
                         if (reparse || (File.Exists(dest) &&
                             (File.GetAttributes(dest) & FileAttributes.ReparsePoint) != 0))
                         { log.Line("FAIL: reparse point in payload path " + entry.FullName); return false; }
+                        // v5.3 payload must never carry personal data.
+                        string topSeg = rel.Split('\\')[0];
+                        if (entry.Name.EndsWith(".db", StringComparison.OrdinalIgnoreCase) ||
+                            entry.Name.EndsWith(".dpapi", StringComparison.OrdinalIgnoreCase) ||
+                            topSeg.Equals("training", StringComparison.OrdinalIgnoreCase) ||
+                            topSeg.Equals("brain5", StringComparison.OrdinalIgnoreCase) ||
+                            topSeg.Equals("skills", StringComparison.OrdinalIgnoreCase) ||
+                            topSeg.Equals("plugins", StringComparison.OrdinalIgnoreCase) ||
+                            topSeg.Equals("captures", StringComparison.OrdinalIgnoreCase) ||
+                            topSeg.StartsWith("backup-before-fresh-",
+                                StringComparison.OrdinalIgnoreCase) ||
+                            IsDataItem(entry.Name))
+                        { log.Line("FAIL: personal data in payload " + entry.FullName); return false; }
+                        if (!seenEntries.Add(rel.ToLowerInvariant()))
+                        { log.Line("FAIL: duplicate payload entry " + entry.FullName); return false; }
                         Directory.CreateDirectory(parent);
                         entry.ExtractToFile(dest, true);
                         files++; bytes += entry.Length;
@@ -415,6 +491,24 @@ namespace JarvisNewSetup
                     }
                 }
                 log.Line("Extracted files=" + files + " sizeMB=" + (bytes / (1024 * 1024)));
+
+                // v5.3 verify BEFORE shortcuts/registry: a bad payload
+                // must not leave shortcuts/registry pointing at it.
+                // Verify
+                string exePath = Path.Combine(target, "JarvisNew.exe");
+                if (!File.Exists(exePath)) { log.Line("FAIL: JarvisNew.exe missing after extract"); return false; }
+                string fv = FileVersionInfo.GetVersionInfo(exePath).FileVersion ?? "";
+                log.Line("JarvisNew.exe FileVersion=" + fv);
+                if (fv != Program.Version) { log.Line("FAIL: version mismatch"); return false; }
+                foreach (string must in new[]
+                    { "JarvisNew.dll", "JarvisNew.pri", "resources.pri",
+                      "Uninstall-JarvisNew.exe",
+                      @"voice\ggml-base.en.bin", @"voice\piper\piper.exe" })
+                {
+                    bool exists = File.Exists(Path.Combine(target, must));
+                    log.Line("Check " + must + "=" + exists);
+                    if (!exists) { log.Line("FAIL: missing " + must); return false; }
+                }
 
                 // Shortcuts (test mode: inside test folder only)
                 if (!opt.NoShortcuts)
@@ -466,21 +560,6 @@ namespace JarvisNewSetup
                     "User-scope install, no admin. Unsigned exe: SmartScreen may warn.\r\n" +
                     "Upgrade keeps data. Uninstall: Uninstall-JarvisNew.exe\r\n");
 
-                // Verify
-                string exePath = Path.Combine(target, "JarvisNew.exe");
-                if (!File.Exists(exePath)) { log.Line("FAIL: JarvisNew.exe missing after extract"); return false; }
-                string fv = FileVersionInfo.GetVersionInfo(exePath).FileVersion ?? "";
-                log.Line("JarvisNew.exe FileVersion=" + fv);
-                if (fv != Program.Version) { log.Line("FAIL: version mismatch"); return false; }
-                foreach (string must in new[]
-                    { "JarvisNew.dll", "JarvisNew.pri", "resources.pri",
-                      "Uninstall-JarvisNew.exe",
-                      @"voice\ggml-base.en.bin", @"voice\piper\piper.exe" })
-                {
-                    bool exists = File.Exists(Path.Combine(target, must));
-                    log.Line("Check " + must + "=" + exists);
-                    if (!exists) { log.Line("FAIL: missing " + must); return false; }
-                }
                 log.Line("Data kept: database/settings/key/voice/models/skills/plugins " +
                          "(payload contains no personal data)");
                 if (opt.Launch && !opt.Silent)
@@ -542,8 +621,10 @@ namespace JarvisNewSetup
                     @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true))
                 {
                     string val = run != null ? run.GetValue("JarvisNew") as string : null;
-                    if (val != null && val.IndexOf(target,
-                            StringComparison.OrdinalIgnoreCase) >= 0)
+                    // v5.3 exact path only (substring matched test folders)
+                    string expectedAuto = "\"" + Path.Combine(target, "JarvisNew.exe") + "\"";
+                    if (val != null && string.Equals(val.Trim(), expectedAuto,
+                            StringComparison.OrdinalIgnoreCase))
                     {
                         run.DeleteValue("JarvisNew", false);
                         log.Line("Removed autostart (pointed to this folder)");
@@ -609,6 +690,8 @@ namespace JarvisNewSetup
         readonly TextBox _logBox;
         readonly Label _result;
         readonly Button _installBtn;
+        readonly Button _closeBtn;
+        bool _busy;
 
         public InstallForm(Options opt)
         {
@@ -652,12 +735,12 @@ namespace JarvisNewSetup
             };
             _shortcuts = new CheckBox
             {
-                Text = "Desktop + Start Menu shortcuts", Checked = true,
+                Text = "Desktop + Start Menu shortcuts", Checked = !opt.NoShortcuts,
                 Left = 30, Top = 188, Width = 400, ForeColor = Program.TextMain
             };
             _launch = new CheckBox
             {
-                Text = "Launch Jarvis New after install", Checked = false,
+                Text = "Launch Jarvis New after install", Checked = opt.Launch,
                 Left = 30, Top = 214, Width = 400, ForeColor = Program.TextMain
             };
             _progress = new ProgressBar
@@ -683,13 +766,16 @@ namespace JarvisNewSetup
                 FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI Semibold", 11f)
             };
             _installBtn.Click += OnInstall;
-            var closeBtn = new Button
+            _closeBtn = new Button
             {
                 Text = "Close", Left = 600, Top = 500, Width = 90, Height = 38,
                 BackColor = Program.Panel, ForeColor = Program.TextMain,
                 FlatStyle = FlatStyle.Flat
             };
-            closeBtn.Click += delegate { Close(); };
+            _closeBtn.Click += delegate { if (!_busy) Close(); };
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            { if (_busy) e.Cancel = true; };
+            var closeBtn = _closeBtn;
             Controls.AddRange(new Control[]
                 { title, sub, targetLabel, _upgrade, _fresh, _shortcuts, _launch,
                   _progress, _logBox, _result, _installBtn, closeBtn });
@@ -697,23 +783,31 @@ namespace JarvisNewSetup
 
         void OnInstall(object sender, EventArgs e)
         {
+            if (_busy) return;
+            _busy = true;
             _installBtn.Enabled = false;
+            _closeBtn.Enabled = false;
+            _upgrade.Enabled = _fresh.Enabled = false;
+            _shortcuts.Enabled = _launch.Enabled = false;
             _opt.Fresh = _fresh.Checked;
             _opt.NoShortcuts = !_shortcuts.Checked;
             _opt.Launch = _launch.Checked;
             var log = new InstallLog(_opt.TargetDir);
             log.OnLine = delegate(string line)
             {
-                BeginInvoke((Action)delegate
+                try
                 {
-                    _logBox.AppendText(line + "\r\n");
-                });
+                    BeginInvoke((Action)delegate
+                    {
+                        _logBox.AppendText(line + "\r\n");
+                    });
+                } catch { }
             };
             var thread = new Thread(delegate()
             {
                 bool ok = Installer.Install(_opt, log, delegate(int pct)
                 {
-                    BeginInvoke((Action)delegate { _progress.Value = pct; });
+                    BeginInvoke((Action)delegate { _progress.Value = Math.Max(0, Math.Min(100, pct)); });
                 });
                 log.Line(ok ? "RESULT: PASS" : "RESULT: FAIL");
                 log.Save();
@@ -722,7 +816,11 @@ namespace JarvisNewSetup
                     _result.Text = ok ? "PASS — Jarvis New installed, Sir."
                                       : "FAIL — see log above.";
                     _result.ForeColor = ok ? Color.LimeGreen : Color.Red;
+                    _busy = false;
                     _installBtn.Enabled = true;
+                    _closeBtn.Enabled = true;
+                    _upgrade.Enabled = _fresh.Enabled = true;
+                    _shortcuts.Enabled = _launch.Enabled = true;
                 });
             });
             thread.IsBackground = true;
@@ -736,6 +834,7 @@ namespace JarvisNewSetup
         readonly CheckBox _keepData;
         readonly TextBox _logBox;
         readonly Label _result;
+        bool _busy;
 
         public UninstallForm(Options opt)
         {
@@ -763,7 +862,7 @@ namespace JarvisNewSetup
             _keepData = new CheckBox
             {
                 Text = "Keep my data (database, settings, key, skills, plugins, models)",
-                Checked = true, Left = 30, Top = 96, Width = 560,
+                Checked = opt.KeepData, Left = 30, Top = 96, Width = 560,
                 ForeColor = Program.TextMain
             };
             _logBox = new TextBox
@@ -786,7 +885,10 @@ namespace JarvisNewSetup
             };
             btn.Click += delegate
             {
+                if (_busy) return;
+                _busy = true;
                 btn.Enabled = false;
+                _keepData.Enabled = false;
                 _opt.KeepData = _keepData.Checked;
                 var log = new InstallLog(_opt.TargetDir);
                 log.OnLine = delegate(string line)
@@ -799,6 +901,7 @@ namespace JarvisNewSetup
                     log.Line(ok ? "RESULT: PASS" : "RESULT: FAIL");
                     BeginInvoke((Action)delegate
                     {
+                        _busy = false;
                         _result.Text = ok ? "PASS — uninstalled, Sir." : "FAIL — see log.";
                         _result.ForeColor = ok ? Color.LimeGreen : Color.Red;
                     });
@@ -812,7 +915,9 @@ namespace JarvisNewSetup
                 BackColor = Program.Panel, ForeColor = Program.TextMain,
                 FlatStyle = FlatStyle.Flat
             };
-            closeBtn.Click += delegate { Close(); };
+            closeBtn.Click += delegate { if (!_busy) Close(); };
+            FormClosing += delegate(object s, FormClosingEventArgs e)
+            { if (_busy) e.Cancel = true; };
             Controls.AddRange(new Control[]
                 { title, sub, _keepData, _logBox, _result, btn, closeBtn });
         }

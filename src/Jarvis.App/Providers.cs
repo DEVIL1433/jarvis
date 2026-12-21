@@ -100,6 +100,10 @@ public static class AiProviders
 }
 
 // Shared message shaping for cloud providers.
+// v5.4: EVERY cloud-bound text (history, memory context inside the
+// question, mail/screen summaries) is secret-redacted here, at the
+// provider boundary, before it leaves the PC. Local Ollama does not
+// use this path and is not redacted.
 public static class AiMessages
 {
     public static List<(string role, string text)> Turns(
@@ -107,8 +111,9 @@ public static class AiMessages
     {
         var list = new List<(string, string)>();
         foreach (var t in history.TakeLast(12))
-            list.Add((t.Role == "user" ? "user" : "assistant", t.Text));
-        list.Add(("user", question));
+            list.Add((t.Role == "user" ? "user" : "assistant",
+                      SecretRedactor.RedactForCloud(t.Text)));
+        list.Add(("user", SecretRedactor.RedactForCloud(question)));
         return list;
     }
 
@@ -410,6 +415,7 @@ public static class AiVision
         if (!Supported(s)) return null;
         var def = AiProviders.ById(s.Provider);
         string key = s.LoadKeyFor(def.Id)!;
+        prompt = SecretRedactor.RedactForCloud(prompt);
         string b64 = Convert.ToBase64String(imageBytes);
         var http = handler == null ? SharedHttp.Instance : new HttpClient(handler);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -557,6 +563,15 @@ public static class ProvidersSelfTest
               !AiProviders.ValidateCustomBaseUrl("").ok &&
               !AiProviders.ValidateCustomBaseUrl("not a url").ok, "custom-url-validation");
             // Vision capability honesty.
+            // v5.4 cloud redaction at the provider boundary.
+            var cloudTurns = AiMessages.Turns(
+                new List<ChatTurn> { new("user",
+                    "my password is hunter2x and aadhaar 1234 5678 9012") },
+                "mail says otp: 482913, summarize");
+            T(!cloudTurns[0].text.Contains("hunter2x") &&
+              !cloudTurns[0].text.Contains("5678") &&
+              !cloudTurns[1].text.Contains("482913"),
+              "cloud-redaction-history-question");
             T(AiProviders.VisionCapable(AiProviders.ById("gemini"), "gemini-2.5-flash") &&
               AiProviders.VisionCapable(AiProviders.ById("openai"), "gpt-4o-mini") &&
               AiProviders.VisionCapable(AiProviders.ById("claude"), "claude-sonnet-4-5") &&

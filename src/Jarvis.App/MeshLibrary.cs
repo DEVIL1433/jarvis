@@ -70,7 +70,7 @@ public sealed class MeshPart
     public (float r, float g, float b, float a)[]? RTCols;
     Vector3? _center;
     public Vector3 Center => _center ??= V.Count == 0 ? Vector3.Zero
-        : V.Aggregate(Vector3.Zero, (s, v) => s + v) / V.Count;
+        : V.Count == 0 ? Vector3.Zero : V.Aggregate(Vector3.Zero, (s, v) => s + v) / V.Count;
     // Crease-aware smooth normals: weld duplicated vertices by
     // position, but only average face normals within ~55 degrees of
     // each other. Curved forms (sphere, cylinder, human skin, car
@@ -2309,9 +2309,26 @@ public static class GltfLoader
         using var doc = JsonDocument.Parse(json);
         var root = doc.RootElement;
         string fileLower = Path.GetFileName(path).ToLowerInvariant();
+        // v5.4 GLB index guards: every index from the file is checked
+        // (negative / out-of-range = InvalidData, never a crash), and
+        // node children cycles are detected instead of recursing
+        // until the stack dies.
+        JsonElement At(string array, int idx)
+        {
+            if (!root.TryGetProperty(array, out var arr) ||
+                arr.ValueKind != JsonValueKind.Array ||
+                idx < 0 || idx >= arr.GetArrayLength())
+                throw new InvalidDataException(
+                    $"bad GLB {array} index {idx}");
+            return arr[idx];
+        }
+        int CountOf(string array) =>
+            root.TryGetProperty(array, out var arr) &&
+            arr.ValueKind == JsonValueKind.Array
+                ? arr.GetArrayLength() : 0;
         byte[] Buffer(int idx)
         {
-            var b = root.GetProperty("buffers")[idx];
+            var b = At("buffers", idx);
             if (b.TryGetProperty("uri", out var uri))
             {
                 string u = uri.GetString() ?? "";
@@ -2336,19 +2353,37 @@ public static class GltfLoader
 
         (byte[] buf, int offset, int stride) View(int accessorIdx, out JsonElement acc)
         {
-            acc = root.GetProperty("accessors")[accessorIdx];
-            var view = root.GetProperty("bufferViews")[acc.GetProperty("bufferView").GetInt32()];
-            int off = (view.TryGetProperty("byteOffset", out var vo) ? vo.GetInt32() : 0)
-                    + (acc.TryGetProperty("byteOffset", out var ao) ? ao.GetInt32() : 0);
+            acc = At("accessors", accessorIdx);
+            var view = At("bufferViews",
+                acc.GetProperty("bufferView").GetInt32());
+            long off = (view.TryGetProperty("byteOffset", out var vo) ? vo.GetInt64() : 0)
+                     + (acc.TryGetProperty("byteOffset", out var ao) ? ao.GetInt64() : 0);
             int stride = view.TryGetProperty("byteStride", out var bs) ? bs.GetInt32() : 0;
-            return (Buf(view.GetProperty("buffer").GetInt32()), off, stride);
+            byte[] buf = Buf(view.GetProperty("buffer").GetInt32());
+            if (off < 0 || off > buf.Length || stride < 0 || stride > 4096)
+                throw new InvalidDataException("bad GLB accessor offset/stride");
+            return (buf, (int)off, stride);
+        }
+        // Bounds for one accessor read: count elements of elemBytes
+        // at stride must fit inside the buffer.
+        void CheckSpan(byte[] buf, int off, int stride, int count,
+            int elemBytes)
+        {
+            if (count < 0)
+                throw new InvalidDataException("bad GLB accessor count");
+            if (count == 0) return;
+            long need = off + (long)(count - 1) * stride + elemBytes;
+            if (need > buf.Length)
+                throw new InvalidDataException("GLB accessor past buffer end");
         }
         Vector3[] Positions(int accessorIdx)
         {
             var (buf, off, stride) = View(accessorIdx, out var acc);
             int count = acc.GetProperty("count").GetInt32();
-            if (count > 400_000) throw new InvalidDataException("model too large");
+            if (count < 0 || count > 400_000)
+                throw new InvalidDataException("model too large");
             if (stride == 0) stride = 12;
+            CheckSpan(buf, off, stride, count, 12);
             var arr = new Vector3[count];
             for (int i = 0; i < count; i++)
             {
@@ -2366,6 +2401,7 @@ public static class GltfLoader
             if (count < 0 || count > DecodeCaps.MaxAccessorCount)
                 throw new InvalidDataException("accessor too large");
             if (stride == 0) stride = 12;
+            CheckSpan(buf, off, stride, count, 12);
             var arr = new Vector3[count];
             for (int i = 0; i < count; i++)
             {
@@ -2382,6 +2418,7 @@ public static class GltfLoader
             if (count < 0 || count > DecodeCaps.MaxAccessorCount)
                 throw new InvalidDataException("accessor too large");
             if (stride == 0) stride = 8;
+            CheckSpan(buf, off, stride, count, 8);
             var arr = new Vector2[count];
             for (int i = 0; i < count; i++)
             {
@@ -2398,6 +2435,12 @@ public static class GltfLoader
             if (count < 0 || count > DecodeCaps.MaxAccessorCount * 3)
                 throw new InvalidDataException("index accessor too large");
             int type = acc.GetProperty("componentType").GetInt32();
+            int elemBytes = type switch
+            {
+                5125 => 4, 5123 => 2, 5121 => 1,
+                _ => throw new InvalidDataException("index type " + type),
+            };
+            CheckSpan(buf, off, elemBytes, count, elemBytes);
             var arr = new int[count];
             for (int i = 0; i < count; i++)
                 arr[i] = type switch
@@ -2417,8 +2460,11 @@ public static class GltfLoader
                 throw new InvalidDataException("accessor too large");
             int type = acc.GetProperty("componentType").GetInt32();
             bool norm = acc.TryGetProperty("normalized", out var ne) && ne.GetBoolean();
+            if (comps is < 1 or > 16)
+                throw new InvalidDataException("bad GLB component count");
             int elem = type switch { 5126 => 4, 5123 or 5122 => 2, _ => 1 };
             if (stride == 0) stride = elem * comps;
+            CheckSpan(buf, off, stride, count, elem * comps);
             var arr = new float[count * comps];
             for (int i = 0; i < count; i++)
                 for (int c = 0; c < comps; c++)
@@ -2452,22 +2498,24 @@ public static class GltfLoader
             DecodedTexture? result = null;
             try
             {
-                var tex = root.GetProperty("textures")[texIdx];
+                var tex = At("textures", texIdx);
                 // v3.4 EXT_texture_webp: source lives in extension
                 int imgIdx = tex.TryGetProperty("source", out var srcEl)
                     ? srcEl.GetInt32()
                     : tex.GetProperty("extensions")
                          .GetProperty("EXT_texture_webp")
                          .GetProperty("source").GetInt32();
-                var img = root.GetProperty("images")[imgIdx];
+                var img = At("images", imgIdx);
                 byte[]? bytes = null;
                 if (img.TryGetProperty("bufferView", out var bvIdx))
                 {
-                    var view = root.GetProperty("bufferViews")[bvIdx.GetInt32()];
-                    int off = view.TryGetProperty("byteOffset", out var vo) ? vo.GetInt32() : 0;
-                    int len = view.GetProperty("byteLength").GetInt32();
-                    bytes = Buf(view.GetProperty("buffer").GetInt32())
-                        .AsSpan(off, len).ToArray();
+                    var view = At("bufferViews", bvIdx.GetInt32());
+                    long offL = view.TryGetProperty("byteOffset", out var vo) ? vo.GetInt64() : 0;
+                    long lenL = view.GetProperty("byteLength").GetInt64();
+                    byte[] raw = Buf(view.GetProperty("buffer").GetInt32());
+                    if (offL < 0 || lenL < 0 || offL + lenL > raw.Length)
+                        throw new InvalidDataException("bad GLB image span");
+                    bytes = raw.AsSpan((int)offL, (int)lenL).ToArray();
                 }
                 else if (img.TryGetProperty("uri", out var uriEl))
                 {
@@ -2523,7 +2571,7 @@ public static class GltfLoader
             if (matIdx == null) return;
             try
             {
-                var mat = root.GetProperty("materials")[matIdx.Value];
+                var mat = At("materials", matIdx.Value);
                 part.MaterialName = mat.TryGetProperty("name", out var mn)
                     ? mn.GetString() ?? "" : "";
                 part.DoubleSided = mat.TryGetProperty("doubleSided", out var ds)
@@ -2686,13 +2734,15 @@ public static class GltfLoader
                 part.UV.Add(uvs != null && i < uvs.Length ? uvs[i] : Vector2.Zero);
             }
             for (int i = 0; i + 2 < idx.Length; i += 3)
-                if (idx[i] < pos.Length && idx[i + 1] < pos.Length && idx[i + 2] < pos.Length)
+                if (idx[i] >= 0 && idx[i] < pos.Length &&
+                    idx[i + 1] >= 0 && idx[i + 1] < pos.Length &&
+                    idx[i + 2] >= 0 && idx[i + 2] < pos.Length)
                     part.T.Add((idx[i], idx[i + 1], idx[i + 2]));
             if (part.T.Count > 0) mesh.Parts.Add(part);
         }
         void AddMesh(int meshIdx, Matrix4x4 xf, int? skinIdx = null)
         {
-            var m = root.GetProperty("meshes")[meshIdx];
+            var m = At("meshes", meshIdx);
             string name = m.TryGetProperty("name", out var n) ? n.GetString() ?? "mesh" : "mesh";
             foreach (var prim in m.GetProperty("primitives").EnumerateArray())
                 AddPrimitive(prim, xf, name, skinIdx);
@@ -2730,8 +2780,12 @@ public static class GltfLoader
                     if (!target.TryGetProperty("node", out var nodeEl)) continue;
                     int nodeIdx = nodeEl.GetInt32();
                     string path2 = target.GetProperty("path").GetString() ?? "";
-                    var sampler = anim.GetProperty("samplers")[
-                        ch.GetProperty("sampler").GetInt32()];
+                    var samplers = anim.GetProperty("samplers");
+                    int samplerIdx = ch.GetProperty("sampler").GetInt32();
+                    if (samplerIdx < 0 ||
+                        samplerIdx >= samplers.GetArrayLength())
+                        continue;
+                    var sampler = samplers[samplerIdx];
                     var times = Floats(sampler.GetProperty("input").GetInt32(), 1);
                     if (times.Length == 0) continue;
                     int comps = path2 == "rotation" ? 4 : 3;
@@ -2766,18 +2820,23 @@ public static class GltfLoader
 
         Matrix4x4 NodeXf(JsonElement node, int nodeIdx = -1)
         {
-            if (node.TryGetProperty("matrix", out var mx)) // v5.1.2: matrix nodes (CarConcept axis) must not be ignored
+            if (node.TryGetProperty("matrix", out var mx) &&
+                mx.ValueKind == JsonValueKind.Array &&
+                mx.GetArrayLength() >= 16) // v5.1.2: matrix nodes (CarConcept axis) must not be ignored
             {
                 var v = mx.EnumerateArray().Select(e => (float)e.GetDouble()).ToArray();
                 return new Matrix4x4(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
                                      v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
             }
             var t = Vector3.Zero; var sc = Vector3.One; var q = Quaternion.Identity;
-            if (node.TryGetProperty("translation", out var tr))
+            if (node.TryGetProperty("translation", out var tr) &&
+                tr.ValueKind == JsonValueKind.Array && tr.GetArrayLength() >= 3)
                 t = new Vector3((float)tr[0].GetDouble(), (float)tr[1].GetDouble(), (float)tr[2].GetDouble());
-            if (node.TryGetProperty("scale", out var sce))
+            if (node.TryGetProperty("scale", out var sce) &&
+                sce.ValueKind == JsonValueKind.Array && sce.GetArrayLength() >= 3)
                 sc = new Vector3((float)sce[0].GetDouble(), (float)sce[1].GetDouble(), (float)sce[2].GetDouble());
-            if (node.TryGetProperty("rotation", out var ro))
+            if (node.TryGetProperty("rotation", out var ro) &&
+                ro.ValueKind == JsonValueKind.Array && ro.GetArrayLength() >= 4)
                 q = new Quaternion((float)ro[0].GetDouble(), (float)ro[1].GetDouble(),
                                    (float)ro[2].GetDouble(), (float)ro[3].GetDouble());
             if (nodeIdx >= 0)
@@ -2794,15 +2853,28 @@ public static class GltfLoader
         if (root.TryGetProperty("nodes", out var allNodes))
         {
             var parentOf = new Dictionary<int, int>();
-            for (int i = 0; i < allNodes.GetArrayLength(); i++)
-                if (allNodes[i].TryGetProperty("children", out var chs))
-                    foreach (var c in chs.EnumerateArray()) parentOf[c.GetInt32()] = i;
+            int nodeCount = allNodes.GetArrayLength();
+            for (int i = 0; i < nodeCount; i++)
+                if (allNodes[i].TryGetProperty("children", out var chs) &&
+                    chs.ValueKind == JsonValueKind.Array)
+                    foreach (var c in chs.EnumerateArray())
+                    {
+                        int child = c.GetInt32();
+                        if (child >= 0 && child < nodeCount && child != i)
+                            parentOf[child] = i;
+                    }
+            var worldVisiting = new HashSet<int>();
             Matrix4x4 World(int idx, int depth)
             {
                 if (nodeWorld.TryGetValue(idx, out var w)) return w;
                 var local = NodeXf(allNodes[idx], idx);
-                var world = depth > 64 || !parentOf.TryGetValue(idx, out int par)
+                // Cycle in parent chain: stop at the repeat instead
+                // of recursing forever.
+                if (depth > 64 || !worldVisiting.Add(idx))
+                    return local;
+                var world = !parentOf.TryGetValue(idx, out int par)
                     ? local : local * World(par, depth + 1);
+                worldVisiting.Remove(idx);
                 nodeWorld[idx] = world;
                 return world;
             }
@@ -2816,7 +2888,7 @@ public static class GltfLoader
             Matrix4x4[]? result = null;
             try
             {
-                var skin = root.GetProperty("skins")[skinIdx];
+                var skin = At("skins", skinIdx);
                 var joints = skin.GetProperty("joints").EnumerateArray()
                     .Select(e => e.GetInt32()).ToArray();
                 float[]? ibm = skin.TryGetProperty("inverseBindMatrices", out var ib)
@@ -2854,9 +2926,22 @@ public static class GltfLoader
             : fileLower.Contains("athletic-woman")
             ? new() { "Body", "Hair", "Shoes", "Skin_tee", "Top_tee", "Trousers" }
             : new() { "Body", "Hair", "Shoes", "Skin_shirt", "Top_shirt", "Trousers" };
+        var walkPath = new HashSet<int>();
+        int walkTotal = 0;
         void WalkNode(int nodeIdx, Matrix4x4 parent)
         {
-            var node = root.GetProperty("nodes")[nodeIdx];
+            // v5.4: cycle / depth / total-node guards. A node that is
+            // its own ancestor is skipped, never recursed forever.
+            if (nodeIdx < 0 || nodeIdx >= CountOf("nodes")) return;
+            if (walkPath.Count > 128) return; // depth cap
+            if (!walkPath.Add(nodeIdx)) return;
+            if (++walkTotal > 200_000) { walkPath.Remove(nodeIdx); return; }
+            try { WalkNodeInner(nodeIdx, parent); }
+            finally { walkPath.Remove(nodeIdx); }
+        }
+        void WalkNodeInner(int nodeIdx, Matrix4x4 parent)
+        {
+            var node = At("nodes", nodeIdx);
             if (hasOutfitVariants && node.TryGetProperty("mesh", out _) &&
                 node.TryGetProperty("name", out var nodeNameEl) &&
                 !outfitAllow.Contains(nodeNameEl.GetString() ?? ""))

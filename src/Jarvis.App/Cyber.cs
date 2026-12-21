@@ -359,15 +359,16 @@ public static class CyberTools
                 ? "No WiFi networks seen, Sir (adapter off or wired only)."
                 : "WiFi networks, Sir: " + string.Join("; ", lines) + ".";
         }
-        catch (Exception ex) { return "WiFi info failed, Sir: " + ex.Message; }
+        catch (Exception ex) { return "WiFi info failed, Sir: " + FriendlyError.Safe(ex); }
     }
 
     public static async Task<string> PublicIpAsync()
     {
         try
         {
-            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(6) };
+            using var http = NetGuard.CredentialClient(6); // no redirects
             string ip = (await http.GetStringAsync("https://api.ipify.org")).Trim();
+            if (ip.Length > 64) return "Public IP check gave a strange answer, Sir.";
             return IPAddress.TryParse(ip, out _)
                 ? $"Your public IP is {ip}, Sir. (Asked api.ipify.org, as you requested.)"
                 : "Public IP check gave a strange answer, Sir.";

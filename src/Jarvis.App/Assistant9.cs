@@ -734,8 +734,7 @@ public static class SkillsStore9
         if (url == null)
             return (null, "use owner/repo/path/skill.json or a github.com/raw URL");
         // M7: no auto-redirect off raw.githubusercontent.com, streamed cap.
-        using var http = new HttpClient(new HttpClientHandler
-            { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20) };
+        using var http = SsrfGuard.PinnedClient(20);
         http.DefaultRequestHeaders.UserAgent.ParseAdd("JarvisNew/4.7");
         string current = url;
         for (int hop = 0; hop <= 3; hop++)
@@ -780,8 +779,7 @@ public static class SkillsStore9
 public sealed record ResearchSource(string Title, string Url, string Text);
 public static class DeepResearch
 {
-    static readonly HttpClient Http = new(new HttpClientHandler
-    { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(20) };
+    static readonly HttpClient Http = SsrfGuard.PinnedClient(20);
     public static List<string> Queries(string topic) => new()
     {
         topic,

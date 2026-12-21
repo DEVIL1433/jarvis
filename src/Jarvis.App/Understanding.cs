@@ -108,24 +108,219 @@ public static class Router
         return null;
     }
 
-    // A brain tool suggestion may run ONLY for command-like input with
-    // sane arguments. Questions: never. File search: filename-like only.
-    public static bool SuggestionAllowed(string userText, string tool,
-        IReadOnlyDictionary<string, string> args, out string reason)
+    // v5.4: a brain tool suggestion must MATCH what the user actually
+    // asked. Before, any command-like text ("open notepad") let the
+    // brain run any L0/L1 tool with invented arguments (open_url to a
+    // site never named, volume change, file search for other words)
+    // with no approval. Now:
+    //   Allow   - clear command naming this tool + its arguments:
+    //             L0/L1 may run without approval.
+    //   Confirm - command-like, but tool/args do not clearly match:
+    //             caller must ask Approve/Deny with the exact tool+args
+    //             (L2 tools already ask inside ToolExecutor).
+    //   Refuse  - question, unknown/blocked tool, private URL, or a
+    //             destructive (L2) tool the user did not ask for.
+    public enum SuggestionDecision { Allow, Confirm, Refuse }
+
+    static HashSet<string> Tokens(string text) =>
+        Regex.Split(Norm(text), @"[^a-z0-9]+")
+            .Where(w => w.Length > 0).ToHashSet();
+
+    // Every significant argument word must appear in the user's words.
+    static bool ArgInText(string arg, HashSet<string> userTokens)
+    {
+        var words = Regex.Split(arg.ToLowerInvariant(), @"[^a-z0-9]+")
+            .Where(w => w.Length >= 2 &&
+                        w is not ("the" or "file" or "folder" or "app"))
+            .ToList();
+        return words.Count > 0 && words.All(userTokens.Contains);
+    }
+
+    static string Arg(IReadOnlyDictionary<string, string> args,
+        params string[] keys)
+    {
+        foreach (string k in keys)
+            if (args.TryGetValue(k, out var v) && v.Trim().Length > 0)
+                return v.Trim();
+        return "";
+    }
+
+    public static SuggestionDecision DecideSuggestion(string userText,
+        string tool, IReadOnlyDictionary<string, string> args,
+        out string reason)
     {
         reason = "";
+        tool = (tool ?? "").Trim().ToLowerInvariant();
+        if (tool is "shell" or "powershell" or "cmd" or "run_command" or
+            "install_software" or "admin_action")
+        { reason = "shell-blocked"; return SuggestionDecision.Refuse; }
+        if (!ToolRegistry.All.TryGetValue(tool, out var def) || def.Level >= 3)
+        { reason = "unknown-or-blocked-tool"; return SuggestionDecision.Refuse; }
         if (IsQuestion(userText) || !IsCommandLike(userText))
-        { reason = "question-not-command"; return false; }
-        if (tool == "search_files")
+        { reason = "question-not-command"; return SuggestionDecision.Refuse; }
+
+        string t = Norm(Fuzzy.Fix(userText));
+        t = Regex.Replace(t, @"^(jarvis[, ]+|please |can you |could you |will you )", "");
+        var tok = Tokens(t);
+        bool Has(params string[] words) => words.Any(tok.Contains);
+        bool Phrase(params string[] phrases) =>
+            phrases.Any(p => t.Contains(p));
+
+        bool match = tool switch
         {
-            string query = args.TryGetValue("query", out var v) ? v.Trim() : "";
-            if (!FilenameLike(query)) { reason = "file-query-not-filename"; return false; }
-        }
-        if (tool is "shell" or "powershell" or "cmd") { reason = "shell-blocked"; return false; }
-        if (tool == "open_url" &&
-            !Regex.IsMatch(Norm(userText), @"^(open|visit|go to|browse)\b"))
+            "open_app" => Has("open", "launch", "start") &&
+                ArgInText(Arg(args, "app"), tok),
+            "open_folder" => Has("open", "show") &&
+                ArgInText(Arg(args, "folder"), tok),
+            "list_folder" => Has("list", "show") &&
+                ArgInText(Arg(args, "folder"), tok),
+            "search_files" => Phrase("search file", "find file",
+                    "search for", "find for") &&
+                FilenameLike(Arg(args, "query")) &&
+                ArgInText(Arg(args, "query"), tok),
+            "open_url" => UrlMatches(t, Arg(args, "url"), out reason),
+            "volume" => VolumeMatches(t, tok, args),
+            "brightness" => Has("brightness") &&
+                (Arg(args, "action") is "up" or "down"
+                    ? tok.Contains(Arg(args, "action"))
+                    : Arg(args, "percent").Length > 0 &&
+                      tok.Contains(Arg(args, "percent"))),
+            "volume_read" => Has("volume"),
+            "system_status" => Phrase("system status", "system info",
+                "pc status", "cpu", "ram", "check system"),
+            "disk_space" => Phrase("disk", "storage", "free space"),
+            "top_processes" => Phrase("top process", "running processes",
+                "processes"),
+            "network_status" => Phrase("network status", "ip address",
+                "network", "my ip"),
+            "list_reminders" => Phrase("reminder", "agenda"),
+            "list_notes" => Phrase("note"),
+            "add_reminder" => Has("remind") &&
+                ArgInText(Arg(args, "title"), tok),
+            "set_timer" => Has("timer") &&
+                Arg(args, "minutes").Length > 0 &&
+                Regex.IsMatch(t, @"\d"),
+            "add_note" => Has("note", "remember") &&
+                ArgInText(Arg(args, "text"), tok),
+            "lock_pc" => Has("lock"),
+            "sleep_pc" => Has("sleep"),
+            "shutdown_pc" => Phrase("shutdown", "shut down"),
+            "restart_pc" => Phrase("restart", "reboot"),
+            "screenshot" => Has("screenshot"),
+            "clipboard_read" => Has("clipboard"),
+            "create_file" => Phrase("create file", "create text file") &&
+                ArgInText(Arg(args, "name"), tok),
+            "rename_file" => Has("rename") &&
+                ArgInText(Arg(args, "path"), tok),
+            "copy_file" => Has("copy") && ArgInText(Arg(args, "path"), tok),
+            "move_file" => Has("move") && ArgInText(Arg(args, "path"), tok),
+            "delete_file" => Has("delete") &&
+                ArgInText(Arg(args, "path"), tok),
+            "security_status" => Phrase("security status", "security"),
+            "listening_ports" => Phrase("listening ports", "ports"),
+            "startup_programs" => Phrase("startup"),
+            "installed_apps" => Phrase("installed apps", "apps"),
+            "wifi_info" => Phrase("wifi"),
+            "hash_file" => Has("hash") && ArgInText(Arg(args, "path", "name", "file"), tok),
+            "check_file" => Has("check") && ArgInText(Arg(args, "path", "name", "file"), tok),
+            "event_logs" => Phrase("event log"),
+            _ => false,
+        };
+        if (match) return SuggestionDecision.Allow;
+        if (reason == "url-private-or-invalid")
+            return SuggestionDecision.Refuse;
+        if (reason.Length == 0) reason = "tool-or-args-mismatch";
+        // Destructive/confirm-level tools the user did not clearly ask
+        // for are refused outright; read/safe tools may proceed only
+        // after an explicit Approve showing the exact tool + args.
+        return def.Level >= 2
+            ? SuggestionDecision.Refuse
+            : SuggestionDecision.Confirm;
+    }
+
+    static bool UrlMatches(string t, string url, out string reason)
+    {
+        reason = "";
+        if (!Regex.IsMatch(t, @"^(open|visit|go to|browse)\b"))
         { reason = "url-not-asked"; return false; }
-        return true;
+        if (!ToolRegistry.IsValidHttpsUrl(url, out var uri) || uri == null)
+        { reason = "url-private-or-invalid"; return false; }
+        // The user must have named this host (brain-invented URLs ask).
+        string host = uri.Host.ToLowerInvariant();
+        string bare = host.StartsWith("www.") ? host[4..] : host;
+        return t.Contains(host) || t.Contains(bare);
+    }
+
+    static bool VolumeMatches(string t, HashSet<string> tok,
+        IReadOnlyDictionary<string, string> args)
+    {
+        string action = Arg(args, "action").ToLowerInvariant();
+        return action switch
+        {
+            "mute" => tok.Contains("mute"),
+            "unmute" => tok.Contains("unmute"),
+            "up" => tok.Contains("volume") &&
+                    (tok.Contains("up") || tok.Contains("badao") ||
+                     tok.Contains("increase")),
+            "down" => tok.Contains("volume") &&
+                      (tok.Contains("down") || tok.Contains("komao") ||
+                       tok.Contains("decrease")),
+            "set" => tok.Contains("volume") &&
+                     Arg(args, "percent").Length > 0 &&
+                     tok.Contains(Arg(args, "percent")),
+            _ => false,
+        };
+    }
+
+    // Back-compat: true only for a clear Allow (no-approval) match.
+    public static bool SuggestionAllowed(string userText, string tool,
+        IReadOnlyDictionary<string, string> args, out string reason) =>
+        DecideSuggestion(userText, tool, args, out reason) ==
+            SuggestionDecision.Allow;
+
+    public static List<string> SelfTest()
+    {
+        var f = new List<string>();
+        void C(string n, bool ok) { if (!ok) f.Add(n); }
+        Dictionary<string, string> A(params (string, string)[] kv) =>
+            kv.ToDictionary(x => x.Item1, x => x.Item2);
+        C("suggest-match-allow",
+            DecideSuggestion("open notepad", "open_app",
+                A(("app", "notepad")), out _) == SuggestionDecision.Allow &&
+            DecideSuggestion("search file budget", "search_files",
+                A(("query", "budget")), out _) == SuggestionDecision.Allow &&
+            DecideSuggestion("open https://example.com", "open_url",
+                A(("url", "https://example.com")), out _) ==
+                SuggestionDecision.Allow &&
+            DecideSuggestion("volume up", "volume",
+                A(("action", "up")), out _) == SuggestionDecision.Allow);
+        C("suggest-mismatch-confirm",
+            DecideSuggestion("open notepad", "open_url",
+                A(("url", "https://evil.example")), out _) ==
+                SuggestionDecision.Confirm &&
+            DecideSuggestion("open notepad", "volume",
+                A(("action", "set"), ("percent", "0")), out _) ==
+                SuggestionDecision.Confirm &&
+            DecideSuggestion("list downloads", "search_files",
+                A(("query", "budget")), out _) ==
+                SuggestionDecision.Confirm &&
+            DecideSuggestion("open calculator", "open_app",
+                A(("app", "notepad")), out _) ==
+                SuggestionDecision.Confirm);
+        C("suggest-refuse",
+            DecideSuggestion("what is the gold price", "open_url",
+                A(("url", "https://example.com")), out _) ==
+                SuggestionDecision.Refuse &&
+            DecideSuggestion("open notepad", "delete_file",
+                A(("path", "budget.xlsx")), out _) ==
+                SuggestionDecision.Refuse &&
+            DecideSuggestion("open notepad", "shell",
+                A(("command", "dir")), out _) ==
+                SuggestionDecision.Refuse &&
+            DecideSuggestion("open https://192.168.1.1/admin", "open_url",
+                A(("url", "https://192.168.1.1/admin")), out _) ==
+                SuggestionDecision.Refuse);
+        return f;
     }
 
     public static bool FilenameLike(string s)
@@ -213,7 +408,7 @@ public sealed class WebSettings
 
 public static class WebSearch
 {
-    static readonly HttpClient Http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    static readonly HttpClient Http = SsrfGuard.PinnedClient(15, allowRedirect: true);
 
     public static async Task<List<WebResult>> SearchAsync(string query, CancellationToken ct = default)
     {

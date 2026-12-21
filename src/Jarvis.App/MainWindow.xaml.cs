@@ -604,6 +604,20 @@ public sealed partial class MainWindow : Window
         if (!sensitiveQ) AppendChat("user", originalQ);
         if (!sensitiveQ) new SelfLearningStore().Observe(originalQ);
         ShowThinkingBubble();
+        // v5.5.1 solar intent local before every brain/tool route:
+        // 'solor system' must switch scene, never brain "Displaying".
+        if (HologramCommands.IsSolarIntent(originalQ) ||
+            HologramCommands.IsSolarIntent(q))
+        {
+            string solarReply = HologramCommands.TryHandle(
+                "solar system", _holo, _models) ?? "Solar system, Sir.";
+            _morphTarget = 1; _state = JarvisState.Object;
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", solarReply);
+            SetReply("[Hologram] " + solarReply, solarReply);
+            SpeakReply(solarReply);
+            return;
+        }
         if (low is "settings" or "open settings" or "setting") { OpenSettings(); SetReply("[Local] Settings open, Sir.", "Settings open, Sir."); return; }
         // v5.2 avatar / core mode commands (local, before brain)
         {

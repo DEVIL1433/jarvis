@@ -1732,6 +1732,22 @@ public static class Program
                     SolarSystemRenderer.HitTest(ss, 120, 252 + 3 * 43) == "select:Earth" &&
                     SolarSystemRenderer.HitTest(ss, 1750, 776) == "pause",
                     $"sel={ss.SolarSelected} paused={ss.SolarPaused} bodies={SolarSystemRenderer.Bodies.Length}");
+                // exact dynamo words (screenshot): scene must switch
+                string[] solarWords = { "solor system", "color system",
+                    "show solor system", "solar system", "solor sistm",
+                    "show me a solor system", "colour system" };
+                bool solarWordsOk = solarWords.All(w =>
+                {
+                    var st = new HologramState();
+                    string? rr = HologramCommands.TryHandle(w, st, new ModelStore());
+                    return rr != null && st.IsSolar && st.Active &&
+                           HologramCommands.IsSolarIntent(w);
+                }) && Fuzzy.Fix("solor system") == "solar system" &&
+                      Fuzzy.Fix("color system") == "solar system" &&
+                      !HologramCommands.IsSolarIntent("what is solar system") &&
+                      !HologramCommands.IsSolarIntent("system status");
+                Check("solar-intent-exact-words", solarWordsOk,
+                    string.Join(" | ", solarWords));
             }
             // object renders: solid mesh centre must be non-blank/varied
             foreach (var (obj, brightMin) in new (string, int)[]

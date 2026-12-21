@@ -40,6 +40,7 @@ public static class Fuzzy
         "minimize", "quit", "close jarvis", "lock pc", "sleep pc",
         "shutdown pc", "shut down", "restart pc", "screenshot",
         "wireframe", "solid", "explode", "assemble", "bigger", "smaller",
+        "solar system", "show solar system",
         "rotate left", "rotate right", "stop rotating", "core", "help",
         "realistic mode", "hologram mode", "front view", "back view",
         "left view", "right view", "top view", "bottom view", "back side",
@@ -130,7 +131,8 @@ public static class Fuzzy
         ["websit"] = "website", ["webste"] = "website",
         ["trad"] = "trade", ["watchlst"] = "watchlist",
         ["inbx"] = "inbox", ["permision"] = "permission",
-        ["emergancy"] = "emergency", ["audti"] = "audit",
+        ["emergancy"] = "emergency", ["audti"] = "audit", ["solor"] = "solar", ["soler"] = "solar",
+        ["sollar"] = "solar", ["sistm"] = "system", ["sistem"] = "system",
     };
 
     // Command vocabulary for generic fuzzy correction of head words.
@@ -330,6 +332,7 @@ public static class Fuzzy
             "vol you down" => "volume down",
             "search on line" => "search online",
             "full screen mode" => "full screen",
+            "color system" or "colour system" or "solor system" => "solar system",
             _ => Regex.Replace(norm, @"^search on line\s+", "search online "),
         };
         if (phraseFixed != norm) norm = phraseFixed;

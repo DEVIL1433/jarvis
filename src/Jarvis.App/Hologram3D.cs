@@ -335,11 +335,40 @@ public static class HologramCommands
                !rest.Any(tok => notObject.Contains(tok)) ? candidate : null;
     }
 
+    // v5.5.1 solar intent, local BEFORE brain: dynamo typed
+    // 'solor system' / 'color system', brain said "Displaying..."
+    // but core stayed. Any near-solar + near-system phrase, with or
+    // without a show verb, switches the scene for real.
+    public static bool IsSolarIntent(string q)
+    {
+        string t = Clean(q.ToLowerInvariant());
+        string[] tok = t.Split(' ', StringSplitOptions.RemoveEmptyEntries)
+            .Where(w => w is not ("please" or "sir" or "jarvis" or "me" or
+                                  "a" or "the" or "show" or "create" or
+                                  "make" or "build" or "display" or "draw" or
+                                  "open" or "hologram" or "dekhao" or "kholo"))
+            .ToArray();
+        if (tok.Length == 1)
+            return tok[0] is "solar" or "solor" or "soler" or "sollar";
+        if (tok.Length != 2) return false;
+        bool first = tok[0] is "solar" or "solor" or "soler" or "sollar" or
+                     "color" or "colour" or "colar" ||
+                     Fuzzy.Levenshtein(tok[0], "solar") <= 1;
+        bool second = tok[1] is "system" or "sistm" or "sistem" or "systm" ||
+                      Fuzzy.Levenshtein(tok[1], "system") <= 1;
+        return first && second;
+    }
+
     // Returns reply text if this was a hologram command, else null.
     public static string? TryHandle(string q, HologramState holo, ModelStore models)
     {
         string raw = Fuzzy.Fix(q.Trim());
         string t = Clean(raw);
+        if (IsSolarIntent(q) || IsSolarIntent(t))
+        {
+            holo.Show(MeshLibrary.Build("solar system"), "solar system");
+            return "Solar system hologram, Sir. Say 'select saturn', 'pause', 'rotate', 'reset solar', or click a planet.";
+        }
 
         var import = Regex.Match(raw, @"^import model\s+(.+)$", RegexOptions.IgnoreCase);
         if (import.Success)
@@ -512,7 +541,7 @@ public static class HologramCommands
                 "detailed" or "professional" or "real" ||
                 MeshLibrary.Builders.ContainsKey(tok) || Aliases.ContainsKey(tok) ||
                 MeshLibrary.Builders.Keys.Any(k => k.Split(' ').Contains(tok)) ||
-                tok == "care");
+                tok == tokens[f.index] || tok == "care");
             // Gate: a show verb, a lone object word, or a short
             // object+modifier phrase. A normal sentence that merely
             // mentions a car stays chat.

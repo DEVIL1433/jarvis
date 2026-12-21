@@ -111,10 +111,29 @@ public static class SolarSystemRenderer
         ds.DrawEllipse(c, rx, ry, col, width);
     }
 
+    static Color Mix(Color a, Color b, float t) => Color.FromArgb(255,
+        (byte)(a.R + (b.R - a.R) * t), (byte)(a.G + (b.G - a.G) * t),
+        (byte)(a.B + (b.B - a.B) * t));
+
+    // front-half arc of a tilted orbit ellipse (brighter = nearer viewer)
+    static void FrontArc(CanvasDrawingSession ds, Vector2 c, float rx, float ry,
+                         Color col, float width)
+    {
+        using var path = new CanvasPathBuilder(ds);
+        path.BeginFigure(c.X - rx, c.Y);
+        path.AddArc(new Vector2(c.X + rx, c.Y), rx, ry, 0,
+                    CanvasSweepDirection.Clockwise, CanvasArcSize.Large);
+        path.EndFigure(CanvasFigureLoop.Open);
+        using var geo = CanvasGeometry.CreatePath(path);
+        ds.DrawGeometry(geo, col, width);
+    }
+
     static void Planet(CanvasDrawingSession ds, HologramState h, int i, double time)
     {
         var b = Bodies[i]; var p = BodyPos(h, i);
-        float r = b.Size * h.ScaleFactor;
+        float depthA = b.Phase + (float)h.SolarTime * b.Speed + h.RotY * .55f;
+        float depth = MathF.Sin(depthA); // -1 back .. +1 front
+        float r = b.Size * h.ScaleFactor * (1f + .09f * depth);
         bool selected = string.Equals(h.SolarSelected, b.Name,
                                       StringComparison.OrdinalIgnoreCase);
         // atmosphere / halo
@@ -153,44 +172,94 @@ public static class SolarSystemRenderer
             ds.FillCircle(p, r, sph);
         }
         // surface detail clipped to the disc
-        using (ds.CreateLayer(1f, new Windows.Foundation.Rect(p.X - r, p.Y - r, r * 2, r * 2)))
+        using var discClip = CanvasGeometry.CreateEllipse(ds, p, r, r);
+        using (ds.CreateLayer(1f, discClip))
         {
             var rnd = new Random(1000 + i * 77);
             if (b.Name is "Jupiter" or "Saturn" or "Venus" or "Uranus" or "Neptune")
             {
-                for (int band = -4; band <= 4; band++)
+                // many thin turbulent bands (wavy, varied tone = gas texture)
+                for (int band = -14; band <= 14; band++)
                 {
-                    byte a = (byte)(34 + Math.Abs(band) * 7);
-                    var col = band % 2 == 0 ? b.Dark : b.Light;
-                    ds.FillEllipse(p.X, p.Y + band * r * .22f, r * 1.05f, r * .13f,
+                    float by = band * r * .075f;
+                    float wave = MathF.Sin(band * 1.7f + i) * r * .05f;
+                    var col = Mix(b.Light, b.Dark,
+                        .5f + .5f * MathF.Sin(band * 2.3f + i * 2f));
+                    byte a = (byte)(26 + 30 * Math.Abs(MathF.Sin(band * 1.3f)));
+                    ds.FillEllipse(p.X + wave, p.Y + by, r * 1.06f, r * .055f,
                         Color.FromArgb(a, col.R, col.G, col.B));
                 }
+                // swirling storm ovals
+                for (int s2 = 0; s2 < 9; s2++)
+                {
+                    float ang = (float)(rnd.NextDouble() * Math.Tau);
+                    float rad = r * (float)Math.Sqrt(rnd.NextDouble()) * .8f;
+                    var q = p + new Vector2(MathF.Cos(ang) * rad,
+                                            MathF.Sin(ang) * rad * .8f);
+                    var col = s2 % 2 == 0 ? b.Light : b.Dark;
+                    ds.FillEllipse(q, r * (.14f + (float)rnd.NextDouble() * .2f),
+                                   r * .06f,
+                        Color.FromArgb(52, col.R, col.G, col.B));
+                }
                 if (b.Name == "Jupiter")
-                    ds.FillEllipse(p.X + r * .34f, p.Y + r * .34f, r * .30f, r * .18f,
-                                   Color.FromArgb(190, 198, 92, 58));
+                {
+                    ds.FillEllipse(p.X + r * .34f, p.Y + r * .34f, r * .34f, r * .20f,
+                                   Color.FromArgb(120, 226, 140, 96));
+                    ds.FillEllipse(p.X + r * .34f, p.Y + r * .34f, r * .27f, r * .15f,
+                                   Color.FromArgb(205, 198, 84, 48));
+                    ds.FillEllipse(p.X + r * .30f, p.Y + r * .30f, r * .13f, r * .07f,
+                                   Color.FromArgb(170, 240, 170, 120));
+                }
+                if (b.Name == "Neptune")
+                    ds.FillEllipse(p.X - r * .25f, p.Y - r * .2f, r * .3f, r * .16f,
+                                   Color.FromArgb(150, 18, 40, 110));
             }
             else
             {
-                for (int s = 0; s < (b.Name == "Earth" ? 26 : 34); s++)
+                // large tonal patches (maria / continents base)
+                for (int s2 = 0; s2 < 12; s2++)
                 {
                     float ang = (float)(rnd.NextDouble() * Math.Tau);
-                    float rad = r * (float)Math.Sqrt(rnd.NextDouble()) * .88f;
+                    float rad = r * (float)Math.Sqrt(rnd.NextDouble()) * .72f;
                     var q = p + new Vector2(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad);
-                    float sr = r * (0.08f + (float)rnd.NextDouble() * .20f);
-                    var col = b.Name == "Earth" && s % 3 != 0
-                        ? Color.FromArgb(175, 62, 168, 92)
-                        : Color.FromArgb(105, b.Dark.R, b.Dark.G, b.Dark.B);
-                    ds.FillEllipse(q, sr, sr * .62f, col);
+                    var col = b.Name == "Earth"
+                        ? Color.FromArgb(150, 46, 140, 78)
+                        : Color.FromArgb(66, b.Dark.R, b.Dark.G, b.Dark.B);
+                    ds.FillEllipse(q, r * (.22f + (float)rnd.NextDouble() * .3f),
+                                   r * (.15f + (float)rnd.NextDouble() * .2f), col);
+                }
+                // fine grain + craters with rim light
+                for (int s2 = 0; s2 < 90; s2++)
+                {
+                    float ang = (float)(rnd.NextDouble() * Math.Tau);
+                    float rad = r * (float)Math.Sqrt(rnd.NextDouble()) * .9f;
+                    var q = p + new Vector2(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad);
+                    float sr = r * (0.03f + (float)rnd.NextDouble() * .11f);
+                    var col = b.Name == "Earth" && s2 % 3 != 0
+                        ? Color.FromArgb(165, 70, 175, 96)
+                        : Color.FromArgb(96, b.Dark.R, b.Dark.G, b.Dark.B);
+                    ds.FillEllipse(q, sr, sr * .7f, col);
+                    if (b.Name != "Earth" && sr > r * .07f)
+                        ds.DrawEllipse(q - new Vector2(sr * .25f, sr * .25f),
+                                       sr * .8f, sr * .55f,
+                                       Color.FromArgb(90, 255, 244, 226), 1f);
                 }
                 if (b.Name == "Earth")
-                    for (int s = 0; s < 14; s++)
+                {
+                    // polar caps + cloud streaks
+                    ds.FillEllipse(p.X, p.Y - r * .92f, r * .55f, r * .18f,
+                                   Color.FromArgb(190, 240, 250, 255));
+                    ds.FillEllipse(p.X, p.Y + r * .94f, r * .5f, r * .15f,
+                                   Color.FromArgb(170, 240, 250, 255));
+                    for (int s2 = 0; s2 < 22; s2++)
                     {
                         float ang = (float)(rnd.NextDouble() * Math.Tau);
-                        float rad = r * (float)Math.Sqrt(rnd.NextDouble()) * .9f;
+                        float rad = r * (float)Math.Sqrt(rnd.NextDouble()) * .88f;
                         var q = p + new Vector2(MathF.Cos(ang) * rad, MathF.Sin(ang) * rad);
-                        ds.FillEllipse(q, r * .30f, r * .10f,
-                                       Color.FromArgb(120, 255, 255, 255));
+                        ds.FillEllipse(q, r * (.16f + (float)rnd.NextDouble() * .26f),
+                                       r * .055f, Color.FromArgb(105, 255, 255, 255));
                     }
+                }
             }
             // terminator shadow away from sun
             var shadowAt = p - toSun / len * r * .72f;
@@ -199,7 +268,16 @@ public static class SolarSystemRenderer
             sh.Center = shadowAt; sh.RadiusX = r * 1.25f; sh.RadiusY = r * 1.25f;
             ds.FillCircle(p, r, sh);
         }
-        ds.DrawCircle(p, r, Color.FromArgb(150, 190, 240, 255), 1.2f);
+        // specular highlight + atmosphere rim (sharpness/depth)
+        var spec = p + toSun / len * r * .55f - new Vector2(0, r * .18f);
+        using (var sp = new CanvasRadialGradientBrush(ds,
+            Color.FromArgb(120, 255, 255, 255), Color.FromArgb(0, 255, 255, 255)))
+        {
+            sp.Center = spec; sp.RadiusX = r * .5f; sp.RadiusY = r * .5f;
+            ds.FillCircle(spec, r * .5f, sp);
+        }
+        ds.DrawCircle(p, r + 1.5f, Color.FromArgb(70, b.Light.R, b.Light.G, b.Light.B), 2.4f);
+        ds.DrawCircle(p, r, Color.FromArgb(185, 205, 244, 255), 1.1f);
         if (selected)
         {
             float pulse = 1 + .06f * MathF.Sin((float)time * 3f);
@@ -207,9 +285,12 @@ public static class SolarSystemRenderer
                         Color.FromArgb(220, 80, 225, 255), 2f);
             ds.DrawLine(p.X, p.Y - r - 18, p.X, p.Y - r - 42, Cyan, 1.6f);
         }
+        var labelRect = new Windows.Foundation.Rect(p.X - 70, p.Y + r + 8, 140, 22);
         ds.DrawText(b.Name.ToUpperInvariant(),
-                    new Windows.Foundation.Rect(p.X - 70, p.Y + r + 8, 140, 22),
-                    Color.FromArgb(205, 190, 235, 255), _label);
+                    new Windows.Foundation.Rect(labelRect.X + 1, labelRect.Y + 1, 140, 22),
+                    Color.FromArgb(200, 0, 6, 18), _label);
+        ds.DrawText(b.Name.ToUpperInvariant(), labelRect,
+                    Color.FromArgb(232, 205, 242, 255), _label);
     }
 
     static void Sun(CanvasDrawingSession ds, HologramState h, double time)
@@ -226,14 +307,14 @@ public static class SolarSystemRenderer
         }
         // corona flames
         var rnd = new Random(9);
-        for (int i = 0; i < 90; i++)
+        for (int i = 0; i < 170; i++)
         {
-            float a = i / 90f * MathF.Tau + (float)time * .05f;
-            float len = r * (.16f + (float)rnd.NextDouble() * .30f) *
+            float a = i / 170f * MathF.Tau + (float)time * .05f;
+            float len = r * (.07f + (float)rnd.NextDouble() * .20f) *
                         (1 + .18f * MathF.Sin((float)time * 2.4f + i));
             var p1 = c + new Vector2(MathF.Cos(a), MathF.Sin(a)) * r * .96f;
             var p2 = c + new Vector2(MathF.Cos(a + .035f), MathF.Sin(a + .035f)) * (r + len);
-            ds.DrawLine(p1, p2, Color.FromArgb(150, 255, 166, 42), 3.2f);
+            ds.DrawLine(p1, p2, Color.FromArgb(96, 255, 166, 42), 2.2f);
         }
         using (var body = new CanvasRadialGradientBrush(ds, new[]
         {
@@ -249,17 +330,28 @@ public static class SolarSystemRenderer
         }
         // granulation
         rnd = new Random(31);
-        for (int i = 0; i < 260; i++)
+        for (int i = 0; i < 720; i++)
         {
             float a = (float)(rnd.NextDouble() * Math.Tau);
             float rad = r * (float)Math.Sqrt(rnd.NextDouble()) * .94f;
             var q = c + new Vector2(MathF.Cos(a) * rad, MathF.Sin(a) * rad);
             byte alpha = (byte)(18 + rnd.NextDouble() * 46);
-            ds.FillCircle(q, 1.5f + (float)rnd.NextDouble() * 5,
+            ds.FillCircle(q, .8f + (float)rnd.NextDouble() * 2.8f,
                 i % 3 == 0 ? Color.FromArgb(alpha, 255, 240, 170)
                            : Color.FromArgb(alpha, 196, 64, 6));
         }
-        ds.DrawCircle(c, r, Color.FromArgb(220, 255, 190, 80), 2f);
+        rnd = new Random(77);
+        for (int i = 0; i < 10; i++)
+        {
+            float a = (float)(rnd.NextDouble() * Math.Tau);
+            float rad = r * (float)Math.Sqrt(rnd.NextDouble()) * .78f;
+            var q = c + new Vector2(MathF.Cos(a) * rad, MathF.Sin(a) * rad);
+            float sr = 1.2f + (float)rnd.NextDouble() * 3.2f;
+            ds.FillCircle(q, sr * 1.7f, Color.FromArgb(38, 160, 52, 4));
+            ds.FillCircle(q, sr, Color.FromArgb(72, 110, 32, 2));
+        }
+        ds.DrawCircle(c, r - 3, Color.FromArgb(90, 255, 120, 20), 7f);
+        ds.DrawCircle(c, r, Color.FromArgb(235, 255, 206, 96), 1.6f);
     }
 
     public static void Draw(CanvasDrawingSession ds, HologramState h,
@@ -283,8 +375,16 @@ public static class SolarSystemRenderer
             float y = (float)rnd.NextDouble() * 900;
             float tw = .55f + .45f * MathF.Sin((float)time * 2 + i * 1.7f);
             byte a = (byte)((35 + rnd.NextDouble() * 170) * tw * build);
-            ds.FillCircle(x, y, rnd.NextDouble() < .06 ? 2.1f : 1.05f,
-                          Color.FromArgb(a, 205, 238, 255));
+            bool big = rnd.NextDouble() < .06;
+            var scol = i % 5 == 0 ? Color.FromArgb(a, 255, 232, 196)
+                     : i % 3 == 0 ? Color.FromArgb(a, 170, 216, 255)
+                     : Color.FromArgb(a, 220, 242, 255);
+            ds.FillCircle(x, y, big ? 2.0f : 1.0f, scol);
+            if (big)
+            {
+                ds.DrawLine(x - 6, y, x + 6, y, Color.FromArgb((byte)(a / 2), 200, 238, 255), 1f);
+                ds.DrawLine(x, y - 6, x, y + 6, Color.FromArgb((byte)(a / 2), 200, 238, 255), 1f);
+            }
         }
         // nebula wisps
         for (int i = 0; i < 7; i++)
@@ -296,6 +396,13 @@ public static class SolarSystemRenderer
             ds.FillEllipse(nc, 300, 120, neb);
         }
 
+        // vignette for depth
+        using (var vig = new CanvasRadialGradientBrush(ds,
+            Color.FromArgb(0, 0, 0, 8), Color.FromArgb(150, 0, 0, 8)))
+        {
+            vig.Center = new Vector2(960, 500); vig.RadiusX = 1050; vig.RadiusY = 640;
+            ds.FillRectangle(0, 0, 1920, 1080, vig);
+        }
         var centre = Centre(h);
         // orbit rings (tilted ellipses, layered glow)
         var oldT = ds.Transform;
@@ -306,10 +413,25 @@ public static class SolarSystemRenderer
             bool sel = string.Equals(h.SolarSelected, Bodies[i].Name,
                                      StringComparison.OrdinalIgnoreCase);
             GlowEllipse(ds, centre, rx, ry,
-                Color.FromArgb(sel ? (byte)235 : (byte)150, 52, 190, 255),
-                sel ? 2.6f : 1.7f);
+                Color.FromArgb(sel ? (byte)170 : (byte)96, 52, 190, 255),
+                sel ? 2.0f : 1.25f);
+            FrontArc(ds, centre, rx, ry,
+                Color.FromArgb(sel ? (byte)255 : (byte)205, 110, 225, 255),
+                sel ? 2.4f : 1.6f);
             ds.DrawEllipse(centre, rx * 1.012f, ry * 1.03f,
-                           Color.FromArgb(38, 120, 225, 255), 1f);
+                           Color.FromArgb(30, 120, 225, 255), 1f);
+            // moving sparkle nodes on the ring
+            var nrnd = new Random(300 + i);
+            for (int n = 0; n < 7; n++)
+            {
+                float na = (float)(nrnd.NextDouble() * Math.Tau) +
+                           (float)h.SolarTime * Bodies[i].Speed;
+                var np = centre + new Vector2(MathF.Cos(na) * rx,
+                                              MathF.Sin(na) * ry);
+                float tw = .5f + .5f * MathF.Sin((float)time * 3 + n * 2.1f + i);
+                ds.FillCircle(np, 1.6f + tw * 1.8f,
+                    Color.FromArgb((byte)(90 + tw * 150), 190, 242, 255));
+            }
         }
         // asteroid belt between Mars and Jupiter
         rnd = new Random(555);
@@ -321,10 +443,15 @@ public static class SolarSystemRenderer
             float rr = (452 + (float)rnd.NextDouble() * 38) * h.ScaleFactor;
             var q = centre + new Vector2(MathF.Cos(a) * rr,
                                          MathF.Sin(a) * rr * .42f);
-            byte shade = (byte)(120 + rnd.NextDouble() * 110);
-            ds.FillCircle(q, .9f + (float)rnd.NextDouble() * 3.1f,
-                Color.FromArgb((byte)(90 + rnd.NextDouble() * 130),
+            float front = .5f + .5f * MathF.Sin(a);
+            byte shade = (byte)(96 + rnd.NextDouble() * 90 + front * 52);
+            float rockR = (.6f + (float)rnd.NextDouble() * 2.2f) * (.7f + front * .65f);
+            ds.FillCircle(q, rockR,
+                Color.FromArgb((byte)(58 + rnd.NextDouble() * 80 + front * 92),
                                shade, (byte)(shade * .92f), (byte)(shade * .8f)));
+            if (rockR > 2.4f)
+                ds.FillCircle(q - new Vector2(rockR * .3f, rockR * .3f), rockR * .45f,
+                              Color.FromArgb(120, 255, 244, 224));
         }
         ds.Transform = oldT;
 
@@ -414,6 +541,10 @@ public static class SolarSystemRenderer
             sph.RadiusX = 62; sph.RadiusY = 62;
             ds.FillCircle(mini, 34, sph);
         }
+        for (int band = -3; band <= 3; band++)
+            ds.FillEllipse(mini.X, mini.Y + band * 9, 33, 4.5f,
+                Color.FromArgb(46, selBody.Dark.R, selBody.Dark.G, selBody.Dark.B));
+        ds.DrawCircle(mini, 34, Color.FromArgb(180, 205, 244, 255), 1.1f);
         if (selBody.Name == "Saturn")
             ds.DrawEllipse(mini, 58, 15, Color.FromArgb(190, 238, 220, 188), 4);
 

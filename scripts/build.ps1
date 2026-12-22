@@ -1,5 +1,5 @@
-# v5.6.1 audit-bug fixes + installer pipeline (runs on the build laptop).
-# 1) build-laptop.ps1: publish v5.6.1, deploy live with backup, selftest, GUI launch
+# v5.7.0 universal hologram quality engine + installer pipeline (runs on dynamo laptop).
+# 1) build-laptop.ps1: publish v5.7.0, deploy live with backup, selftest, GUI launch
 # 2) stage payload (publish + voice + uninstaller), personal-data scan, zip
 # 3) compile installer stub (Framework csc), append payload zip + footer
 # 4) TEST install into JarvisNewTestInstall only, run its selftest isolated
@@ -10,10 +10,10 @@ $ErrorActionPreference = "Continue"
 $tools = "$env:LOCALAPPDATA\JarvisNewTools"
 $build = "$env:LOCALAPPDATA\JarvisNewBuild"
 $live = "$env:LOCALAPPDATA\JarvisNew"
-$log = "$tools\v561.log"
-"V561 START $(Get-Date -Format o)" | Set-Content $log
+$log = "$tools\v570.log"
+"V570 START $(Get-Date -Format o)" | Set-Content $log
 function Log($m) { $m | Add-Content $log; Write-Output $m }
-function Fail($m) { Log "V561 FAIL: $m"; exit 1 }
+function Fail($m) { Log "V570 FAIL: $m"; exit 1 }
 
 $b = Get-CimInstance Win32_Battery
 Log "battery=$($b.EstimatedChargeRemaining) status=$($b.BatteryStatus) freeGB=$([math]::Round((Get-PSDrive C).Free/1GB,1))"
@@ -78,11 +78,11 @@ $buildLog = Get-Content "$tools\build.log" -Raw
 if ($buildLog -notmatch "BUILD DONE") { Fail "build-laptop did not finish" }
 if ($buildLog -notmatch "SELFTEST PASS") { Fail "live selftest not PASS" }
 if ($buildLog -notmatch "guiAlive=true") { Fail "live GUI not alive" }
-if ($buildLog -notmatch "liveDllVersion=5.6.1.0") { Fail "live DLL not 5.6.1.0" }
+if ($buildLog -notmatch "liveDllVersion=5.7.0.0") { Fail "live DLL not 5.7.0.0" }
 $checks = ([regex]::Matches($buildLog, "(?m)^PASS ")).Count
 $fails = ([regex]::Matches($buildLog, "(?m)^FAIL ")).Count
 Log "liveSelftest PASS=$checks FAIL=$fails"
-Get-Content "$live\selftest.log" | Where-Object { $_ -match "old-structure-v561|audit-v550|brain-v51|brain-v50|training-|v48-|v47-|price-|sysctl-|providers-|brainsetup-|reasoning-|assistant9-|assistant10-|prod-|theme-|window-|chat-|route-|web-|webmodel-|engine-|fuzzy-|top5-|holo-|BRAIN|render-blue|render-orange|BENCH|SELFTEST" } |
+Get-Content "$live\selftest.log" | Where-Object { $_ -match "old-structure-v570|audit-v550|brain-v51|brain-v50|training-|v48-|v47-|price-|sysctl-|providers-|brainsetup-|reasoning-|assistant9-|assistant10-|prod-|theme-|window-|chat-|route-|web-|webmodel-|engine-|fuzzy-|top5-|holo-|BRAIN|render-blue|render-orange|BENCH|SELFTEST" } |
     ForEach-Object { Log "live: $_" }
 
 # ---- 2) stage payload ----
@@ -117,13 +117,13 @@ $refs = @("/reference:System.Windows.Forms.dll","/reference:System.Drawing.dll",
 if ($LASTEXITCODE -ne 0) { Fail "uninstaller compile failed" }
 Log "uninstallerBytes=$((Get-Item "$payload\Uninstall-JarvisNew.exe").Length)"
 @"
-Jarvis New v5.6.1.0
-v5.6.1 old structure restored: normal hologram objects (human/car/rocket/earth/robot etc) are back on the home blue core scene with Agenda/Memory/System/Clock floating cards, top toolbar (Realistic/Front/Back/Left/Right/Top/Bottom/Wireframe/Reset/Info), MODEL INFO card, right glass chat and bottom Ask pill. Solar system ONLY keeps its solar title/list/info/detail/control scene. v5.2-v5.5 quality, camera, materials, solar quality and solor-system fuzzy fix kept.
+Jarvis New v5.7.0.0
+v5.7.0 UNIVERSAL HOLOGRAM QUALITY ENGINE: every hologram (all 61 library objects + GLB models) improved at renderer level in one place - per-pixel Gouraud PBR shading, 2.2x supersampled AA, solid opaque materials, procedural surface detail (panel seams, brushed metal, cloth, wood, rock), bevelled boxes/fins, curved rocket-nose profile, filmic tonemap, bloom postprocess, faded floor reflection, scanline stripes removed. Old structure kept for normal holograms; solar structure only for solar system. v5.6.1 old structure restored: normal hologram objects (human/car/rocket/earth/robot etc) are back on the home blue core scene with Agenda/Memory/System/Clock floating cards, top toolbar (Realistic/Front/Back/Left/Right/Top/Bottom/Wireframe/Reset/Info), MODEL INFO card, right glass chat and bottom Ask pill. Solar system ONLY keeps its solar title/list/info/detail/control scene. v5.2-v5.5 quality, camera, materials, solar quality and solor-system fuzzy fix kept.
 User-scope install to %LOCALAPPDATA%\JarvisNew. No admin needed.
 Unsigned exe: Windows SmartScreen may warn (More info -> Run anyway).
 Upgrade keeps data. Fresh backs data up inside the install folder first.
 First run brain wizard: pick AI provider (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) + paste its key OR local brain auto setup (downloads official Ollama per-user + llama3.2 model with progress, approval first) OR offline only. Settings: provider picker, per-provider encrypted key + model, custom base URL, Test brain, delete key. Vision only on supported provider/model. Settings Brain setup button anytime. F11 / Alt+Enter = full screen / window mode.
-v5.6.1 audit-bug fixes: brain tool suggestion must match your words (mismatch asks Approve, destructive mismatch refused); open_url blocks private/localhost/metadata; SSRF DNS-rebinding pinned connections for website/research/model/update fetches; phone control: facebook post:/phone off etc need PC Approve, settings/permission/code/update are PC-only, PBKDF2 PIN + weak PIN refused + 30-min IP-bound session, plain-http LAN warning; Ollama installer Authenticode signature verified before run (host allowlist redirects); update installer re-hashed before launch; cloud brain secret redaction for history/memory/mail/screen text; streaming quality gate (no tool JSON/URL-only/refusal shown while streaming); wheel scroll 4x fix, speech/wake/question races and stuck Speaking fixed; GLB cycle + negative/out-of-range index guards; hologram cache clip fix. Avatar mode: say 'avatar mode' / 'avatar man' / 'avatar woman' for a 3D man/woman at centre with lip-sync, blink, head/hand animation (Settings toggle, default off = blue core); 'core mode' brings the core back. Say Jarvis + command (wake word), Ctrl+Space show/hide, drop file/PDF/photo, what is on my screen, list objects (61). v5.2 hologram quality: finer geometry on all 61 objects, bevelled bodies, PBR clearcoat/bounce light, contact shadow + reflection, correct 3/4 camera for every object (never top), premium real models for car/human/plane/glasses/watch/camera/chair/sofa/lamp/cup/truck/plant/engine (free catalogs, licence shown, honest procedural fallback). Car/BMW: real detailed model. Human/man/woman: normal shirt+pant person; man without shirt = athletic; soldier = soldier model. Unknown object: Jarvis searches web free model catalogs, downloads, adds to library (Settings Web models).
+v5.7.0 audit-bug fixes: brain tool suggestion must match your words (mismatch asks Approve, destructive mismatch refused); open_url blocks private/localhost/metadata; SSRF DNS-rebinding pinned connections for website/research/model/update fetches; phone control: facebook post:/phone off etc need PC Approve, settings/permission/code/update are PC-only, PBKDF2 PIN + weak PIN refused + 30-min IP-bound session, plain-http LAN warning; Ollama installer Authenticode signature verified before run (host allowlist redirects); update installer re-hashed before launch; cloud brain secret redaction for history/memory/mail/screen text; streaming quality gate (no tool JSON/URL-only/refusal shown while streaming); wheel scroll 4x fix, speech/wake/question races and stuck Speaking fixed; GLB cycle + negative/out-of-range index guards; hologram cache clip fix. Avatar mode: say 'avatar mode' / 'avatar man' / 'avatar woman' for a 3D man/woman at centre with lip-sync, blink, head/hand animation (Settings toggle, default off = blue core); 'core mode' brings the core back. Say Jarvis + command (wake word), Ctrl+Space show/hide, drop file/PDF/photo, what is on my screen, list objects (61). v5.2 hologram quality: finer geometry on all 61 objects, bevelled bodies, PBR clearcoat/bounce light, contact shadow + reflection, correct 3/4 camera for every object (never top), premium real models for car/human/plane/glasses/watch/camera/chair/sofa/lamp/cup/truck/plant/engine (free catalogs, licence shown, honest procedural fallback). Car/BMW: real detailed model. Human/man/woman: normal shirt+pant person; man without shirt = athletic; soldier = soldier model. Unknown object: Jarvis searches web free model catalogs, downloads, adds to library (Settings Web models).
 v5.0 brain upgrade: learning loop good/bad feedback trace eval, 512-dim hybrid vector memory (brain search), planner plan task (plan-execute-check-fix approval), model router cost/latency/energy estimate, brain benchmark daily score, consolidate memory, learn skill from last task (approval), trace viewer. v4.9 training: train hacking (defensive/lab)/trading (paper)/coding/networking/custom topic, lessons, quiz, flashcards, XP/level/streak, daily practice, mistake notebook, teach-back, add training file PDF/txt/md/code local RAG pack, training search, export training dataset JSONL secret-scrubbed, create jarvis-hacking/trading model (Ollama Modelfile, approval).
 v4.7 security+features: secret redaction gate, approval queue, phone lockout/CSRF/8-char PIN + PC approval for mail/permission, safe update (digest/host/size/no-overwrite), SSRF hardening, installer zip-slip/reparse/caps, forget approval, dictation dictionary/history, MCP catalog, monitor agents, local RAG citations, voice-ID filter, memory viewer/graph, router stats. Price any item direct answer, tool JSON never leaks.
 v4.6 system control: open any installed app, list/focus/close windows, type/click/media, file copy/move/rename/delete (recycle, approval), Gmail inbox/read/summarize/send prepare-confirm (+custom SMTP/IMAP Settings), visit/read/summarize website, Facebook/Instagram post prepare-confirm (token+ID in Settings, no password), market price/watchlist/paper trade virtual, real trade prepare-confirm only (broker not connected = no order). Permission Safe/Normal/Full, audit log, emergency stop Ctrl+Shift+Esc / stop all. Shell/admin blocked.
@@ -160,11 +160,11 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.CompressionLevel]::Optimal, $false)
 Log "payloadZipMB=$([math]::Round((Get-Item $payloadZip).Length/1MB,1)) sha256=$((Get-FileHash $payloadZip).Hash)"
 
-$stub = "$build\JarvisNew-Setup-v5.6.1-stub.exe"
+$stub = "$build\JarvisNew-Setup-v5.7.0-stub.exe"
 & $csc /nologo /target:winexe /platform:x64 /optimize+ "/win32icon:$build\src\Jarvis.App\Assets\jarvis.ico" $refs `
     "/out:$stub" "$build\installer\JarvisNewSetup.cs" >> $log 2>&1
 if ($LASTEXITCODE -ne 0) { Fail "installer stub compile failed" }
-$setupExe = "$build\JarvisNew-Setup-v5.6.1.exe"
+$setupExe = "$build\JarvisNew-Setup-v5.7.0.exe"
 $outFs = [System.IO.File]::Create($setupExe)
 try {
     $stubBytes = [System.IO.File]::ReadAllBytes($stub)
@@ -202,7 +202,7 @@ Log "testIconFile exists=$(Test-Path "$testDir\Assets\jarvis.ico")"
 $testReg = $null
 try { $testReg = (Get-ItemProperty "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\JarvisNewTestInstall" -ErrorAction Stop).DisplayVersion } catch { }
 Log "testRegistryVersion=$testReg"
-if ($testReg -ne "5.6.1.0") { Fail "test registry entry wrong" }
+if ($testReg -ne "5.7.0.0") { Fail "test registry entry wrong" }
 $realRegMid = $null
 try { $realRegMid = (Get-ItemProperty "HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\JarvisNew" -ErrorAction Stop).DisplayVersion } catch { $realRegMid = "(none)" }
 Log "realUninstallRegAfterTest=$realRegMid (before=$realRegBefore)"
@@ -267,17 +267,17 @@ if ($testRegAfter -ne "(gone)") { Fail "test registry entry not removed" }
 # ---- 5) Downloads artifacts ----
 Log "STEP5 Downloads artifacts"
 $downloads = "$env:USERPROFILE\Downloads"
-$dlExe = "$downloads\JarvisNew-Setup-v5.6.1.exe"
+$dlExe = "$downloads\JarvisNew-Setup-v5.7.0.exe"
 Copy-Item $setupExe $dlExe -Force
 Log "downloadsExe=$dlExe MB=$([math]::Round((Get-Item $dlExe).Length/1MB,1)) sha256=$((Get-FileHash $dlExe).Hash)"
 if ((Get-FileHash $dlExe).Hash -ne (Get-FileHash $setupExe).Hash) { Fail "downloads exe hash mismatch" }
-if ((Get-Item $dlExe).VersionInfo.FileVersion -ne "5.6.1.0") { Fail "downloads exe version mismatch" }
+if ((Get-Item $dlExe).VersionInfo.FileVersion -ne "5.7.0.0") { Fail "downloads exe version mismatch" }
 $zipStage = "$build\zip-stage"
 if (Test-Path $zipStage) { Remove-Item $zipStage -Recurse -Force }
 New-Item -ItemType Directory -Force $zipStage | Out-Null
-Copy-Item $setupExe "$zipStage\JarvisNew-Setup-v5.6.1.exe"
+Copy-Item $setupExe "$zipStage\JarvisNew-Setup-v5.7.0.exe"
 Copy-Item "$payload\INSTALL.txt" "$zipStage\README-INSTALL.txt"
-$dlZip = "$downloads\JarvisNew-Setup-v5.6.1.zip"
+$dlZip = "$downloads\JarvisNew-Setup-v5.7.0.zip"
 if (Test-Path $dlZip) { Remove-Item $dlZip -Force }
 [System.IO.Compression.ZipFile]::CreateFromDirectory($zipStage, $dlZip,
     [System.IO.Compression.CompressionLevel]::Fastest, $false)
@@ -289,7 +289,7 @@ Log "liveGuiAlive=$($null -ne $proc) title=$(if($proc){$proc.MainWindowTitle}) r
 Log "liveDllVersion=$((Get-Item "$live\JarvisNew.dll").VersionInfo.FileVersion) liveExeVersion=$((Get-Item "$live\JarvisNew.exe").VersionInfo.FileVersion)"
 $b2 = Get-CimInstance Win32_Battery
 Log "batteryEnd=$($b2.EstimatedChargeRemaining) status=$($b2.BatteryStatus) freeGB=$([math]::Round((Get-PSDrive C).Free/1GB,1))"
-Log "protoExists=$(Test-Path "$env:LOCALAPPDATA\JarvisNewPrototype\JarvisNewPrototype.exe") oldBackupExists=$(Test-Path '$env:USERPROFILE\Jarvis-full-backup\RESTORE.txt')"
+Log "protoExists=$(Test-Path "$env:LOCALAPPDATA\JarvisNewPrototype\JarvisNewPrototype.exe") oldBackupExists=$(Test-Path 'C:\Users\devil\Jarvis-full-backup-2026-12-11\RESTORE.txt')"
 try { Log "oldJarvisStatus=$((Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8898/api/status -TimeoutSec 5).StatusCode)" }
 catch { Log "oldJarvisStatus=fail (nothing old touched)" }
 
@@ -302,7 +302,7 @@ foreach ($lnkPath in @("$env:USERPROFILE\Desktop\Jarvis New.lnk",
     $l = $shL.CreateShortcut($lnkPath)
     $l.TargetPath = "$live\JarvisNew.exe"; $l.WorkingDirectory = $live
     $l.IconLocation = "$live\Assets\jarvis.ico,0"
-    $l.Description = "Jarvis New hologram assistant v5.6.1.0"; $l.Save()
+    $l.Description = "Jarvis New hologram assistant v5.7.0.0"; $l.Save()
     Log "liveShortcut $lnkPath icon=$($l.IconLocation)"
 }
 try { Start-Process "$env:SystemRoot\System32\ie4uinit.exe" -ArgumentList "-show" -Wait -WindowStyle Hidden; Log "iconCacheRefresh=ie4uinit -show done" } catch { Log "iconCacheRefresh fail: $_" }
@@ -323,7 +323,7 @@ Unregister-ScheduledTask -TaskName $wtask -Confirm:$false -ErrorAction SilentlyC
 $proc2 = Get-Process JarvisNew -ErrorAction SilentlyContinue | Select-Object -First 1
 Log "windowGuiAlive=$($null -ne $proc2) title=$(if($proc2){$proc2.MainWindowTitle}) responding=$(if($proc2){$proc2.Responding})"
 if ($null -eq $proc2) { Fail "final GUI not alive" }
-if ((Get-Item "$live\JarvisNew.dll").VersionInfo.FileVersion -ne "5.6.1.0") { Fail "final live DLL not 5.6.1.0" }
+if ((Get-Item "$live\JarvisNew.dll").VersionInfo.FileVersion -ne "5.7.0.0") { Fail "final live DLL not 5.7.0.0" }
 Log "liveDllSha256=$((Get-FileHash "$live\JarvisNew.dll").Hash) publishDllSha256=$((Get-FileHash "$publish\JarvisNew.dll").Hash)"
 if ((Get-FileHash "$live\JarvisNew.dll").Hash -ne (Get-FileHash "$publish\JarvisNew.dll").Hash) { Fail "live DLL hash != publish DLL hash" }
 Get-Content "$live\jarvis.log" -Tail 20 -ErrorAction SilentlyContinue |
@@ -351,4 +351,4 @@ try {
 } catch { Log "windowShot fail: $_" }
 $b3 = Get-CimInstance Win32_Battery
 Log "batteryFinal=$($b3.EstimatedChargeRemaining) status=$($b3.BatteryStatus)"
-Log "V561 DONE"
+Log "V570 DONE"

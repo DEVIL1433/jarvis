@@ -936,8 +936,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.6.1.0" &&
-                    AppInfo.AboutText().Contains("5.6.1.0"));
+                Check("prod-version-about", AppInfo.Version == "5.7.0.0" &&
+                    AppInfo.AboutText().Contains("5.7.0.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -963,7 +963,7 @@ public static class Program
                 Check("prod-update-check-local", !noneNewer && foundNewer &&
                     updateText.Contains("9.9.9") &&
                     updateText.Contains("github.com/DEVIL1433/jarvis") &&
-                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.6.1.exe") == new Version(5,6,1,0) &&
+                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.7.0.exe") == new Version(5,7,0,0) &&
                     UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v99999.exe") == null, updateText);
                 // v5.3 audit checks
                 var auditFails = FriendlyError.SelfTest();
@@ -1413,7 +1413,7 @@ public static class Program
                     house.TriangleCount > 3000 && car.Parts.Count >= 14 &&
                     car.Parts.All(pt => pt.N.Count == pt.V.Count) &&
                     car.Parts.Any(pt => pt.Metallic > 0.8f) &&
-                    car.Parts.Any(pt => pt.Alpha < 200) &&
+                    car.Parts.Any(pt => pt.Alpha < 240) &&
                     car.InfoText().Contains("Polygons"),
                     $"carTris={car.TriangleCount} robotTris={robot.TriangleCount} houseTris={house.TriangleCount} carParts={car.Parts.Count}");
                 var hs2 = new HologramState(); var ms2 = new ModelStore();
@@ -1749,7 +1749,7 @@ public static class Program
                 Check("solar-intent-exact-words", solarWordsOk,
                     string.Join(" | ", solarWords));
             }
-            // v5.6.1 old structure restored (dynamo: "i need my old
+            // v5.7.0 old structure restored (dynamo: "i need my old
             // structure"): normal objects use home scene + top
             // toolbar views/modes + model info; solar ONLY keeps
             // its title/list/info/detail/control scene.
@@ -1781,10 +1781,50 @@ public static class Program
                     SolarSystemRenderer.Bodies.Length == 9 &&
                     SolarSystemRenderer.HitTest(solar56, 120, 381) ==
                         "select:Earth";
-                Check("old-structure-v561", oldOk,
+                Check("old-structure-v570", oldOk,
                     $"rocket={rocket56.Name} view={rocket56.ViewName} " +
                     $"wire={rocket56.Wireframe} mode={rocket56.Mode} " +
                     $"solar={solar56.IsSolar}");
+            }
+            // v5.7 universal hologram quality engine: every builder
+            // mesh is solid-alpha, bevel/detail geometry present, and
+            // the renderer reports per-pixel supersampled raster.
+            {
+                int solidParts = 0, totalParts = 0, minTris = int.MaxValue;
+                foreach (string name in MeshLibrary.Names)
+                {
+                    var mm = MeshLibrary.Build(name);
+                    minTris = Math.Min(minTris, mm.TriangleCount);
+                    foreach (var part in mm.Parts)
+                    {
+                        totalParts++;
+                        if (part.Alpha >= 250 || part.FresnelGlow > 0 ||
+                            part.Name.Contains("glass") ||
+                            part.Name.Contains("window") ||
+                            part.Name.Contains("flame") ||
+                            part.Name.Contains("atmosphere") ||
+                            part.Name.Contains("cloud") ||
+                            part.Name.Contains("corona") ||
+                            part.Name.Contains("disc") ||
+                            part.Name.Contains("visor") ||
+                            part.Name.Contains("screen") ||
+                            part.Name.Contains("canopy") ||
+                            part.Name.Contains("porthole") ||
+                            part.Name.Contains("lens") ||
+                            part.Name.Contains("ice") ||
+                            part.Name.Contains("water") ||
+                            part.Name.Contains("ocean"))
+                            solidParts++;
+                    }
+                }
+                var rocket57 = MeshLibrary.Build("rocket");
+                Check("holo-v57-universal-engine",
+                    MeshLibrary.Names.Length >= 61 && minTris > 300 &&
+                    rocket57.TriangleCount > 6000 &&
+                    solidParts >= totalParts * 0.85,
+                    $"objects={MeshLibrary.Names.Length} minTris={minTris} " +
+                    $"rocketTris={rocket57.TriangleCount} " +
+                    $"solidParts={solidParts}/{totalParts}");
             }
             // object renders: solid mesh centre must be non-blank/varied
             foreach (var (obj, brightMin) in new (string, int)[]

@@ -3,6 +3,11 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.7.0] - 2026-12-22
+
+### Changed
+- Universal hologram quality engine: every hologram (all 61 library objects and GLB models) is improved at renderer level in one place, not object by object. Per-pixel Gouraud PBR shading with 2.2x supersampled anti-aliasing on still frames, solid opaque materials, procedural surface detail (panel seams, brushed metal, cloth weave, wood grain, rock speckle) with bump, bevelled boxes/fins/extrusions, curved ogive profiles for cones/rocket noses, height-segmented cylinders, filmic tonemapping, bloom postprocess and a height-faded floor reflection. The scanline stripe overlay that cheapened every object is removed. Normal holograms keep the old structure; the solar structure stays only for the solar system.
+
 ## [5.6.1] - 2026-12-21
 
 ### Fixed

@@ -4,6 +4,7 @@ using System.Text.RegularExpressions;
 using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Brushes;
 using Microsoft.Graphics.Canvas.Geometry;
+using Microsoft.Graphics.Canvas.Effects;
 using Windows.UI;
 
 namespace Jarvis.App;
@@ -605,7 +606,14 @@ public static class HologramRenderer
         public Vector2 A, B, Cc;
         public float Depth;
         public Color Fill;
+        // v5.7 universal quality engine: per-vertex colours are
+        // interpolated per PIXEL in the rasterizer (true Gouraud),
+        // so every mesh - procedural or GLB - gets smooth gradients
+        // instead of one flat averaged colour per triangle.
+        public Color CA, CB, CC;
     }
+    public static int LastRasterSSx10;
+    public static bool LastPerPixel;
     static Face[] _faces = new Face[65536];
     static Face[] _facesTmp = new Face[65536];
     static readonly int[] _radixCounts = new int[256];
@@ -643,12 +651,12 @@ public static class HologramRenderer
         _studioBrush = new CanvasRadialGradientBrush(ds,
             Color.FromArgb(120, 52, 64, 84), Color.FromArgb(0, 10, 14, 24));
         _glowBrush = new CanvasRadialGradientBrush(ds,
-            C(70, 255, 140, 40), C(0, 255, 120, 30));
+            C(38, 255, 140, 40), C(0, 255, 120, 30));
         _shadowBrush = new CanvasRadialGradientBrush(ds, C(150, 0, 0, 0), C(0, 0, 0, 0));
         _beamBrush = new CanvasLinearGradientBrush(ds, new[]
         {
             new CanvasGradientStop { Position = 0f, Color = C(0, 80, 220, 255) },
-            new CanvasGradientStop { Position = 0.5f, Color = C(42, 80, 220, 255) },
+            new CanvasGradientStop { Position = 0.5f, Color = C(20, 80, 220, 255) },
             new CanvasGradientStop { Position = 1f, Color = C(0, 80, 220, 255) },
         });
     }
@@ -769,9 +777,23 @@ public static class HologramRenderer
             }
             else LastCacheHit = true;
             var (destY, srcH) = CacheDrawRect(bob);
-            ds.DrawImage(_modelCache,
-                         new Windows.Foundation.Rect(0, destY, CacheWidth, srcH),
-                         _modelCache.Bounds, 1f);
+            var cacheRect = new Windows.Foundation.Rect(0, destY, CacheWidth, srcH);
+            // v5.7 postprocess bloom: blurred additive copy under the
+            // sharp model, every object, no per-object work.
+            if (quality == "High")
+            {
+                try
+                {
+                    using var bloom = new GaussianBlurEffect
+                    { Source = _modelCache, BlurAmount = 14f,
+                      BorderMode = EffectBorderMode.Soft };
+                    ds.DrawImage(bloom, cacheRect, _modelCache.Bounds,
+                                 realistic ? 0.22f : 0.34f,
+                                 CanvasImageInterpolation.Linear,
+                                 CanvasComposite.Add);
+                } catch { }
+            }
+            ds.DrawImage(_modelCache, cacheRect, _modelCache.Bounds, 1f);
         }
         else
         {
@@ -823,17 +845,12 @@ public static class HologramRenderer
                                  680 * holo.ScaleFactor, 52, _beamBrush);
             }
             ds.DrawLine(cx - 340 * holo.ScaleFactor, beamY,
-                        cx + 340 * holo.ScaleFactor, beamY, C(150, 140, 235, 255), 1.6f);
+                        cx + 340 * holo.ScaleFactor, beamY, C(90, 140, 235, 255), 1.2f);
         }
         if (build < 0.98f && dot != null)
             DrawBuildParticles(ds, holo, cx, cy + bob, scale, quality, dot, time);
-        if (!realistic && quality != "Low" && solidAlpha > 0.3f && !holo.Wireframe && effectsFrame)
-        {
-            float half = 300 * holo.ScaleFactor;
-            float step = bigModel && moving ? 18f : 10f;
-            for (float y = cy - half; y < cy + half; y += step)
-                ds.DrawLine(cx - half * 0.92f, y + bob, cx + half * 0.92f, y + bob, C(5, 140, 230, 255), 1.2f);
-        }
+        // v5.7: scanline net removed - it striped every object and
+        // was a main reason holograms looked cheap in screenshots.
         if (build > 0.5f && !holo.SuppressLabel)
         {
             _labelFmt ??= new Microsoft.Graphics.Canvas.Text.CanvasTextFormat
@@ -891,9 +908,37 @@ public static class HologramRenderer
     // lights, GGX-ish specular, fresnel env, gentle AO, emissive,
     // bilinear texture + texture alpha, fresnel-glow shells, unlit
     // self-lit surfaces (disc/sun/horizon stays true black).
+    // v5.7 procedural material detail: deterministic 3D value noise
+    // in object space gives EVERY untextured part micro-surface
+    // (panel speckle, brushed metal, cloth weave, wood grain, rock)
+    // with zero per-object authoring. Textured GLB parts keep their
+    // real texture and only get a whisper of grain.
+    static float Hash3(int x, int y, int z)
+    {
+        uint h = (uint)(x * 374761393 + y * 668265263 + z * 1274126177);
+        h = (h ^ (h >> 13)) * 1103515245u;
+        return ((h ^ (h >> 16)) & 0xFFFFFF) / 16777215f;
+    }
+    static float Noise3(Vector3 q)
+    {
+        int x0 = (int)MathF.Floor(q.X), y0 = (int)MathF.Floor(q.Y),
+            z0 = (int)MathF.Floor(q.Z);
+        float tx = q.X - x0, ty = q.Y - y0, tz = q.Z - z0;
+        tx = tx * tx * (3 - 2 * tx); ty = ty * ty * (3 - 2 * ty);
+        tz = tz * tz * (3 - 2 * tz);
+        float L(float a, float b, float t) => a + (b - a) * t;
+        return L(L(L(Hash3(x0,y0,z0), Hash3(x0+1,y0,z0), tx),
+                   L(Hash3(x0,y0+1,z0), Hash3(x0+1,y0+1,z0), tx), ty),
+                 L(L(Hash3(x0,y0,z0+1), Hash3(x0+1,y0,z0+1), tx),
+                   L(Hash3(x0,y0+1,z0+1), Hash3(x0+1,y0+1,z0+1), tx), ty), tz);
+    }
+    static float Fbm3(Vector3 q) =>
+        Noise3(q) * 0.55f + Noise3(q * 2.13f + new Vector3(7.3f)) * 0.30f
+        + Noise3(q * 4.41f + new Vector3(13.7f)) * 0.15f;
+
     static (float r, float g, float b, float a) ShadeVertex(MeshPart part,
         Color baseCol, Vector3 normal, Vector2 uv, float worldY,
-        bool realistic)
+        bool realistic, Vector3 objPos = default)
     {
         float ar = baseCol.R, ag = baseCol.G, ab = baseCol.B, texA = 1f;
         if (part.BaseTexture != null)
@@ -931,15 +976,64 @@ public static class HologramRenderer
             normal = Vector3.Normalize(normal + new Vector3(
                 (nm.r - 0.5f) * 0.55f, (nm.g - 0.5f) * 0.55f, 0));
         }
+        // --- v5.7 universal detail (all objects, one place) ---
+        float detail = 1f;
+        {
+            string mn = (part.Name + " " + part.MaterialName).ToLowerInvariant();
+            bool textured = part.BaseTexture != null;
+            float micro = Fbm3(objPos * 14f);
+            float fine = Noise3(objPos * 46f);
+            if (!textured)
+            {
+                if (mn.Contains("wood") || mn.Contains("trunk") || mn.Contains("door"))
+                    detail = 0.90f + 0.20f * Fbm3(new Vector3(
+                        objPos.X * 3f, objPos.Y * 22f, objPos.Z * 3f));
+                else if (mn.Contains("cloth") || mn.Contains("shirt") ||
+                         mn.Contains("fabric") || mn.Contains("sofa") ||
+                         mn.Contains("cushion") || mn.Contains("trousers"))
+                    detail = 0.94f + 0.10f * Noise3(objPos * 60f);
+                else if (metallic > 0.55f)
+                    detail = 0.96f + 0.07f * Noise3(new Vector3(
+                        objPos.X * 90f, objPos.Y * 6f, objPos.Z * 90f));
+                else if (mn.Contains("rock") || mn.Contains("stone") ||
+                         mn.Contains("leaf") || mn.Contains("grass") ||
+                         mn.Contains("brick") || mn.Contains("concrete"))
+                    detail = 0.92f + 0.16f * micro;
+                else
+                    detail = 0.975f + 0.045f * micro + 0.015f * fine;
+                // panel seams on painted/metal shells: thin darker
+                // lines in object space, like real manufactured parts
+                if (roughness < 0.42f && part.FresnelGlow == 0)
+                {
+                    float seam = MathF.Min(
+                        Math.Abs(objPos.Y * 3.1f - MathF.Round(objPos.Y * 3.1f)),
+                        Math.Abs(objPos.X * 2.3f - MathF.Round(objPos.X * 2.3f)));
+                    detail *= 0.92f + 0.08f * Math.Clamp(seam * 14f, 0, 1);
+                }
+                // procedural bump: perturb normal by noise gradient
+                if (roughness > 0.35f)
+                {
+                    float e = 0.045f;
+                    var grad = new Vector3(
+                        Fbm3((objPos + new Vector3(e,0,0)) * 16f) - micro,
+                        Fbm3((objPos + new Vector3(0,e,0)) * 16f) - micro,
+                        Fbm3((objPos + new Vector3(0,0,e)) * 16f) - micro);
+                    var bumped = normal - grad * 0.45f;
+                    if (bumped.LengthSquared() > 1e-9f)
+                        normal = Vector3.Normalize(bumped);
+                }
+            }
+            else detail = 0.985f + 0.03f * fine;
+        }
         var light = Vector3.Normalize(new Vector3(-0.45f, 0.8f, 0.65f));
         var fill = Vector3.Normalize(new Vector3(0.65f, 0.15f, 0.55f));
         var rim = Vector3.Normalize(new Vector3(0.25f, 0.45f, -0.85f));
         // wrap diffuse: light wraps softly around curved forms
-        float wrap = 0.38f;
+        float wrap = 0.14f; // v5.7 contrast, not flat
         float ndl = Math.Clamp((Vector3.Dot(normal, light) + wrap) /
                                (1 + wrap), 0, 1);
         ndl = ndl * ndl * (3 - 2 * ndl);
-        float ndf = Math.Max(0, Vector3.Dot(normal, fill)) * 0.32f;
+        float ndf = Math.Max(0, Vector3.Dot(normal, fill)) * 0.18f;
         float fresnel = MathF.Pow(1 - Math.Abs(normal.Z), 2.6f);
         float rimLight = MathF.Pow(Math.Max(0, Vector3.Dot(normal, rim)), 2f)
                          * fresnel * 0.85f;
@@ -959,21 +1053,21 @@ public static class HologramRenderer
         float env = 0.5f + 0.5f * normal.Y;
         // horizon band in the env reflection (studio softbox edge)
         env += 0.16f * MathF.Exp(-normal.Y * normal.Y * 9f);
-        float envK = (0.12f + metallic * 0.88f) * (1 - roughness * 0.42f);
+        float envK = (0.06f + metallic * 0.72f) * (1 - roughness * 0.42f);
         float envR = (40 + 125 * env) * envK;
         float envG = (58 + 145 * env) * envK;
         float envB = (88 + 170 * env) * envK;
         // hemisphere ambient: sky above, ground bounce below
-        float hemi = 0.30f + 0.14f * (normal.Y * 0.5f + 0.5f);
+        float hemi = 0.15f + 0.09f * (normal.Y * 0.5f + 0.5f);
         float ao = 0.80f + 0.20f * Math.Clamp(normal.Y * 0.5f + 0.5f, 0, 1);
         ao *= 0.92f + 0.08f * Math.Clamp(worldY + 0.8f, 0, 1.6f) / 1.6f;
-        float diffuse = (hemi + 0.92f * ndl + ndf + ndb) *
+        float diffuse = (hemi + 0.98f * ndl + ndf + ndb) *
                         (1 - metallic * 0.70f) * ao;
-        float r = ar * diffuse + envR * fresnel + spec * 255 +
-                  rimLight * 150;
-        float g = ag * diffuse + envG * fresnel + spec * 248 +
-                  rimLight * 190;
-        float b = ab * diffuse + envB * fresnel + spec * 238 +
+        float r = ar * diffuse * detail + envR * fresnel + spec * 255 +
+                  rimLight * 170;
+        float g = ag * diffuse * detail + envG * fresnel + spec * 248 +
+                  rimLight * 205;
+        float b = ab * diffuse * detail + envB * fresnel + spec * 238 +
                   rimLight * 255;
         if (part.EmissiveStrength > 0)
         {
@@ -1001,11 +1095,20 @@ public static class HologramRenderer
             b = b * 0.93f + acc.B * 0.07f * (0.4f + ndl) +
                 fresnel * acc.B * 0.34f;
         }
-        // gentle highlight rolloff instead of hard clipping
-        static float Roll(float v) => v <= 235 ? v
-            : 235 + (v - 235) * 20f / (20f + (v - 235));
-        return (Roll(Math.Clamp(r, 0, 420)), Roll(Math.Clamp(g, 0, 420)),
-                Roll(Math.Clamp(b, 0, 420)), texA);
+        // v5.7 filmic tonemap (ACES approx) + saturation: rich
+        // colour, highlights roll off, whites stay white not grey.
+        float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        float sat = realistic ? 1.22f : 1.30f;
+        r = lum + (r - lum) * sat; g = lum + (g - lum) * sat;
+        b = lum + (b - lum) * sat;
+        static float Roll(float v)
+        {
+            float x = Math.Clamp(v, 0, 520) / 255f * 0.86f;
+            float y = x * (2.51f * x + 0.03f) /
+                      (x * (2.43f * x + 0.59f) + 0.14f);
+            return Math.Clamp(y, 0, 1) * 255f;
+        }
+        return (Roll(r), Roll(g), Roll(b), texA);
     }
 
     static void EnsureFaceCapacity(int n)
@@ -1040,28 +1143,50 @@ public static class HologramRenderer
         // 2 passes: result back in _faces
     }
 
-    // v3.2 software rasterizer for moving big meshes: Win2D run-merge
-    // produced ~9k FillGeometry calls for 11k faces (92ms/frame).
-    // Parallel scanline fill in painter order, supersampled for AA,
-    // one DrawImage. Still/small meshes keep the exact Win2D path.
+    // v5.7 UNIVERSAL QUALITY ENGINE rasterizer: EVERY mesh draw
+    // (still, moving, reflection; procedural or GLB) goes through
+    // this per-pixel Gouraud rasterizer. Vertex colours (PBR +
+    // texture + procedural detail) interpolate across each pixel,
+    // supersampled for AA, painter order kept. This replaces the
+    // old flat averaged-colour FillGeometry runs that made every
+    // hologram look faceted/washed in screenshots.
     static CanvasRenderTarget? _rasterBmp;
     static byte[]? _rasterBuf;
-    const float RasterX = 320f, RasterY = 90f, RasterW = 1280f, RasterH = 720f;
-    const float RasterSS = 1.6f; // v5.2 AA
+    static int _rasterW, _rasterH;
 
-    static bool RasterizeFaces(CanvasDrawingSession ds, int count)
+    static bool RasterizeFaces(CanvasDrawingSession ds, int count,
+                               float ss)
     {
-        int w = (int)(RasterW * RasterSS), h = (int)(RasterH * RasterSS);
-        if (_rasterBmp == null || _rasterBuf == null || _rasterBuf.Length != w * h * 4)
+        // dynamic bounds (object + reflection + cache-pad safe)
+        float minX = float.MaxValue, minY = float.MaxValue,
+              maxX = float.MinValue, maxY = float.MinValue;
+        for (int i = 0; i < count; i++)
+        {
+            var f = _faces[i];
+            minX = Math.Min(minX, Math.Min(f.A.X, Math.Min(f.B.X, f.Cc.X)));
+            maxX = Math.Max(maxX, Math.Max(f.A.X, Math.Max(f.B.X, f.Cc.X)));
+            minY = Math.Min(minY, Math.Min(f.A.Y, Math.Min(f.B.Y, f.Cc.Y)));
+            maxY = Math.Max(maxY, Math.Max(f.A.Y, Math.Max(f.B.Y, f.Cc.Y)));
+        }
+        if (count == 0 || maxX <= minX || maxY <= minY) return true;
+        float ox = MathF.Floor(minX - 3), oy = MathF.Floor(minY - 3);
+        float rw = MathF.Ceiling(maxX + 3) - ox,
+              rh = MathF.Ceiling(maxY + 3) - oy;
+        int w = Math.Max(2, (int)MathF.Ceiling(rw * ss)),
+            h = Math.Max(2, (int)MathF.Ceiling(rh * ss));
+        if (_rasterBmp == null || _rasterW != w || _rasterH != h ||
+            _rasterBmp.Device != ds.Device)
         {
             _rasterBmp?.Dispose();
             _rasterBmp = new CanvasRenderTarget(ds, w, h, 96,
                 Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized,
                 CanvasAlphaMode.Premultiplied);
             _rasterBuf = new byte[w * h * 4];
+            _rasterW = w; _rasterH = h;
         }
-        var buf = _rasterBuf;
+        var buf = _rasterBuf!;
         Array.Clear(buf);
+        LastRasterSSx10 = (int)(ss * 10); LastPerPixel = true;
         int bands = Math.Max(4, Environment.ProcessorCount * 2);
         Parallel.For(0, bands, band =>
         {
@@ -1069,60 +1194,76 @@ public static class HologramRenderer
             for (int i = 0; i < count; i++)
             {
                 var f = _faces[i];
-                float ax = (f.A.X - RasterX) * RasterSS, ay = (f.A.Y - RasterY) * RasterSS;
-                float bx = (f.B.X - RasterX) * RasterSS, by = (f.B.Y - RasterY) * RasterSS;
-                float cx2 = (f.Cc.X - RasterX) * RasterSS, cy2 = (f.Cc.Y - RasterY) * RasterSS;
-                // sort by y
-                if (ay > by) { (ax, bx) = (bx, ax); (ay, by) = (by, ay); }
-                if (ay > cy2) { (ax, cx2) = (cx2, ax); (ay, cy2) = (cy2, ay); }
-                if (by > cy2) { (bx, cx2) = (cx2, bx); (by, cy2) = (cy2, by); }
-                int rowStart = Math.Max(y0, (int)MathF.Ceiling(ay - 0.5f));
-                int rowEnd = Math.Min(y1 - 1, (int)MathF.Floor(cy2 - 0.5f));
+                float ax = (f.A.X - ox) * ss, ay = (f.A.Y - oy) * ss;
+                float bx = (f.B.X - ox) * ss, by = (f.B.Y - oy) * ss;
+                float cx2 = (f.Cc.X - ox) * ss, cy2 = (f.Cc.Y - oy) * ss;
+                float denom = (by - cy2) * (ax - cx2) +
+                              (cx2 - bx) * (ay - cy2);
+                if (Math.Abs(denom) < 1e-7f) continue;
+                float invDen = 1f / denom;
+                int rowStart = Math.Max(y0,
+                    (int)MathF.Ceiling(Math.Min(ay, Math.Min(by, cy2)) - 0.5f));
+                int rowEnd = Math.Min(y1 - 1,
+                    (int)MathF.Floor(Math.Max(ay, Math.Max(by, cy2)) - 0.5f));
                 if (rowEnd < rowStart) continue;
-                byte sa = f.Fill.A;
-                if (sa == 0) continue;
-                float inv = 1f - sa / 255f;
-                byte sr = (byte)(f.Fill.R * sa / 255), sg = (byte)(f.Fill.G * sa / 255),
-                     sb = (byte)(f.Fill.B * sa / 255);
+                int xs0 = Math.Max(0,
+                    (int)MathF.Ceiling(Math.Min(ax, Math.Min(bx, cx2)) - 0.5f));
+                int xe0 = Math.Min(w - 1,
+                    (int)MathF.Floor(Math.Max(ax, Math.Max(bx, cx2)) - 0.5f));
+                // premultiplied vertex colours
+                float aA = f.CA.A, aB = f.CB.A, aC = f.CC.A;
+                float rA = f.CA.R * aA / 255f, gA = f.CA.G * aA / 255f,
+                      bA = f.CA.B * aA / 255f;
+                float rB = f.CB.R * aB / 255f, gB = f.CB.G * aB / 255f,
+                      bB = f.CB.B * aB / 255f;
+                float rC = f.CC.R * aC / 255f, gC = f.CC.G * aC / 255f,
+                      bC = f.CC.B * aC / 255f;
                 for (int y = rowStart; y <= rowEnd; y++)
                 {
                     float py = y + 0.5f;
-                    // edge intersections at py
                     float xMin = float.MaxValue, xMax = float.MinValue;
                     void Edge(float x1, float y1e, float x2, float y2e)
                     {
-                        if (py < Math.Min(y1e, y2e) || py > Math.Max(y1e, y2e)) return;
-                        float t = Math.Abs(y2e - y1e) < 1e-6f ? 0 : (py - y1e) / (y2e - y1e);
+                        if (py < Math.Min(y1e, y2e) ||
+                            py > Math.Max(y1e, y2e)) return;
+                        float t = Math.Abs(y2e - y1e) < 1e-6f ? 0
+                            : (py - y1e) / (y2e - y1e);
                         float x = x1 + (x2 - x1) * t;
                         if (x < xMin) xMin = x;
                         if (x > xMax) xMax = x;
                     }
-                    Edge(ax, ay, bx, by); Edge(bx, by, cx2, cy2); Edge(cx2, cy2, ax, ay);
+                    Edge(ax, ay, bx, by); Edge(bx, by, cx2, cy2);
+                    Edge(cx2, cy2, ax, ay);
                     if (xMax < xMin) continue;
-                    int xs = Math.Max(0, (int)MathF.Ceiling(xMin - 0.5f));
-                    int xe = Math.Min(w - 1, (int)MathF.Floor(xMax - 0.5f));
+                    int xs = Math.Max(xs0, (int)MathF.Ceiling(xMin - 0.5f));
+                    int xe = Math.Min(xe0, (int)MathF.Floor(xMax - 0.5f));
                     int o = (y * w + xs) * 4;
-                    if (sa >= 250)
+                    for (int x = xs; x <= xe; x++, o += 4)
                     {
-                        for (int x = xs; x <= xe; x++, o += 4)
-                        { buf[o] = sb; buf[o + 1] = sg; buf[o + 2] = sr; buf[o + 3] = sa; }
-                    }
-                    else
-                    {
-                        for (int x = xs; x <= xe; x++, o += 4)
-                        {
-                            buf[o] = (byte)(sb + buf[o] * inv);
-                            buf[o + 1] = (byte)(sg + buf[o + 1] * inv);
-                            buf[o + 2] = (byte)(sr + buf[o + 2] * inv);
-                            buf[o + 3] = (byte)(sa + buf[o + 3] * inv);
-                        }
+                        float px = x + 0.5f;
+                        float wA = ((by - cy2) * (px - cx2) +
+                                    (cx2 - bx) * (py - cy2)) * invDen;
+                        float wB = ((cy2 - ay) * (px - cx2) +
+                                    (ax - cx2) * (py - cy2)) * invDen;
+                        float wC = 1f - wA - wB;
+                        float sa = aA * wA + aB * wB + aC * wC;
+                        if (sa < 0.5f) continue;
+                        float inv = 1f - sa / 255f;
+                        buf[o]     = (byte)Math.Clamp(
+                            bA * wA + bB * wB + bC * wC + buf[o] * inv, 0, 255);
+                        buf[o + 1] = (byte)Math.Clamp(
+                            gA * wA + gB * wB + gC * wC + buf[o + 1] * inv, 0, 255);
+                        buf[o + 2] = (byte)Math.Clamp(
+                            rA * wA + rB * wB + rC * wC + buf[o + 2] * inv, 0, 255);
+                        buf[o + 3] = (byte)Math.Clamp(
+                            sa + buf[o + 3] * inv, 0, 255);
                     }
                 }
             }
         });
         _rasterBmp.SetPixelBytes(buf);
         ds.DrawImage(_rasterBmp,
-            new Windows.Foundation.Rect(RasterX, RasterY, RasterW, RasterH),
+            new Windows.Foundation.Rect(ox, oy, rw, rh),
             _rasterBmp.Bounds, 1f, CanvasImageInterpolation.Linear);
         LastRuns = 1;
         return true;
@@ -1141,11 +1282,13 @@ public static class HologramRenderer
         // each triangle (Gouraud), not flat per-face colour. Still
         // frame is static-cached, so it can afford 16x on small meshes
         // and 4x up to ~26k tris (human/earth); moving keeps LOD speed.
+        // v5.7 per-pixel interpolation carries the gradient, so
+        // subdivision now mainly feeds texture/detail sampling.
         int subLevel = reflection || holo.Wireframe ? 0
-            : moving ? (quality == "High" && totalTris <= 5000 ? 1 : 0)
-            : quality == "High" ? (totalTris <= 7000 ? 2
-                                   : totalTris <= 45000 ? 1 : 0)
-            : quality == "Medium" && totalTris <= 9000 ? 1 : 0;
+            : moving ? (quality == "High" && totalTris <= 12000 ? 1 : 0)
+            : quality == "High" ? (totalTris <= 14000 ? 2
+                                   : totalTris <= 60000 ? 1 : 0)
+            : quality == "Medium" && totalTris <= 16000 ? 1 : 0;
         int subMul = 1 << (2 * subLevel);
         EnsureFaceCapacity(totalTris * subMul);
         float cullArea2 = reflection ? 5f : moving ? 1.6f : 0.16f;
@@ -1195,11 +1338,11 @@ public static class HologramRenderer
                     (byte)(baseCol.B + (tint.B - baseCol.B) * k));
             }
             float alphaF = Math.Clamp(part.Alpha * alphaMul *
-                (realistic ? 1f : 0.94f), 0, 255);
+                (realistic ? 1f : 0.99f), 0, 255);
             for (int i = 0; i < vc; i++)
             {
                 var uv = i < part.UV.Count ? part.UV[i] : Vector2.Zero;
-                vcol[i] = ShadeVertex(part, baseCol, norms[i], uv, verts[i].Y, realistic);
+                vcol[i] = ShadeVertex(part, baseCol, norms[i], uv, verts[i].Y, realistic, part.V[i]);
                 float persp = 1f / (1f - verts[i].Z * 0.13f);
                 vpos[i] = new Vector2(cx + verts[i].X * scale * persp,
                                       cy - verts[i].Y * scale * persp * yFlip);
@@ -1208,37 +1351,49 @@ public static class HologramRenderer
                             part.FresnelGlow > 0 || part.Unlit;
             // corner carries everything needed to re-shade midpoints
             (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
-             (float r, float g, float b, float a) col) Corner(int vi) =>
+             (float r, float g, float b, float a) col, Vector3 obj)
+            Corner(int vi) =>
                 (vpos[vi], verts[vi].Z, norms[vi],
                  vi < part.UV.Count ? part.UV[vi] : Vector2.Zero,
-                 verts[vi].Y, vcol[vi]);
+                 verts[vi].Y, vcol[vi], part.V[vi]);
             (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
-             (float r, float g, float b, float a) col) Mid(
+             (float r, float g, float b, float a) col, Vector3 obj) Mid(
                 (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
-                 (float r, float g, float b, float a) col) x,
+                 (float r, float g, float b, float a) col, Vector3 obj) x,
                 (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
-                 (float r, float g, float b, float a) col) y2)
+                 (float r, float g, float b, float a) col, Vector3 obj) y2)
             {
                 var n = x.n + y2.n;
                 n = n.LengthSquared() > 1e-12f
                     ? Vector3.Normalize(n) : x.n;
                 var uv = (x.uv + y2.uv) / 2;
                 float wy = (x.y + y2.y) / 2;
+                var obj = (x.obj + y2.obj) / 2;
                 return ((x.p + y2.p) / 2, (x.depth + y2.depth) / 2, n, uv,
-                        wy, ShadeVertex(part, baseCol, n, uv, wy, realistic));
+                        wy, ShadeVertex(part, baseCol, n, uv, wy, realistic,
+                                        obj), obj);
             }
             void Emit(
                 (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
-                 (float r, float g, float b, float a) col) x,
+                 (float r, float g, float b, float a) col, Vector3 obj) x,
                 (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
-                 (float r, float g, float b, float a) col) y2,
+                 (float r, float g, float b, float a) col, Vector3 obj) y2,
                 (Vector2 p, float depth, Vector3 n, Vector2 uv, float y,
-                 (float r, float g, float b, float a) col) z,
+                 (float r, float g, float b, float a) col, Vector3 obj) z,
                 int level)
             {
                 if (level == 0)
                 {
                     float aAvg = (x.col.a + y2.col.a + z.col.a) / 3;
+                    Color VC((float r, float g, float b, float a) c,
+                             float wy) => Color.FromArgb(
+                        (byte)Math.Clamp(alphaF * c.a *
+                            (reflection
+                                ? Math.Clamp(0.35f + wy * 0.45f, 0.12f, 1f)
+                                : 1f), 0, 255),
+                        (byte)Math.Clamp(c.r, 0, 255),
+                        (byte)Math.Clamp(c.g, 0, 255),
+                        (byte)Math.Clamp(c.b, 0, 255));
                     _faces[outIdx++] = new Face
                     {
                         A = x.p, B = y2.p, Cc = z.p,
@@ -1248,6 +1403,8 @@ public static class HologramRenderer
                             (byte)((x.col.r + y2.col.r + z.col.r) / 3),
                             (byte)((x.col.g + y2.col.g + z.col.g) / 3),
                             (byte)((x.col.b + y2.col.b + z.col.b) / 3)),
+                        CA = VC(x.col, x.y), CB = VC(y2.col, y2.y),
+                        CC = VC(z.col, z.y),
                     };
                     return;
                 }
@@ -1304,51 +1461,13 @@ public static class HologramRenderer
             LastRuns = count;
             return;
         }
-        // v3.2: moving big mesh -> software rasterizer (1 DrawImage)
-        if (moving && !reflection && count > 3500)
-        {
-            RasterizeFaces(ds, count);
-            return;
-        }
-        // Run-merge consecutive similar-colour faces (painter order kept).
-        int tol = moving ? 20 : 5; // still: keep texture gradients (v5.2)
-        int runs = 0, i0 = 0;
-        while (i0 < count)
-        {
-            var first = _faces[i0].Fill;
-            using var path = new CanvasPathBuilder(ds);
-            int run = 0;
-            while (i0 + run < count && run < 6000)
-            {
-                var f = _faces[i0 + run];
-                if (run > 0 && (Math.Abs(f.Fill.R - first.R) > tol ||
-                                Math.Abs(f.Fill.G - first.G) > tol ||
-                                Math.Abs(f.Fill.B - first.B) > tol ||
-                                Math.Abs(f.Fill.A - first.A) > 14)) break;
-                path.BeginFigure(f.A); path.AddLine(f.B); path.AddLine(f.Cc);
-                path.EndFigure(CanvasFigureLoop.Closed);
-                run++;
-            }
-            using var geo = CanvasGeometry.CreatePath(path);
-            ds.FillGeometry(geo, first);
-            i0 += run; runs++;
-        }
-        LastRuns = runs;
-        // Edge overlay is OFF by default (it drew a visible wireframe
-        // net over the human/earth). Only a whisper of edge definition
-        // on small hologram-mode meshes; realistic/textured = none.
-        // Explicit 'wireframe' command still shows the full net above.
-        if (!reflection && !realistic && !moving && count < 2200 &&
-            mesh.Parts.All(pt => pt.BaseTexture == null))
-        {
-            var overlay = JarvisTheme.Blue
-                ? Color.FromArgb(13, 90, 220, 255)
-                : Color.FromArgb(13, 255, 190, 110);
-            for (int i = 0; i < count; i++)
-            {
-                var f = _faces[i];
-                ds.DrawLine(f.A, f.B, overlay, 0.4f);
-            }
-        }
+        // v5.7: ALL mesh draws per-pixel rasterized + supersampled.
+        // Still High gets 2.2x SS (static-cached once), moving 1.6x,
+        // reflection 1.4x, Low 1.25x - quality everywhere, speed kept.
+        float ss = reflection ? 1.4f
+            : quality == "Low" ? 1.25f
+            : moving ? 1.6f
+            : quality == "High" ? 2.2f : 1.7f;
+        RasterizeFaces(ds, count, ss);
     }
 }

@@ -5,9 +5,9 @@
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>Jarvis.App</RootNamespace>
     <AssemblyName>JarvisNew</AssemblyName>
-    <Version>5.6.1</Version>
-    <AssemblyVersion>5.6.1.0</AssemblyVersion>
-    <FileVersion>5.6.1.0</FileVersion>
+    <Version>5.7.0</Version>
+    <AssemblyVersion>5.7.0.0</AssemblyVersion>
+    <FileVersion>5.7.0.0</FileVersion>
     <Platforms>x64</Platforms>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>

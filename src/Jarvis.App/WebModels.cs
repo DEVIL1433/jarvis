@@ -130,6 +130,13 @@ public static class WebModels
                 "Per-model licence, see Khronos model README"),
         Khronos("2CylinderEngine", "engine motor cylinder piston",
                 "Per-model licence, see Khronos model README"),
+        // v5.7 validated NASA Saturn V (927 KB, 34.8k tris, no
+        // Draco, no external refs, embedded textures). NASA 3D
+        // Resources are free/without copyright; no endorsement.
+        new("SaturnV", "saturn rocket nasa spacecraft launch vehicle",
+            "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Models/Saturn%20V/Saturn%20V.glb",
+            "NASA 3D Resources (GitHub)",
+            "NASA 3D Resources - free and without copyright (NASA usage guidelines apply)"),
     };
 
     // Common objects with a known-good detailed GLB in the catalog:
@@ -182,6 +189,8 @@ public static class WebModels
         ["flower"] = ("vase flowers", "flowers in a vase"),
         ["flowers"] = ("vase flowers", "flowers in a vase"),
         ["engine"] = ("engine", "engine"),
+        ["rocket"] = ("saturn rocket", "rocket (NASA Saturn V)"),
+        ["spacecraft"] = ("saturn rocket", "spacecraft (NASA Saturn V)"),
         ["motor"] = ("engine", "engine"),
     };
 

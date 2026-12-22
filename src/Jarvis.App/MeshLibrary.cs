@@ -48,7 +48,7 @@ public sealed class MeshPart
 {
     public string Name = "";
     public Color Base;
-    public byte Alpha = 235;
+    public byte Alpha = 255; // v5.7 solid, not washed
     public bool DoubleSided;
     // v3.0 PBR material (glTF metallic/roughness + emissive + textures)
     public float Metallic, Roughness = 0.55f;
@@ -332,7 +332,7 @@ public sealed class Mesh
 public sealed class PartBuilder
 {
     public readonly MeshPart Part;
-    public PartBuilder(string name, Color color, byte alpha = 235, bool doubleSided = false)
+    public PartBuilder(string name, Color color, byte alpha = 255, bool doubleSided = false)
     {
         Part = new MeshPart { Name = name, Base = color, Alpha = alpha, DoubleSided = doubleSided };
         // Material inference by part name (PBR metallic/roughness).
@@ -343,7 +343,7 @@ public sealed class PartBuilder
         (Part.Metallic, Part.Roughness) =
             Has("screen", "display", "monitor")
                 ? (0.10f, 0.12f)
-            : Has("glass", "window", "visor", "cabin", "lens", "crystal", "ice")
+            : Has("glass", "window", "visor", "cabin", "lens", "crystal", "ice", "canopy", "porthole", "windshield")
                 ? (0.05f, 0.05f)
             : Has("chrome", "hub", "rim", "spoke", "blade", "silver", "metal",
                   "grille", "exhaust", "mirror", "steel", "iron", "aluminium")
@@ -360,8 +360,9 @@ public sealed class PartBuilder
                   "snow", "cloud", "marble", "ceramic", "porcelain")
                 ? (0.0f, 0.72f)
             : Has("body", "paint", "roof", "tank", "fender", "spoiler", "door",
-                  "hull", "fuselage", "plastic", "shell")
-                ? (0.25f, 0.20f)
+                  "hull", "fuselage", "plastic", "shell", "nose", "fin",
+                  "wing", "band", "stripe", "cab", "bonnet", "trunk lid")
+                ? (0.18f, 0.16f) // clearcoat paint (v5.7)
             : Has("tire", "tyre", "wheel", "rubber", "grip", "seat", "shoe",
                   "boot", "strap", "leather")
                 ? (0.0f, 0.94f)
@@ -374,8 +375,8 @@ public sealed class PartBuilder
         { Part.Emissive = color; Part.EmissiveStrength = 0.9f; Part.Roughness = 0.25f; }
         if (Has("sun", "accretion", "galaxy", "nebula", "starfield", "disc glow"))
         { Part.Unlit = true; Part.Emissive = color; Part.EmissiveStrength = 0.55f; }
-        if (Has("glass", "window", "visor", "cabin", "lens"))
-            Part.Alpha = Math.Min(alpha, (byte)165);
+        if (Has("glass", "window", "visor", "cabin", "lens", "canopy", "porthole", "windshield"))
+            Part.Alpha = Math.Min(alpha, (byte)218); // v5.7 glass reads blue, not white
         // v5.2 screens glow gently so phone/laptop/robot faces read
         if (Has("screen", "display", "monitor"))
         { Part.Emissive = color; Part.EmissiveStrength = 0.38f; }
@@ -404,7 +405,20 @@ public sealed class PartBuilder
 
     static Vector3 Xf(Vector3 v, Matrix4x4 m) => Vector3.Transform(v, m);
 
+    // v5.7 universal bevel: EVERY box in every object gets rounded
+    // edges (light catches the bevel = manufactured, not CG-sharp).
+    // Thin panels keep a small radius; tiny trim stays sharp-cheap.
     public PartBuilder Box(Vector3 center, Vector3 size, float rotX = 0, float rotY = 0, float rotZ = 0)
+    {
+        float minDim = Math.Min(size.X, Math.Min(size.Y, size.Z));
+        float maxDim = Math.Max(size.X, Math.Max(size.Y, size.Z));
+        if (minDim < 0.018f || maxDim < 0.05f)
+            return SharpBox(center, size, rotX, rotY, rotZ);
+        float radius = Math.Min(minDim * 0.32f, 0.045f);
+        int sub = maxDim > 0.55f ? 6 : maxDim > 0.22f ? 5 : 4;
+        return RoundedBox(center, size, radius, rotX, rotY, rotZ, sub);
+    }
+    public PartBuilder SharpBox(Vector3 center, Vector3 size, float rotX = 0, float rotY = 0, float rotZ = 0)
     {
         var m = Matrix4x4.CreateRotationX(rotX) * Matrix4x4.CreateRotationY(rotY)
               * Matrix4x4.CreateRotationZ(rotZ) * Matrix4x4.CreateTranslation(center);
@@ -429,21 +443,47 @@ public sealed class PartBuilder
 
     public PartBuilder Cylinder(Vector3 p1, Vector3 p2, float r1, float r2 = -1, int seg = 28, bool caps = true)
     {
-        seg = Boost(seg, r1 < 0.05f ? 24 : r1 < 0.16f ? 44 : 72);
+        seg = Boost(seg, r1 < 0.05f ? 28 : r1 < 0.16f ? 52 : 84);
         if (r2 < 0) r2 = r1;
         var axis = p2 - p1; var (u, v) = Basis(axis);
-        for (int i = 0; i < seg; i++)
+        float len = axis.Length();
+        // v5.7 height segments: shading/detail gradient along the
+        // body (was one tall quad strip = vertical stripe look).
+        int hSeg = len < 0.08f ? 1
+            : Math.Clamp((int)MathF.Round(len / Math.Max(r1, 0.03f) * 1.6f), 2, 10);
+        // strong taper (rocket nose / cone) gets a curved ogive
+        // profile instead of a straight party-hat cone.
+        bool ogive = r1 > 0.05f && r2 < r1 * 0.25f && len > r1 * 1.2f;
+        float RadiusAt(float t)
         {
-            float a0 = i * MathF.Tau / seg, a1 = (i + 1) * MathF.Tau / seg;
-            var d0 = u * MathF.Cos(a0) + v * MathF.Sin(a0);
-            var d1 = u * MathF.Cos(a1) + v * MathF.Sin(a1);
-            Quad(p1 + d0 * r1, p1 + d1 * r1, p2 + d1 * r2, p2 + d0 * r2);
-            if (caps)
+            if (!ogive) return r1 + (r2 - r1) * t;
+            float curve = MathF.Pow(1 - t, 0.62f);
+            return Math.Max(r2, r1 * curve);
+        }
+        Vector3 RingPt(float t, float a)
+        {
+            var d = u * MathF.Cos(a) + v * MathF.Sin(a);
+            return p1 + axis * t + d * RadiusAt(t);
+        }
+        for (int j = 0; j < hSeg; j++)
+        {
+            float t0 = j / (float)hSeg, t1 = (j + 1) / (float)hSeg;
+            for (int i = 0; i < seg; i++)
             {
+                float a0 = i * MathF.Tau / seg, a1 = (i + 1) * MathF.Tau / seg;
+                Quad(RingPt(t0, a0), RingPt(t0, a1),
+                     RingPt(t1, a1), RingPt(t1, a0));
+            }
+        }
+        if (caps)
+            for (int i = 0; i < seg; i++)
+            {
+                float a0 = i * MathF.Tau / seg, a1 = (i + 1) * MathF.Tau / seg;
+                var d0 = u * MathF.Cos(a0) + v * MathF.Sin(a0);
+                var d1 = u * MathF.Cos(a1) + v * MathF.Sin(a1);
                 if (r1 > 0.001f) Tri(p1, p1 + d1 * r1, p1 + d0 * r1);
                 if (r2 > 0.001f) Tri(p2, p2 + d0 * r2, p2 + d1 * r2);
             }
-        }
         return this;
     }
     public PartBuilder Cone(Vector3 baseC, Vector3 tip, float r, int seg = 28)
@@ -453,8 +493,8 @@ public sealed class PartBuilder
     {
         // radius-aware cap: a 2 cm knob/dna bead gains nothing from
         // 48 segments, the big body sphere does
-        int capS = r < 0.07f ? 24 : r < 0.16f ? 36 : r < 0.38f ? 52 : 72;
-        int capR = r < 0.07f ? 16 : r < 0.16f ? 24 : r < 0.38f ? 36 : 48;
+        int capS = r < 0.07f ? 28 : r < 0.16f ? 44 : r < 0.38f ? 64 : 88;
+        int capR = r < 0.07f ? 20 : r < 0.16f ? 30 : r < 0.38f ? 44 : 58;
         seg = Boost(seg, capS); rings = Boost(rings, capR);
         if (scale == default) scale = Vector3.One;
         Vector3 P(int i, int j)
@@ -607,17 +647,33 @@ public sealed class PartBuilder
     }
 
     // Extrude a 2D polygon (x,y) along z by depth, centred at center.
+    // v5.7 bevelled front/back rims (inset scaled layers) so fins,
+    // hearts, stars, shields catch light on their edges.
     public PartBuilder Extrude(Vector2[] pts, float depth, Vector3 center, float rotZ = 0)
     {
         var m = Matrix4x4.CreateRotationZ(rotZ) * Matrix4x4.CreateTranslation(center);
         Vector3 F(Vector2 p, float z) => Xf(new Vector3(p.X, p.Y, z), m);
         var cen = new Vector2(pts.Average(p => p.X), pts.Average(p => p.Y));
+        float bev = Math.Min(depth * 0.28f, 0.035f);
+        Vector2 Inset(Vector2 p, float k) => cen + (p - cen) * k;
+        // layers: back-inset, back, front, front-inset
+        var layers = new (float z, float k)[]
+        {
+            (-depth / 2, 0.93f), (-depth / 2 + bev, 1f),
+            (depth / 2 - bev, 1f), (depth / 2, 0.93f),
+        };
         for (int i = 0; i < pts.Length; i++)
         {
             var a = pts[i]; var b = pts[(i + 1) % pts.Length];
-            Tri(F(cen, depth / 2), F(a, depth / 2), F(b, depth / 2));       // front
-            Tri(F(cen, -depth / 2), F(b, -depth / 2), F(a, -depth / 2));    // back
-            Quad(F(a, -depth / 2), F(b, -depth / 2), F(b, depth / 2), F(a, depth / 2));
+            Tri(F(cen, depth / 2), F(Inset(a, 0.93f), depth / 2),
+                F(Inset(b, 0.93f), depth / 2));
+            Tri(F(cen, -depth / 2), F(Inset(b, 0.93f), -depth / 2),
+                F(Inset(a, 0.93f), -depth / 2));
+            for (int l = 0; l < layers.Length - 1; l++)
+                Quad(F(Inset(a, layers[l].k), layers[l].z),
+                     F(Inset(b, layers[l].k), layers[l].z),
+                     F(Inset(b, layers[l + 1].k), layers[l + 1].z),
+                     F(Inset(a, layers[l + 1].k), layers[l + 1].z));
         }
         return this;
     }
@@ -625,7 +681,31 @@ public sealed class PartBuilder
     // Lathe profile (radius, y) around Y axis.
     public PartBuilder Lathe((float r, float y)[] profile, Vector3 center, int seg = 40)
     {
-        seg = Boost(seg, 80);
+        seg = Boost(seg, 96);
+        // v5.7 Catmull-Rom profile smoothing (cup/vase/bottle curves)
+        if (profile.Length > 2)
+        {
+            var smooth = new List<(float r, float y)>();
+            for (int j = 0; j < profile.Length - 1; j++)
+            {
+                var p0 = profile[Math.Max(0, j - 1)]; var p1 = profile[j];
+                var p2 = profile[j + 1];
+                var p3 = profile[Math.Min(profile.Length - 1, j + 2)];
+                for (int k = 0; k < 4; k++)
+                {
+                    float t = k / 4f, t2 = t * t, t3 = t2 * t;
+                    float Cat(float a, float b, float c, float d) =>
+                        0.5f * (2 * b + (-a + c) * t +
+                        (2 * a - 5 * b + 4 * c - d) * t2 +
+                        (-a + 3 * b - 3 * c + d) * t3);
+                    smooth.Add((Math.Max(0.001f,
+                        Cat(p0.r, p1.r, p2.r, p3.r)),
+                        Cat(p0.y, p1.y, p2.y, p3.y)));
+                }
+            }
+            smooth.Add(profile[^1]);
+            profile = smooth.ToArray();
+        }
         for (int j = 0; j < profile.Length - 1; j++)
             for (int i = 0; i < seg; i++)
             {
@@ -642,7 +722,7 @@ public sealed class PartBuilder
     public PartBuilder RoundedBox(Vector3 center, Vector3 size, float radius,
                                   float rotX = 0, float rotY = 0, float rotZ = 0, int sub = 5)
     {
-        sub = Math.Min(8, sub + 2); // v5.2 smoother bevels
+        sub = Math.Min(10, sub + 3); // v5.7 smoother bevels
         var m = Matrix4x4.CreateRotationX(rotX) * Matrix4x4.CreateRotationY(rotY)
               * Matrix4x4.CreateRotationZ(rotZ) * Matrix4x4.CreateTranslation(center);
         var half = size / 2;
@@ -1143,7 +1223,7 @@ public static class MeshLibrary
             .Distinct().Count();
         return mesh.Normalized();
     }
-    static PartBuilder B(string n, Color c, byte a = 235, bool ds = false) => new(n, c, a, ds);
+    static PartBuilder B(string n, Color c, byte a = 255, bool ds = false) => new(n, c, a, ds);
     static Vector3 V(float x, float y, float z = 0) => new(x, y, z);
 
     public static readonly Dictionary<string, Func<Mesh>> Builders = new()

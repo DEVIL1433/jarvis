@@ -833,6 +833,16 @@ public sealed partial class MainWindow : Window
             await HandleWebModelAsync(q, unknownObj);
             return;
         }
+        // v5.8 dynamo order: object library te na thakle / known
+        // procedural object holeo online search kore dekhabe.
+        // Known builder objects (train/guitar/ship/phone/house...)
+        // search online first; procedural is honest fallback only.
+        // Structure unchanged: same old-structure hologram scene.
+        if (WebModels.OnlineRoute(q) is { } online)
+        {
+            await HandleWebModelAsync(q, online.query, online.label);
+            return;
+        }
         if (HologramCommands.TryHandle(q, _holo, _models) is string holoReply)
         {
             _morphTarget = _holo.Active ? 1 : 0;
@@ -1033,6 +1043,9 @@ public sealed partial class MainWindow : Window
     static string PremiumFallbackObject(string label)
     {
         string l = label.ToLowerInvariant();
+        // v5.8: exact builder object first (train/guitar/ship/...)
+        if (MeshLibrary.Builders.ContainsKey(l)) return l;
+        if (l.Contains("train") || l.Contains("locomotive")) return "train";
         foreach (string k in new[] { "plane", "glasses", "chair", "sofa",
                      "watch", "camera", "lamp", "cup", "truck", "house" })
             if (l.Contains(k)) return k;
@@ -1079,9 +1092,12 @@ public sealed partial class MainWindow : Window
                     _holo.Show(mesh, label ?? result.DisplayName);
                     ApplyShowModifiers(q);
                     _morphTarget = 1; _state = JarvisState.Object;
-                    reply = (label != null
+                    // Never claim "real model" for procedural fallback.
+                    bool realModel = result.Source != "Jarvis procedural premium";
+                    reply = (label != null && realModel
                         ? $"Showing {label} — real detailed 3D model, Sir. "
-                        : "") + result.Message;
+                        : label != null
+                            ? $"Showing {label}, Sir. " : "") + result.Message;
                 }
                 else if (label != null || WebModels.BrandFallback.ContainsKey(
                              WebModels.Slug(candidate)))

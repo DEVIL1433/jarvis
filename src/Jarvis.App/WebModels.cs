@@ -21,6 +21,15 @@ namespace Jarvis.App;
 //   textures, not single .glb -> not used (glb-only safety rule).
 // - Kenney / Quaternius: manual zip packs / via Poly Pizza key ->
 //   not used directly.
+// v5.8 wider online search (dynamo: object na thakle online search
+// dekhabe): any object not in the library is searched online first.
+// - 3dassets.dev public search API (no key): CC0-only results,
+//   direct CDN .glb, stats checked before download (triangles,
+//   size, no Draco/Meshopt), title must really match the object.
+// - BabylonJS Assets + NASA 3D Resources GitHub indexes added to
+//   the remote index beside Khronos + three.js.
+// - Known procedural objects (train/guitar/ship/phone/...) also go
+//   online first now; procedural is only the honest fallback.
 // Safety: https allowlist hosts only, .glb only, max 30 MB streamed,
 // GLB magic/version/length checked, no external buffer/image refs,
 // triangle cap, SHA256 + source/licence metadata saved beside model.
@@ -39,6 +48,7 @@ public static class WebModels
     static readonly HashSet<string> AllowedHosts = new(StringComparer.OrdinalIgnoreCase)
     {
         "raw.githubusercontent.com", "api.github.com", "github.com",
+        "3dassets.dev", "cdn.3dassets.dev",
     };
     static readonly HashSet<string> DenyKhronos = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -137,6 +147,15 @@ public static class WebModels
             "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Models/Saturn%20V/Saturn%20V.glb",
             "NASA 3D Resources (GitHub)",
             "NASA 3D Resources - free and without copyright (NASA usage guidelines apply)"),
+        // v5.8 CC0 electric freight locomotive (10,052 tris, 391 KB,
+        // KHR_mesh_quantization int16-normalized positions, no Draco,
+        // no textures). Page: 3dassets.dev/assets/modern-rail-and-
+        // metro-network-electric-freight-locomot-80264a6e
+        new("ElectricFreightLocomotive",
+            "train locomotive freight electric rail railway",
+            "https://cdn.3dassets.dev/assets/13676/v1/model.glb",
+            "3dassets.dev (Modern Rail and Metro Network)",
+            "CC0 1.0 Universal (3dassets.dev, no attribution required)"),
     };
 
     // Common objects with a known-good detailed GLB in the catalog:
@@ -192,6 +211,10 @@ public static class WebModels
         ["rocket"] = ("saturn rocket", "rocket (NASA Saturn V)"),
         ["spacecraft"] = ("saturn rocket", "spacecraft (NASA Saturn V)"),
         ["motor"] = ("engine", "engine"),
+        // v5.8 train premium route (CC0 quantized locomotive)
+        ["train"] = ("train locomotive", "train (electric freight locomotive)"),
+        ["locomotive"] = ("train locomotive", "locomotive"),
+        ["railway"] = ("train locomotive", "train (electric freight locomotive)"),
     };
 
     // Objects whose premium version is our textured procedural mesh:
@@ -215,10 +238,9 @@ public static class WebModels
         if (ProceduralPremium(tok)) return null;
         if (t.Contains("car")) return "car concept";
         if (t.Contains("robot")) return "robot expressive";
-        // train/ship/helicopter/house/phone/laptop have no known-good
-        // free GLB in the curated catalogs: they stay on the upgraded
-        // v5.2 procedural mesh in realistic mode (honest, no fake
-        // premium claim) via HologramCommands.
+        // v5.8: train has a CC0 premium model (PremiumObjects);
+        // ship/helicopter/house/phone/laptop go through the wider
+        // online search (OnlineRoute) with procedural fallback.
         foreach (string x in tok)
             if (PremiumObjects.TryGetValue(x, out var hit)) return hit.query;
         return null;
@@ -320,7 +342,7 @@ public static class WebModels
         ["ipad"] = ("phone", "iPad-style tablet"),
         ["playstation"] = ("cube", "PlayStation-style console"),
         ["xbox"] = ("cube", "Xbox-style console"),
-        ["dragon"] = ("rocket", "dragon (no free model found, closest hologram)"),
+        ["dragon"] = ("rocket", "dragon (no free model found online, closest hologram)"),
     };
 
     // Name escape: only [a-z0-9-], capped, never empty/reserved, so a
@@ -400,10 +422,16 @@ public static class WebModels
             var root = doc.RootElement;
             string ver = root.GetProperty("asset").GetProperty("version").GetString() ?? "";
             if (!ver.StartsWith("2")) return (false, "glTF version not 2", 0);
+            // KHR_mesh_quantization is supported (v5.8 loader);
+            // Draco / Meshopt / KTX2 have no decoder -> refused.
             if (root.TryGetProperty("extensionsRequired", out var extReq) &&
                 extReq.EnumerateArray().Any(e =>
-                    (e.GetString() ?? "").Contains("draco")))
-                return (false, "Draco-compressed model not supported", 0);
+                {
+                    string x = (e.GetString() ?? "").ToLowerInvariant();
+                    return x.Contains("draco") || x.Contains("meshopt") ||
+                           x.Contains("ktx2") || x.Contains("basis");
+                }))
+                return (false, "compressed model (Draco/Meshopt/KTX2) not supported", 0);
             if (root.TryGetProperty("buffers", out var bufs))
                 foreach (var b in bufs.EnumerateArray())
                     if (b.TryGetProperty("uri", out var uri) &&
@@ -515,7 +543,186 @@ public static class WebModels
             }
         }
         catch { }
+        // v5.8 BabylonJS Assets: top-level .glb files in meshes/.
+        try
+        {
+            var bytes = await GetBytesAsync(
+                "https://api.github.com/repos/BabylonJS/Assets/contents/meshes",
+                4 * 1024 * 1024, ct);
+            if (bytes != null)
+            {
+                using var doc = JsonDocument.Parse(bytes);
+                foreach (var item in doc.RootElement.EnumerateArray())
+                {
+                    string name = item.GetProperty("name").GetString() ?? "";
+                    string type = item.TryGetProperty("type", out var bt)
+                        ? bt.GetString() ?? "" : "";
+                    if (type == "file" &&
+                        name.EndsWith(".glb", StringComparison.OrdinalIgnoreCase) &&
+                        !name.Contains("Test", StringComparison.OrdinalIgnoreCase))
+                        list.Add(new WebModelEntry(
+                            Path.GetFileNameWithoutExtension(name), "",
+                            "https://raw.githubusercontent.com/BabylonJS/Assets/master/meshes/" +
+                                Uri.EscapeDataString(name),
+                            "BabylonJS Assets (GitHub)",
+                            "Per-asset licence, see BabylonJS Assets repo"));
+                }
+            }
+        }
+        catch { }
+        // v5.8 NASA 3D Resources index: one folder per model, the
+        // .glb normally shares the folder name (Saturn V pattern).
+        // A wrong guess 404s and FetchAsync tries the next source.
+        try
+        {
+            var bytes = await GetBytesAsync(
+                "https://api.github.com/repos/nasa/NASA-3D-Resources/contents/3D%20Models",
+                4 * 1024 * 1024, ct);
+            if (bytes != null)
+            {
+                using var doc = JsonDocument.Parse(bytes);
+                foreach (var item in doc.RootElement.EnumerateArray())
+                {
+                    string name = item.GetProperty("name").GetString() ?? "";
+                    string type = item.TryGetProperty("type", out var nt)
+                        ? nt.GetString() ?? "" : "";
+                    if (type == "dir" && name.Length > 0)
+                        list.Add(new WebModelEntry(name, name,
+                            "https://raw.githubusercontent.com/nasa/NASA-3D-Resources/master/3D%20Models/" +
+                                Uri.EscapeDataString(name) + "/" +
+                                Uri.EscapeDataString(name) + ".glb",
+                            "NASA 3D Resources (GitHub)",
+                            "NASA 3D Resources - free and without copyright (NASA usage guidelines apply)"));
+                }
+            }
+        }
+        catch { }
         return list;
+    }
+
+    // v5.8 online search: 3dassets.dev public API (no key). CC0
+    // only, direct CDN .glb on the allowlisted host, stats checked
+    // pre-download, and the title must contain the object words so
+    // a scene/kit/egg/seal never poses as the asked object.
+    public static List<WebModelEntry> RankAssetsDev(string query, string json)
+    {
+        var scored = new List<(int score, WebModelEntry entry)>();
+        string[] q = Tokens(query);
+        if (q.Length == 0) return new();
+        try
+        {
+            using var doc = JsonDocument.Parse(json);
+            if (!doc.RootElement.TryGetProperty("data", out var data) ||
+                data.ValueKind != JsonValueKind.Array) return new();
+            foreach (var item in data.EnumerateArray())
+            {
+                string title = item.TryGetProperty("title", out var ti)
+                    ? ti.GetString() ?? "" : "";
+                // Real title is before the "(Pack Name)" suffix.
+                string main = title.Split('(')[0].Trim();
+                string[] words = Tokens(main);
+                if (words.Length == 0) continue;
+                // Every query word must be a whole title word.
+                if (!q.All(w => words.Contains(w))) continue;
+                string lic = item.TryGetProperty("license", out var li) &&
+                    li.TryGetProperty("slug", out var ls)
+                    ? ls.GetString() ?? "" : "";
+                if (lic != "cc0-1.0") continue;
+                string cdn = item.TryGetProperty("cdnUrl", out var cu)
+                    ? cu.GetString() ?? "" : "";
+                if (!HostAllowed(cdn) ||
+                    !cdn.EndsWith(".glb", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                long tris = 0, size = 0; bool draco = true, meshopt = true;
+                if (item.TryGetProperty("stats", out var st))
+                {
+                    if (st.TryGetProperty("triangles", out var tr)) tris = tr.GetInt64();
+                    if (st.TryGetProperty("fileSize", out var fs)) size = fs.GetInt64();
+                    draco = st.TryGetProperty("hasDraco", out var hd) && hd.GetBoolean();
+                    meshopt = st.TryGetProperty("hasMeshopt", out var hm) && hm.GetBoolean();
+                }
+                if (draco || meshopt || tris < 80 || tris > MaxTriangles ||
+                    size <= 0 || size > MaxBytes) continue;
+                string cat = item.TryGetProperty("category", out var ca) &&
+                    ca.TryGetProperty("slug", out var cs)
+                    ? cs.GetString() ?? "" : "";
+                int score = 100;
+                string mainLow = main.ToLowerInvariant();
+                if (mainLow.StartsWith(string.Join(" ", q))) score += 40;
+                if (mainLow.Contains(string.Join(" ", q))) score += 25;
+                score -= Math.Max(0, words.Length - q.Length) * 6;
+                // Scenes/kits/rooms are not the single object.
+                if (cat is "environments" or "scenes") score -= 60;
+                foreach (string bad in new[] { "scene", "kit", "set",
+                        "room", "interior", "cove", "camp", "nest",
+                        "egg", "seal", "sign", "poster", "icon" })
+                    if (words.Contains(bad) && !q.Contains(bad)) score -= 80;
+                // Prefer a detailed but light model.
+                if (tris >= 800 && tris <= 120_000) score += 15;
+                if (tris > 250_000) score -= 20;
+                string slug = item.TryGetProperty("slug", out var sl)
+                    ? sl.GetString() ?? main : main;
+                scored.Add((score, new WebModelEntry(main,
+                    string.Join(" ", words), cdn,
+                    "3dassets.dev online search (" + slug + ")",
+                    "CC0 1.0 Universal (3dassets.dev, no attribution required)")));
+            }
+        }
+        catch { return new(); }
+        return scored.Where(s => s.score >= 90)
+                     .OrderByDescending(s => s.score)
+                     .Select(s => s.entry).Take(4).ToList();
+    }
+
+    static async Task<List<WebModelEntry>> SearchAssetsDevAsync(
+        string query, CancellationToken ct)
+    {
+        try
+        {
+            string url = "https://3dassets.dev/api/v1/assets?q=" +
+                Uri.EscapeDataString(query) + "&limit=12";
+            var bytes = await GetBytesAsync(url, 4 * 1024 * 1024, ct);
+            if (bytes == null) return new();
+            return RankAssetsDev(query, Encoding.UTF8.GetString(bytes));
+        }
+        catch { return new(); }
+    }
+
+    // v5.8: known procedural objects also search online first
+    // (dynamo order). Abstract/space/body objects stay procedural
+    // premium; car/human/robot/premium routes run before this.
+    static readonly HashSet<string> StayProcedural = new()
+    {
+        "earth", "globe", "world", "moon", "sun", "mars", "jupiter",
+        "saturn", "planet", "brain", "galaxy", "asteroid",
+        "black hole", "solar system", "cube", "sphere", "torus",
+        "star", "dna", "atom", "music note", "taj mahal", "robot",
+        "car", "rocket",
+    };
+    public static (string query, string label)? OnlineRoute(string raw)
+    {
+        string t = raw.ToLowerInvariant().Trim().TrimEnd('.', '!', '?');
+        string[] tok = Regex.Split(t, @"[^a-z0-9]+")
+            .Where(x => x.Length > 0).ToArray();
+        if (tok.Length == 0 || tok.Length > 8) return null;
+        if (tok[0] is "what" or "why" or "how" or "explain" or "who" or
+            "when" or "where" or "tell") return null;
+        bool verb = tok.Any(x => x is "show" or "create" or "make" or
+            "build" or "display" or "draw" or "hologram" or "dekhao" or
+            "dakhao" or "kholo" or "open" or "load");
+        if (!verb && tok.Length > 3) return null;
+        // Longest builder name present as whole words wins.
+        string? best = null;
+        foreach (string name in MeshLibrary.Builders.Keys)
+        {
+            if (StayProcedural.Contains(name)) continue;
+            string[] nw = name.Split(' ');
+            for (int i = 0; i + nw.Length <= tok.Length; i++)
+                if (tok.Skip(i).Take(nw.Length).SequenceEqual(nw) &&
+                    (best == null || name.Length > best.Length))
+                    best = name;
+        }
+        return best == null ? null : (best, best);
     }
 
     public static string LibraryDir(ModelStore models) =>
@@ -598,9 +805,16 @@ public static class WebModels
         string query, string reason)
     {
         string slug = Slug(query);
-        if (!ProceduralFallback.TryGetValue(slug, out string? obj) ||
-            !MeshLibrary.Builders.ContainsKey(obj))
-            return null;
+        if (!ProceduralFallback.TryGetValue(slug, out string? obj))
+        {
+            // v5.8: any known builder object is its own fallback
+            // (train/guitar/ship/phone/...), never a wrong object.
+            string asName = slug.Replace('-', ' ');
+            if (MeshLibrary.Builders.ContainsKey(asName)) obj = asName;
+            else if (slug == "train-locomotive") obj = "train";
+            else return null;
+        }
+        if (!MeshLibrary.Builders.ContainsKey(obj)) return null;
         try
         {
             string dir = LibraryDir(models);
@@ -675,26 +889,47 @@ public static class WebModels
             // fallback cache: fall through and retry the web model;
             // if still offline, TryProceduralFallback rewrites it.
         }
-        progress?.Invoke($"Searching web for {query} model, Sir…");
-        var remote = await RemoteIndexAsync(ct);
-        var entry = MatchCatalog(query, remote);
-        if (entry == null)
+        progress?.Invoke($"Searching online for {query} model, Sir…");
+        // Candidate order: curated catalog -> 3dassets.dev CC0
+        // search -> wider GitHub indexes (Khronos/three/Babylon/
+        // NASA). Each candidate is downloaded + validated; a bad
+        // or missing file falls through to the next source, never
+        // a fake claim. Max 5 download attempts.
+        var candidates = new List<WebModelEntry>();
+        var curated = MatchCatalog(query);
+        if (curated != null) candidates.Add(curated);
+        foreach (var e in await SearchAssetsDevAsync(query, ct))
+            if (!candidates.Any(c => c.Url == e.Url)) candidates.Add(e);
+        if (candidates.Count == 0)
+        {
+            var remote = await RemoteIndexAsync(ct);
+            var entry = MatchCatalog(query, remote);
+            if (entry != null) candidates.Add(entry);
+        }
+        string lastFail = "";
+        foreach (var entry in candidates.Take(5))
+        {
+            progress?.Invoke($"Found {entry.Name} online. Downloading, Sir…");
+            byte[]? data;
+            try { data = await GetBytesAsync(entry.Url, MaxBytes, ct); }
+            catch (OperationCanceledException) { throw; }
+            catch { data = null; }
+            if (data == null) { lastFail = entry.Name + " download failed"; continue; }
+            var saved = SaveValidated(models, query, entry, data);
+            if (saved.Ok) return saved;
+            lastFail = saved.Message;
+        }
+        if (candidates.Count == 0)
             return TryProceduralFallback(models, query,
-                       $"No free {query} model found on the web catalogs, Sir.")
+                       $"No free {query} model found online, Sir.")
                    ?? new(false,
-                       $"No free {query} model found on the web catalogs, Sir.",
+                       $"No free {query} model found online, Sir. " +
+                       "Searched 3dassets.dev CC0, Khronos, three.js, Babylon and NASA catalogs.",
                        null, slug, false, "", "");
-        progress?.Invoke($"Found {entry.Name}. Downloading, Sir…");
-        byte[]? data;
-        try { data = await GetBytesAsync(entry.Url, MaxBytes, ct); }
-        catch (OperationCanceledException) { throw; }
-        catch { data = null; }
-        if (data == null)
-            return TryProceduralFallback(models, query,
-                       $"Found {entry.Name} but download failed, Sir.")
-                   ?? new(false,
-                       $"Found {entry.Name} but download failed, Sir. Check internet and try again.",
-                       null, slug, false, entry.Source, entry.License);
-        return SaveValidated(models, query, entry, data);
+        return TryProceduralFallback(models, query,
+                   $"Found a {query} model online but it could not be used ({lastFail}), Sir.")
+               ?? new(false,
+                   $"Found a {query} model online but download/validation failed, Sir. Check internet and try again.",
+                   null, slug, false, candidates[0].Source, candidates[0].License);
     }
 }

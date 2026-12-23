@@ -2456,56 +2456,36 @@ public static class GltfLoader
             if (need > buf.Length)
                 throw new InvalidDataException("GLB accessor past buffer end");
         }
+        // v5.8 KHR_mesh_quantization: POSITION/NORMAL/TEXCOORD may
+        // be int8/int16/uint8/uint16 (normalized or raw) instead of
+        // float32. Floats() dequantizes per glTF spec (normalized
+        // signed -> max(v/max,-1), unsigned -> v/max, raw -> value);
+        // the node scale/translation then maps to real size, which
+        // AddPrimitive already applies. Float models unchanged.
         Vector3[] Positions(int accessorIdx)
         {
-            var (buf, off, stride) = View(accessorIdx, out var acc);
-            int count = acc.GetProperty("count").GetInt32();
-            if (count < 0 || count > 400_000)
+            var f = Floats(accessorIdx, 3);
+            if (f.Length / 3 > 400_000)
                 throw new InvalidDataException("model too large");
-            if (stride == 0) stride = 12;
-            CheckSpan(buf, off, stride, count, 12);
-            var arr = new Vector3[count];
-            for (int i = 0; i < count; i++)
-            {
-                int o = off + i * stride;
-                arr[i] = new Vector3(BitConverter.ToSingle(buf, o),
-                                     BitConverter.ToSingle(buf, o + 4),
-                                     BitConverter.ToSingle(buf, o + 8));
-            }
+            var arr = new Vector3[f.Length / 3];
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = new Vector3(f[i * 3], f[i * 3 + 1], f[i * 3 + 2]);
             return arr;
         }
         Vector3[] Vec3s(int accessorIdx)
         {
-            var (buf, off, stride) = View(accessorIdx, out var acc);
-            int count = acc.GetProperty("count").GetInt32();
-            if (count < 0 || count > DecodeCaps.MaxAccessorCount)
-                throw new InvalidDataException("accessor too large");
-            if (stride == 0) stride = 12;
-            CheckSpan(buf, off, stride, count, 12);
-            var arr = new Vector3[count];
-            for (int i = 0; i < count; i++)
-            {
-                int o = off + i * stride;
-                arr[i] = new Vector3(BitConverter.ToSingle(buf, o),
-                    BitConverter.ToSingle(buf, o + 4), BitConverter.ToSingle(buf, o + 8));
-            }
+            var f = Floats(accessorIdx, 3);
+            var arr = new Vector3[f.Length / 3];
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = new Vector3(f[i * 3], f[i * 3 + 1], f[i * 3 + 2]);
             return arr;
         }
         Vector2[] Vec2s(int accessorIdx)
         {
-            var (buf, off, stride) = View(accessorIdx, out var acc);
-            int count = acc.GetProperty("count").GetInt32();
-            if (count < 0 || count > DecodeCaps.MaxAccessorCount)
-                throw new InvalidDataException("accessor too large");
-            if (stride == 0) stride = 8;
-            CheckSpan(buf, off, stride, count, 8);
-            var arr = new Vector2[count];
-            for (int i = 0; i < count; i++)
-            {
-                int o = off + i * stride;
-                arr[i] = new Vector2(BitConverter.ToSingle(buf, o),
-                                     BitConverter.ToSingle(buf, o + 4));
-            }
+            var f = Floats(accessorIdx, 2);
+            var arr = new Vector2[f.Length / 2];
+            for (int i = 0; i < arr.Length; i++)
+                arr[i] = new Vector2(f[i * 2], f[i * 2 + 1]);
             return arr;
         }
         int[] Indices(int accessorIdx)
@@ -2534,34 +2514,92 @@ public static class GltfLoader
         }
         float[] Floats(int accessorIdx, int comps)
         {
-            var (buf, off, stride) = View(accessorIdx, out var acc);
-            int count = acc.GetProperty("count").GetInt32();
+            var acc0 = At("accessors", accessorIdx);
+            int count = acc0.GetProperty("count").GetInt32();
             if (count < 0 || count > DecodeCaps.MaxAccessorCount)
                 throw new InvalidDataException("accessor too large");
-            int type = acc.GetProperty("componentType").GetInt32();
-            bool norm = acc.TryGetProperty("normalized", out var ne) && ne.GetBoolean();
+            int type = acc0.GetProperty("componentType").GetInt32();
+            bool norm = acc0.TryGetProperty("normalized", out var ne) && ne.GetBoolean();
             if (comps is < 1 or > 16)
                 throw new InvalidDataException("bad GLB component count");
-            int elem = type switch { 5126 => 4, 5123 or 5122 => 2, _ => 1 };
-            if (stride == 0) stride = elem * comps;
-            CheckSpan(buf, off, stride, count, elem * comps);
+            int elem = type switch
+            {
+                5126 => 4, 5123 or 5122 => 2, 5121 or 5120 => 1,
+                _ => throw new InvalidDataException(
+                    "unsupported GLB componentType " + type),
+            };
+            float ReadOne(byte[] buf, int o) => type switch
+            {
+                5126 => BitConverter.ToSingle(buf, o),
+                5123 => norm ? BitConverter.ToUInt16(buf, o) / 65535f
+                             : BitConverter.ToUInt16(buf, o),
+                5122 => norm ? Math.Max(BitConverter.ToInt16(buf, o) / 32767f, -1f)
+                             : BitConverter.ToInt16(buf, o),
+                5121 => norm ? buf[o] / 255f : buf[o],
+                _ => norm ? Math.Max((sbyte)buf[o] / 127f, -1f) : (sbyte)buf[o],
+            };
             var arr = new float[count * comps];
-            for (int i = 0; i < count; i++)
-                for (int c = 0; c < comps; c++)
+            // No bufferView = all-zero base (sparse-only accessor).
+            if (acc0.TryGetProperty("bufferView", out _))
+            {
+                var (buf, off, stride) = View(accessorIdx, out _);
+                if (stride == 0) stride = elem * comps;
+                if (stride < elem * comps)
+                    throw new InvalidDataException("bad GLB accessor stride");
+                CheckSpan(buf, off, stride, count, elem * comps);
+                for (int i = 0; i < count; i++)
+                    for (int c = 0; c < comps; c++)
+                        arr[i * comps + c] = ReadOne(buf,
+                            off + i * stride + c * elem);
+            }
+            // Sparse overlay (glTF accessor.sparse): replace listed
+            // elements; indices uint8/16/32, values same type/comps.
+            if (acc0.TryGetProperty("sparse", out var sparse))
+            {
+                int scount = sparse.GetProperty("count").GetInt32();
+                if (scount < 0 || scount > count)
+                    throw new InvalidDataException("bad GLB sparse count");
+                var sIdx = sparse.GetProperty("indices");
+                var sVal = sparse.GetProperty("values");
+                var idxView = At("bufferViews",
+                    sIdx.GetProperty("bufferView").GetInt32());
+                var valView = At("bufferViews",
+                    sVal.GetProperty("bufferView").GetInt32());
+                byte[] idxBuf = Buf(idxView.GetProperty("buffer").GetInt32());
+                byte[] valBuf = Buf(valView.GetProperty("buffer").GetInt32());
+                long idxOff = (idxView.TryGetProperty("byteOffset", out var io) ? io.GetInt64() : 0)
+                    + (sIdx.TryGetProperty("byteOffset", out var io2) ? io2.GetInt64() : 0);
+                long valOff = (valView.TryGetProperty("byteOffset", out var vo) ? vo.GetInt64() : 0)
+                    + (sVal.TryGetProperty("byteOffset", out var vo2) ? vo2.GetInt64() : 0);
+                int idxType = sIdx.GetProperty("componentType").GetInt32();
+                int idxElem = idxType switch
                 {
-                    int o = off + i * stride + c * elem;
-                    arr[i * comps + c] = type switch
+                    5125 => 4, 5123 => 2, 5121 => 1,
+                    _ => throw new InvalidDataException("bad sparse index type"),
+                };
+                if (idxOff < 0 || valOff < 0 ||
+                    idxOff + (long)scount * idxElem > idxBuf.Length ||
+                    valOff + (long)scount * elem * comps > valBuf.Length)
+                    throw new InvalidDataException("GLB sparse past buffer end");
+                for (int i = 0; i < scount; i++)
+                {
+                    int io3 = (int)idxOff + i * idxElem;
+                    long target = idxType switch
                     {
-                        5126 => BitConverter.ToSingle(buf, o),
-                        5123 => norm ? BitConverter.ToUInt16(buf, o) / 65535f
-                                     : BitConverter.ToUInt16(buf, o),
-                        5122 => norm ? Math.Max(BitConverter.ToInt16(buf, o) / 32767f, -1f)
-                                     : BitConverter.ToInt16(buf, o),
-                        5121 => norm ? buf[o] / 255f : buf[o],
-                        5120 => norm ? Math.Max((sbyte)buf[o] / 127f, -1f) : (sbyte)buf[o],
-                        _ => 0f,
+                        5125 => BitConverter.ToUInt32(idxBuf, io3),
+                        5123 => BitConverter.ToUInt16(idxBuf, io3),
+                        _ => idxBuf[io3],
                     };
+                    if (target < 0 || target >= count)
+                        throw new InvalidDataException("bad GLB sparse target");
+                    for (int c = 0; c < comps; c++)
+                        arr[target * comps + c] = ReadOne(valBuf,
+                            (int)valOff + (i * comps + c) * elem);
                 }
+            }
+            foreach (float v in arr)
+                if (!float.IsFinite(v))
+                    throw new InvalidDataException("non-finite GLB value");
             return arr;
         }
         int[] Ints(int accessorIdx, int comps)

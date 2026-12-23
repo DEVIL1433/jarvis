@@ -936,8 +936,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.7.0.0" &&
-                    AppInfo.AboutText().Contains("5.7.0.0"));
+                Check("prod-version-about", AppInfo.Version == "5.8.0.0" &&
+                    AppInfo.AboutText().Contains("5.8.0.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -963,7 +963,7 @@ public static class Program
                 Check("prod-update-check-local", !noneNewer && foundNewer &&
                     updateText.Contains("9.9.9") &&
                     updateText.Contains("github.com/DEVIL1433/jarvis") &&
-                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.7.0.exe") == new Version(5,7,0,0) &&
+                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.8.0.exe") == new Version(5,8,0,0) &&
                     UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v99999.exe") == null, updateText);
                 // v5.3 audit checks
                 var auditFails = FriendlyError.SelfTest();
@@ -1605,7 +1605,7 @@ public static class Program
                     WebModels.MatchCatalog("plant")?.Name == "DiffuseTransmissionPlant" &&
                     WebModels.MatchCatalog("engine")?.Name == "2CylinderEngine" &&
                     WebModels.PremiumRoute("what is a plane") == null &&
-                    WebModels.RealisticQuery("realistic train") == null &&
+                    WebModels.RealisticQuery("realistic train") == "train locomotive" &&
                     WebModels.RealisticQuery("realistic ship") == null &&
                     WebModels.RealisticQuery("realistic house") == null &&
                     WebModels.RealisticQuery("realistic phone") == null &&
@@ -1826,6 +1826,187 @@ public static class Program
                     $"rocketTris={rocket57.TriangleCount} " +
                     $"solidParts={solidParts}/{totalParts}");
             }
+
+            // v5.8 online search + quantized loader + train premium.
+            // Structure lock unchanged: normal object = old structure,
+            // solar structure only for solar system (checked above).
+            {
+                // Mock 3dassets.dev search ranking (offline, exact):
+                // CC0 elephant wins; seal/draco/non-CC0/scene refused.
+                string mockJson = "{\"data\":[" +
+                    "{\"title\":\"African elephant with trunk raised (Savanna)\",\"slug\":\"elephant-1\",\"cdnUrl\":\"https://cdn.3dassets.dev/assets/6565/v1/model.glb\",\"license\":{\"slug\":\"cc0-1.0\"},\"category\":{\"slug\":\"animals\"},\"stats\":{\"triangles\":4763,\"fileSize\":226000,\"hasDraco\":false,\"hasMeshopt\":false}}," +
+                    "{\"title\":\"southern elephant seal (Arctic)\",\"slug\":\"seal-1\",\"cdnUrl\":\"https://cdn.3dassets.dev/assets/6074/v1/model.glb\",\"license\":{\"slug\":\"cc0-1.0\"},\"category\":{\"slug\":\"animals\"},\"stats\":{\"triangles\":3024,\"fileSize\":144000,\"hasDraco\":false,\"hasMeshopt\":false}}," +
+                    "{\"title\":\"Elephant draco (X)\",\"slug\":\"e-draco\",\"cdnUrl\":\"https://cdn.3dassets.dev/assets/9/v1/model.glb\",\"license\":{\"slug\":\"cc0-1.0\"},\"category\":{\"slug\":\"animals\"},\"stats\":{\"triangles\":3000,\"fileSize\":100000,\"hasDraco\":true,\"hasMeshopt\":false}}," +
+                    "{\"title\":\"Elephant paid (X)\",\"slug\":\"e-paid\",\"cdnUrl\":\"https://cdn.3dassets.dev/assets/10/v1/model.glb\",\"license\":{\"slug\":\"cc-by-4.0\"},\"category\":{\"slug\":\"animals\"},\"stats\":{\"triangles\":3000,\"fileSize\":100000,\"hasDraco\":false,\"hasMeshopt\":false}}," +
+                    "{\"title\":\"Elephant scene kit (X)\",\"slug\":\"e-scene\",\"cdnUrl\":\"https://cdn.3dassets.dev/assets/11/v1/model.glb\",\"license\":{\"slug\":\"cc0-1.0\"},\"category\":{\"slug\":\"environments\"},\"stats\":{\"triangles\":3000,\"fileSize\":100000,\"hasDraco\":false,\"hasMeshopt\":false}}" +
+                    "]}";
+                var ranked = WebModels.RankAssetsDev("elephant", mockJson);
+                bool rankOk = ranked.Count >= 1 &&
+                    ranked[0].Name.Contains("African elephant") &&
+                    ranked.All(e => !e.Name.Contains("seal") &&
+                        !e.Name.Contains("draco") && !e.Name.Contains("paid")) &&
+                    WebModels.HostAllowed("https://cdn.3dassets.dev/assets/1/v1/model.glb") &&
+                    WebModels.HostAllowed("https://3dassets.dev/api/v1/assets?q=train") &&
+                    !WebModels.HostAllowed("https://evil.example.com/model.glb");
+                Check("v580-online-search-rank", rankOk,
+                    string.Join(" | ", ranked.Select(e => e.Name)));
+                bool routeOk =
+                    WebModels.PremiumRoute("show me a train")?.query == "train locomotive" &&
+                    WebModels.PremiumRoute("show locomotive")?.query == "train locomotive" &&
+                    WebModels.OnlineRoute("show me a guitar")?.query == "guitar" &&
+                    WebModels.OnlineRoute("show a ship")?.query == "ship" &&
+                    WebModels.OnlineRoute("show me a phone")?.query == "phone" &&
+                    WebModels.OnlineRoute("show earth") == null &&
+                    WebModels.OnlineRoute("what is a train") == null &&
+                    WebModels.OnlineRoute("solor system") == null &&
+                    HologramCommands.UnknownCandidate("show me an elephant") == "elephant";
+                Check("v580-online-route", routeOk,
+                    $"train={WebModels.PremiumRoute("show me a train")?.query} " +
+                    $"guitar={WebModels.OnlineRoute("show me a guitar")?.query}");
+                // Synthetic KHR_mesh_quantization GLB: int16-normalized
+                // POSITION, int8-normalized NORMAL, uint16-normalized
+                // TEXCOORD, node scale [2,3,1] -> dims ratio Y:X = 3:2.
+                {
+                    var bin = new MemoryStream();
+                    void W16(short v) => bin.Write(BitConverter.GetBytes(v));
+                    void WU16(ushort v) => bin.Write(BitConverter.GetBytes(v));
+                    long posOff = bin.Position;
+                    foreach (var (x, y) in new[] { (-32767, -32767), (32767, -32767),
+                                                   (32767, 32767), (-32767, 32767) })
+                    { W16((short)x); W16((short)y); W16(0); }
+                    long posLen = bin.Position - posOff;
+                    long nOff = bin.Position;
+                    for (int i = 0; i < 4; i++) { bin.WriteByte(0); bin.WriteByte(0); bin.WriteByte(127); }
+                    while (bin.Position % 4 != 0) bin.WriteByte(0);
+                    long nLen = 12;
+                    long uvOff = bin.Position;
+                    foreach (var (u, v) in new[] { (0, 0), (65535, 0), (65535, 65535), (0, 65535) })
+                    { WU16((ushort)u); WU16((ushort)v); }
+                    long uvLen = bin.Position - uvOff;
+                    long idxOff = bin.Position;
+                    foreach (ushort i in new ushort[] { 0, 1, 2, 0, 2, 3 }) WU16(i);
+                    long idxLen = bin.Position - idxOff;
+                    byte[] binBytes = bin.ToArray();
+                    string qJson = "{\"asset\":{\"version\":\"2.0\"}," +
+                        "\"extensionsUsed\":[\"KHR_mesh_quantization\"]," +
+                        "\"extensionsRequired\":[\"KHR_mesh_quantization\"]," +
+                        "\"scene\":0,\"scenes\":[{\"nodes\":[0]}]," +
+                        "\"nodes\":[{\"mesh\":0,\"scale\":[2,3,1]}]," +
+                        "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2},\"indices\":3}]}]," +
+                        "\"accessors\":[" +
+                        $"{{\"bufferView\":0,\"componentType\":5122,\"count\":4,\"type\":\"VEC3\",\"normalized\":true,\"min\":[-1,-1,0],\"max\":[1,1,0]}}," +
+                        "{\"bufferView\":1,\"componentType\":5120,\"count\":4,\"type\":\"VEC3\",\"normalized\":true}," +
+                        "{\"bufferView\":2,\"componentType\":5123,\"count\":4,\"type\":\"VEC2\",\"normalized\":true}," +
+                        "{\"bufferView\":3,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"}]," +
+                        "\"bufferViews\":[" +
+                        $"{{\"buffer\":0,\"byteOffset\":{posOff},\"byteLength\":{posLen}}}," +
+                        $"{{\"buffer\":0,\"byteOffset\":{nOff},\"byteLength\":{nLen}}}," +
+                        $"{{\"buffer\":0,\"byteOffset\":{uvOff},\"byteLength\":{uvLen}}}," +
+                        $"{{\"buffer\":0,\"byteOffset\":{idxOff},\"byteLength\":{idxLen}}}]," +
+                        $"\"buffers\":[{{\"byteLength\":{binBytes.Length}}}]}}";
+                    byte[] jsonBytes = System.Text.Encoding.UTF8.GetBytes(qJson);
+                    while (jsonBytes.Length % 4 != 0)
+                        jsonBytes = jsonBytes.Append((byte)' ').ToArray();
+                    byte[] padBin = binBytes;
+                    while (padBin.Length % 4 != 0) padBin = padBin.Append((byte)0).ToArray();
+                    using var glbMs = new MemoryStream();
+                    glbMs.Write(System.Text.Encoding.ASCII.GetBytes("glTF"));
+                    glbMs.Write(BitConverter.GetBytes(2u));
+                    glbMs.Write(BitConverter.GetBytes(
+                        (uint)(12 + 8 + jsonBytes.Length + 8 + padBin.Length)));
+                    glbMs.Write(BitConverter.GetBytes((uint)jsonBytes.Length));
+                    glbMs.Write(System.Text.Encoding.ASCII.GetBytes("JSON"));
+                    glbMs.Write(jsonBytes);
+                    glbMs.Write(BitConverter.GetBytes((uint)padBin.Length));
+                    glbMs.Write(new byte[] { 0x42, 0x49, 0x4E, 0x00 });
+                    glbMs.Write(padBin);
+                    byte[] qBytes = glbMs.ToArray();
+                    var (qValid, qErr, qTris) = WebModels.ValidateGlb(qBytes);
+                    string qPath = Path.Combine(JarvisCore.DataDir, "quantized-test.glb");
+                    File.WriteAllBytes(qPath, qBytes);
+                    var qMesh = GltfLoader.Load(qPath);
+                    bool qOk = qValid && qTris == 2 && qMesh.TriangleCount == 2 &&
+                        qMesh.Dimensions.Y > qMesh.Dimensions.X * 1.4f &&
+                        qMesh.Parts.All(pt => pt.N.Count == pt.V.Count &&
+                            pt.UV.All(uv => uv.X is >= 0f and <= 1f));
+                    Check("v580-quantized-loader", qOk,
+                        $"valid={qValid} err={qErr} tris={qMesh.TriangleCount} dims={qMesh.Dimensions}");
+                }
+                // Live train premium model (CC0, quantized) + render.
+                {
+                    var store580 = new ModelStore();
+                    var trainRes = WebModels.FetchAsync("train locomotive", store580)
+                        .GetAwaiter().GetResult();
+                    Mesh? trainMesh = trainRes.Path != null
+                        ? GltfLoader.LoadCached(trainRes.Path) : null;
+                    bool trainOk = trainRes.Ok && trainMesh != null &&
+                        trainMesh.TriangleCount == 10052 &&
+                        trainMesh.Dimensions.Z > trainMesh.Dimensions.Y * 2.5f &&
+                        trainMesh.Dimensions.Y > trainMesh.Dimensions.X &&
+                        (trainRes.License.Contains("CC0") || trainRes.FromCache);
+                    Check("v580-train-premium-quantized", trainOk,
+                        $"ok={trainRes.Ok} cache={trainRes.FromCache} " +
+                        $"tris={trainMesh?.TriangleCount} dims={trainMesh?.Dimensions} " +
+                        $"src={trainRes.Source} msg={trainRes.Message}");
+                    if (trainMesh != null)
+                    {
+                        var hsT = new HologramState();
+                        hsT.Show(trainMesh, "train (electric freight locomotive)");
+                        hsT.Build = 1f; hsT.SpinPaused = true; hsT.StillTime = 1f;
+                        using var tt = new CanvasRenderTarget(device, 1920, 1080, 96);
+                        using (var ds = tt.CreateDrawingSession())
+                            scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                                       drawCards: true, assets: assets, holo: hsT, holoQuality: "High");
+                        string tOut = Path.Combine(JarvisCore.DataDir, "render-train-premium.png");
+                        tt.SaveAsync(tOut, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                        Check("render-train-premium.png",
+                            File.Exists(tOut) && new FileInfo(tOut).Length > 10000 && !hsT.IsSolar,
+                            $"{new FileInfo(tOut).Length} bytes tris={trainMesh.TriangleCount} solar={hsT.IsSolar}");
+                    }
+                }
+                // Live unknown object: elephant is NOT in the 61-object
+                // library -> online search -> download -> library -> show.
+                {
+                    var store580 = new ModelStore();
+                    var eleRes = WebModels.FetchAsync("elephant", store580)
+                        .GetAwaiter().GetResult();
+                    Mesh? eleMesh = eleRes.Path != null
+                        ? GltfLoader.LoadCached(eleRes.Path) : null;
+                    bool eleOk = eleRes.Ok && eleMesh != null &&
+                        eleMesh.TriangleCount > 500 &&
+                        eleRes.Source != "Jarvis procedural premium" &&
+                        File.Exists(Path.Combine(WebModels.LibraryDir(store580), "elephant.json"));
+                    Check("v580-unknown-online-elephant", eleOk,
+                        $"ok={eleRes.Ok} cache={eleRes.FromCache} " +
+                        $"tris={eleMesh?.TriangleCount} dims={eleMesh?.Dimensions} " +
+                        $"src={eleRes.Source} lic={eleRes.License}");
+                    if (eleMesh != null)
+                    {
+                        var hsE = new HologramState();
+                        hsE.Show(eleMesh, "elephant");
+                        hsE.Build = 1f; hsE.SpinPaused = true; hsE.StillTime = 1f;
+                        using var et = new CanvasRenderTarget(device, 1920, 1080, 96);
+                        using (var ds = et.CreateDrawingSession())
+                            scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                                       drawCards: true, assets: assets, holo: hsE, holoQuality: "High");
+                        string eOut = Path.Combine(JarvisCore.DataDir, "render-elephant-online.png");
+                        et.SaveAsync(eOut, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                        Check("render-elephant-online.png",
+                            File.Exists(eOut) && new FileInfo(eOut).Length > 10000 && !hsE.IsSolar,
+                            $"{new FileInfo(eOut).Length} bytes tris={eleMesh.TriangleCount}");
+                    }
+                }
+                {
+                    var stN = new HologramState();
+                    HologramCommands.TryHandle("show rocket", stN, new ModelStore());
+                    var stS = new HologramState();
+                    HologramCommands.TryHandle("solor system", stS, new ModelStore());
+                    Check("old-structure-v580",
+                        stN.Active && !stN.IsSolar && stS.IsSolar,
+                        $"normalSolar={stN.IsSolar} solarSolar={stS.IsSolar}");
+                }
+            }
+
             // object renders: solid mesh centre must be non-blank/varied
             foreach (var (obj, brightMin) in new (string, int)[]
             {

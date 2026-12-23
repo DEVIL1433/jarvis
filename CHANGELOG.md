@@ -3,6 +3,16 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.8.0] - 2026-12-23
+
+### Added
+- Online hologram search: any object not in the library is searched online first and shown. Sources: 3dassets.dev public CC0 search API (no key, title must really match the object, Draco/Meshopt/non-CC0/scene results refused), Khronos glTF Sample Assets, three.js examples, BabylonJS Assets and NASA 3D Resources GitHub indexes. Downloads are validated (https host allowlist with redirect recheck and SSRF-pinned connections, `.glb` only, size/triangle caps, GLB magic/version/length, no external buffer/image references, no Draco/Meshopt/KTX2), saved into the local library with source/licence/SHA256 metadata, and open offline next time. Known procedural objects (train/guitar/ship/phone/house etc.) also search online first; the procedural mesh is only the honest fallback, never labelled as a real model.
+- `KHR_mesh_quantization` loader support: int8/int16/uint8/uint16 normalized and raw POSITION/NORMAL/TEXCOORD accessors, sparse accessors, and node scale/translation dequantization, unlocking quantized CC0 models.
+- Train premium route: real CC0 electric freight locomotive from 3dassets.dev (10,052 triangles, quantized positions, pantographs/bogies/louvres), preseeded into the library.
+
+### Changed
+- Normal holograms keep the old structure (blue core home scene, Agenda/Memory/System/Clock cards, object centre platform, top toolbar, MODEL INFO, right glass chat, Ask pill); the solar structure stays only for the solar system.
+
 ## [5.7.0] - 2026-12-22
 
 ### Changed

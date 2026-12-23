@@ -198,6 +198,10 @@
             <ToggleSwitch x:Name="AutoRotateToggle" Header="Auto-rotate hologram object"/>
             <ToggleSwitch x:Name="RealisticModeToggle" Header="Realistic mode default (off = hologram mode)"/>
             <ToggleSwitch x:Name="WebModelsToggle" Header="Web models — unknown object: search web, download free model, add to library"/>
+            <TextBox x:Name="LibraryCapBox" Header="Downloaded model library cap (MB, default 500 — oldest unused auto-deleted)"/>
+            <TextBox x:Name="LibraryMaxItemsBox" Header="Downloaded model library max models (default 60)"/>
+            <TextBlock x:Name="LibraryStateText" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <Button Content="Clear downloaded model cache (pinned/imported/built-in stay)" Click="OnClearModelCache"/>
             <ToggleSwitch x:Name="AvatarToggle" Header="Avatar mode — 3D man/woman at centre with lip-sync (off = blue core, default)"/>
             <ComboBox x:Name="AvatarWhoBox" Header="Avatar">
               <ComboBoxItem Content="Man (shirt + pant)"/><ComboBoxItem Content="Woman (shirt + pant)"/>

@@ -619,6 +619,95 @@ public sealed partial class MainWindow : Window
             SpeakReply(solarReply);
             return;
         }
+        // v5.8.1 library size commands (cap/LRU in WebModels)
+        if (lowTrim is "library size" or "model library size" or
+            "hologram library size" or "downloaded models size")
+        {
+            string libReply = WebModels.LibraryStatusText(_models);
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", libReply);
+            SetReply("[Hologram] " + libReply, libReply);
+            _state = JarvisState.Speaking; SpeakReply(libReply);
+            return;
+        }
+        if (lowTrim is "clear model cache" or "clear downloaded models" or
+            "clear hologram cache" or "clear library cache")
+        {
+            var (libBytes, libCount) = WebModels.LibraryStats(_models);
+            bool okClear = await ConfirmAsync("clear_model_cache",
+                $"Delete {libCount} downloaded hologram model(s) " +
+                $"({libBytes / 1048576.0:F1} MB)? Pinned, imported and " +
+                "built-in objects stay. They can download again later.",
+                "models\\library");
+            string clearReply;
+            if (okClear)
+            {
+                int removed = WebModels.ClearDownloadedLibrary(_models);
+                clearReply = $"Model cache cleared, Sir. Removed {removed} " +
+                    "downloaded model(s). " +
+                    WebModels.LibraryStatusText(_models);
+            }
+            else clearReply = "Model cache not cleared, Sir.";
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", clearReply);
+            SetReply("[Hologram] " + clearReply, clearReply);
+            _state = JarvisState.Speaking; SpeakReply(clearReply);
+            return;
+        }
+        // v5.8.1 GENERAL object objIntent, local before brain/tool:
+        // any visual ask (show/diagram/picture/look like/dekhao,
+        // typos, broken grammar) resolves to the canonical object
+        // Jarvis understands, then premium/online/procedural route
+        // shows it in the OLD structure. No per-object manual add.
+        {
+            var objIntent = WebModels.ResolveObjectIntent(originalQ) ??
+                         WebModels.ResolveObjectIntent(q);
+            if (objIntent != null)
+            {
+                if (objIntent.Confidence < 0.65)
+                {
+                    string askReply = "Sir, object ta clear bujhlam na. " +
+                        "Exact name ta bolo, ami hologram dekhai. " +
+                        "Nothing downloaded.";
+                    JarvisCore.SaveChat("user", originalQ);
+                    JarvisCore.SaveChat("jarvis", askReply);
+                    SetReply("[Hologram] " + askReply, askReply);
+                    _state = JarvisState.Speaking; SpeakReply(askReply);
+                    return;
+                }
+                var earlyPremium = WebModels.PremiumRoute(q) ??
+                    WebModels.PremiumRoute("show " + objIntent.Canonical);
+                if (earlyPremium is { } ep)
+                {
+                    if (ep.realistic ||
+                        low.Contains("realistic") || low.Contains("premium"))
+                        _holo.Mode = HoloMode.Realistic;
+                    await HandleWebModelAsync(q, ep.query, ep.label);
+                    return;
+                }
+                string canon = objIntent.Canonical;
+                bool stayProcedural = canon is "earth" or "globe" or
+                    "world" or "moon" or "sun" or "mars" or "jupiter" or
+                    "saturn" or "planet" or "brain" or "galaxy" or
+                    "asteroid" or "black hole" or "solar system" or
+                    "cube" or "sphere" or "torus" or "star" or "dna" or
+                    "atom" or "music note" or "taj mahal" or "robot";
+                if (stayProcedural &&
+                    HologramCommands.TryHandle("show " + canon, _holo,
+                        _models) is string stayReply)
+                {
+                    ApplyShowModifiers(q);
+                    _morphTarget = 1; _state = JarvisState.Object;
+                    JarvisCore.SaveChat("user", originalQ);
+                    JarvisCore.SaveChat("jarvis", stayReply);
+                    SetReply("[Hologram] " + stayReply, stayReply);
+                    SpeakReply(stayReply);
+                    return;
+                }
+                await HandleWebModelAsync(q, objIntent.Query, objIntent.Label);
+                return;
+            }
+        }
         if (low is "settings" or "open settings" or "setting") { OpenSettings(); SetReply("[Local] Settings open, Sir.", "Settings open, Sir."); return; }
         // v5.2 avatar / core mode commands (local, before brain)
         {
@@ -1049,6 +1138,11 @@ public sealed partial class MainWindow : Window
         foreach (string k in new[] { "plane", "glasses", "chair", "sofa",
                      "watch", "camera", "lamp", "cup", "truck", "house" })
             if (l.Contains(k)) return k;
+        if (l.Contains("iron") || l.Contains("armor") ||
+            l.Contains("armour")) return "armor";
+        if (l.Contains("superhero") || l.Contains("spider") ||
+            l.Contains("super") || l.Contains("batman") ||
+            l.Contains("hulk") || l.Contains("thor")) return "robot";
         if (l.Contains("plant")) return "tree";
         if (l.Contains("vase") || l.Contains("flower")) return "cup";
         if (l.Contains("robot") || l.Contains("human") ||
@@ -2321,6 +2415,9 @@ public sealed partial class MainWindow : Window
         _holoSettings = HologramSettings.Load();
         AutoRotateToggle.IsOn = _holoSettings.AutoRotate;
         WebModelsToggle.IsOn = _holoSettings.WebModels;
+        LibraryCapBox.Text = _holoSettings.LibraryCapMB.ToString();
+        LibraryMaxItemsBox.Text = _holoSettings.LibraryMaxItems.ToString();
+        LibraryStateText.Text = WebModels.LibraryStatusText(_models, _holoSettings);
         AvatarToggle.IsOn = _holoSettings.AvatarMode;
         AvatarWhoBox.SelectedIndex = _holoSettings.AvatarWho == "woman" ? 1 : 0;
         RealisticModeToggle.IsOn = _holoSettings.Mode == "realistic";
@@ -2427,6 +2524,14 @@ public sealed partial class MainWindow : Window
         _tools = null; // reload settings on next tool call
         _holoSettings.AutoRotate = AutoRotateToggle.IsOn;
         _holoSettings.WebModels = WebModelsToggle.IsOn;
+        if (int.TryParse(LibraryCapBox.Text.Trim(), out int capMb))
+            _holoSettings.LibraryCapMB = Math.Clamp(capMb, 50, 5000);
+        if (int.TryParse(LibraryMaxItemsBox.Text.Trim(), out int capItems))
+            _holoSettings.LibraryMaxItems = Math.Clamp(capItems, 5, 500);
+        LibraryCapBox.Text = _holoSettings.LibraryCapMB.ToString();
+        LibraryMaxItemsBox.Text = _holoSettings.LibraryMaxItems.ToString();
+        WebModels.EnforceLibraryCap(_models, _holoSettings);
+        LibraryStateText.Text = WebModels.LibraryStatusText(_models, _holoSettings);
         _holoSettings.Mode = RealisticModeToggle.IsOn ? "realistic" : "hologram";
         _holo.Mode = RealisticModeToggle.IsOn ? HoloMode.Realistic : HoloMode.Hologram;
         _holoSettings.Quality = QualityBox.SelectedIndex switch { 0 => "Low", 1 => "Medium", _ => "High" };
@@ -2554,6 +2659,23 @@ public sealed partial class MainWindow : Window
         catch (Exception ex) { SettingsStatus.Text = "Voice test failed: " + FriendlyError.Safe(ex); }
     }
 
+    async void OnClearModelCache(object sender, RoutedEventArgs e)
+    {
+        var (libBytes, libCount) = WebModels.LibraryStats(_models);
+        bool okClear = await ConfirmAsync("clear_model_cache",
+            $"Delete {libCount} downloaded hologram model(s) " +
+            $"({libBytes / 1048576.0:F1} MB)? Pinned, imported and " +
+            "built-in objects stay.",
+            "models\\library");
+        if (okClear)
+        {
+            int removed = WebModels.ClearDownloadedLibrary(_models);
+            SettingsStatus.Text =
+                $"Model cache cleared, Sir. Removed {removed} model(s).";
+        }
+        LibraryStateText.Text =
+            WebModels.LibraryStatusText(_models, _holoSettings);
+    }
     void OnSend(object sender, RoutedEventArgs e) => Send();
     void OnAskKey(object sender, KeyRoutedEventArgs e)
     {

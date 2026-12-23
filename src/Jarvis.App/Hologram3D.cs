@@ -23,6 +23,11 @@ public sealed class HologramSettings
     public string Quality { get; set; } = "High"; // Low | Medium | High
     public bool AutoRotate { get; set; } = true;
     public bool WebModels { get; set; } = true; // v2.8 web model library
+    // v5.8.1 downloaded-model library size control (Settings):
+    // LRU auto-delete oldest unused over cap; pinned/imported/
+    // built-in never deleted. Defaults 500 MB / 60 models.
+    public int LibraryCapMB { get; set; } = 500;
+    public int LibraryMaxItems { get; set; } = 60;
     public string Mode { get; set; } = "hologram"; // v3.0 hologram | realistic
     // v5.2 avatar centre (default OFF: locked blue core stays default)
     public bool AvatarMode { get; set; } = false;
@@ -237,6 +242,7 @@ public static class HologramCommands
         ["boat"] = "ship", ["chopper"] = "helicopter", ["lorry"] = "truck",
         ["spectacles"] = "glasses", ["soccer ball"] = "football", ["ball"] = "football",
         ["couch"] = "sofa", ["railway"] = "train", ["photo camera"] = "camera",
+        ["iron man"] = "armor", ["armour"] = "armor",
     };
     public static readonly Dictionary<string, Color> Colors = new()
     {
@@ -257,6 +263,8 @@ public static class HologramCommands
     {
         "show", "create", "make", "build", "display", "draw", "hologram",
         "dekhao", "dakhao", "kholo", "chalao",
+        // v5.8.1 "show me a diagram/picture of X" = hologram of X
+        "diagram", "picture", "photo", "image",
     };
     // Filler ignored around the object. NOTE: lock/look/like are within
     // edit-distance 1 of clock/book/bike, so they must be excluded
@@ -267,6 +275,8 @@ public static class HologramCommands
         "like", "looks", "looking", "mujhe", "mujko", "ek", "ekta", "ta",
         "ti", "karo", "kor", "dao", "ekhon", "to", "for", "of", "with",
         "and", "in", "on", "at", "is", "it", "this", "that",
+        "diagram", "picture", "photo",
+        "image", "amar", "amake", "chai",
     };
 
     // First known object (50 library + aliases) anywhere in the tokens.
@@ -315,25 +325,14 @@ public static class HologramCommands
     // this to search the web model library before giving up.
     public static string? UnknownCandidate(string q)
     {
-        string t = Clean(Fuzzy.Fix(q.Trim()));
-        string[] tokens = t.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        if (!tokens.Any(tok => ShowVerbs.Contains(tok))) return null;
-        if (FindObject(tokens) != null) return null;
-        var rest = tokens.Where(tok => !ShowVerbs.Contains(tok) &&
-            !Filler.Contains(tok) && !Colors.ContainsKey(tok) &&
-            tok is not ("bigger" or "smaller" or "big" or "small" or
-                        "large" or "wireframe" or "solid" or "realistic" or
-                        "premium" or "detailed" or "professional")).ToList();
-        string candidate = string.Join(" ", rest.Take(3)).Trim();
-        var notObject = new HashSet<string>
-        {
-            "weather", "news", "time", "date", "settings", "chat", "core",
-            "downloads", "desktop", "documents", "reminders", "notes",
-            "tasks", "skills", "plugins", "memory", "agenda", "file",
-            "folder", "note", "model", "models", "objects", "it", "me",
-        };
-        return candidate.Length is > 0 and <= 40 &&
-               !rest.Any(tok => notObject.Contains(tok)) ? candidate : null;
+        // v5.8.1 general intent: canonical object name only, never
+        // a garbage phrase ('how iroman look like, show diagram'
+        // resolves via PremiumRoute iron man, not 'how woman').
+        var intent = WebModels.ResolveObjectIntent(q);
+        if (intent == null || intent.Confidence < 0.65) return null;
+        if (MeshLibrary.Builders.ContainsKey(intent.Canonical))
+            return null; // known object: premium/online/procedural route
+        return intent.Query;
     }
 
     // v5.5.1 solar intent, local BEFORE brain: dynamo typed
@@ -408,7 +407,8 @@ public static class HologramCommands
                    (downloaded.Length > 0
                        ? ". Downloaded web models: " + string.Join(", ", downloaded)
                        : "") +
-                   ". Say 'show me a car', or any other thing and I search the web for a free model.";
+                   ". " + WebModels.LibraryStatusText(models) +
+                   " Say 'show me a car', or any other thing and I search the web for a free model.";
         }
         // ---- v5.5 solar system controls / planet select ----
         if (holo.IsSolar)

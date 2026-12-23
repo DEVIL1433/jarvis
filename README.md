@@ -41,9 +41,9 @@ and keeps it in its own library for instant offline use next time.
 | --- | --- |
 | **Hologram UI** | Blue (default) and orange glass themes, floating Agenda / Memory / System / Clock cards, glass chat panel with bubbles, timestamps and scroll, window mode with `F11` fullscreen toggle, tray icon, `Ctrl+Space` show/hide from any app |
 | **Brain** | All AI keys: pick **Gemini, OpenAI, Claude (Anthropic), Groq, OpenRouter, DeepSeek, Mistral** or any **custom OpenAI-compatible** endpoint in Settings/first-run wizard — per-provider encrypted (DPAPI) key + model, custom base URL, Test brain, delete key, real token streaming, vision only on supported provider/model. Local Ollama (`llama3.2:3b`) + offline knowledge fallback, local intents first, last-12-turn history in SQLite. Questions never run tools; real web search via `search online …` |
-| **Understanding** | Typo-tolerant commands, broken grammar and roman Bengali/Hindi mix (`seting open karo`, `sho me a care`), showing “Understood as: …” while keeping remembered facts and passwords verbatim |
+| **Understanding** | Typo-tolerant commands, broken grammar and roman Bengali/Hindi mix (`seting open karo`, `sho me a care`), general object intent for any visual ask (`how iroman look like, show me a diagram`, `elefant dekhao`) with honest X-style fallback for copyrighted characters, showing “Understood as: …” while keeping remembered facts and passwords verbatim |
 | **Voice** | Wake word (“Jarvis, …”), push-to-talk, local Whisper speech recognition, Piper text-to-speech replies with barge-in |
-| **3D holograms** | 61 built-in objects + web model library (unknown object → search → validated `.glb` → show → cache offline). Premium GLB car and normal man/woman, Hologram and Realistic modes, drag rotate / wheel zoom / right-drag pan, front/back/left/right/top/bottom views, wireframe, colour and size commands, model info panel, adaptive LOD for smooth rotation on integrated GPUs |
+| **3D holograms** | 62 built-in objects + web model library (unknown object → generic online search → validated `.glb` → show → cache offline, 500 MB / 60-model LRU cap in Settings, dedupe, `library size` / `clear model cache`). Premium GLB car and normal man/woman, Hologram and Realistic modes, drag rotate / wheel zoom / right-drag pan, front/back/left/right/top/bottom views, wireframe, colour and size commands, model info panel, adaptive LOD for smooth rotation on integrated GPUs |
 | **System control** | Full PC control, approval-gated: open any installed app, windows/type/click/media, file ops, Gmail read/summarize/send (prepare → confirm), visit/read/summarize websites, Facebook/Instagram post (prepare → confirm), market quotes + watchlist + paper trade (real trade prepare-only, no broker = no order). Permission Safe/Normal/Full, emergency stop `Ctrl+Shift+Esc` / `stop all`, audit log. Shell/admin blocked |
 | **Windows tools** | App/folder opening, system status, volume, reminders, notes, file search — with an approval policy: risky actions need Approve/Deny, shell is blocked, every tool call is audit-logged |
 | **Agents & memory** | `remember that …`, memory search, chat search, multi-step agents with per-step approval, routines and JSON skills |
@@ -53,7 +53,7 @@ and keeps it in its own library for instant offline use next time.
 
 ## 🚀 Install
 
-1. Download **`JarvisNew-Setup-v5.8.0.exe`** from the
+1. Download **`JarvisNew-Setup-v5.8.1.exe`** from the
    [latest release](https://github.com/DEVIL1433/jarvis/releases/latest).
 2. Run it — it installs for your user only, no admin password needed.
 3. Open **Jarvis New** from the Desktop shortcut.

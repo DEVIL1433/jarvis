@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
 namespace Jarvis.App;
@@ -217,6 +218,306 @@ public static class WebModels
         ["railway"] = ("train locomotive", "train (electric freight locomotive)"),
     };
 
+    // ============================================================
+    // v5.8.1 GENERAL object intent (dynamo: "bar bar manually add
+    // thik na, Jarvis nije bujhuk ami ki chaichi" - do not manually
+    // add every object; Jarvis must understand what I want, and
+    // adding everything to the library makes file size big).
+    // So: NO per-object model routes are needed for a new object.
+    // Any visual ask (show / diagram / picture / look like /
+    // dekhao, typos, broken grammar, roman Bengali filler, token
+    // order) is resolved to a canonical object name with a
+    // confidence, then the generic online search below finds a
+    // free model for THAT name. A small spelling dictionary of
+    // common nouns (text only, no models) + phonetic key + edit
+    // distance with first-letter/phonetic guard fixes misspellings
+    // (elefant->elephant, dinosor->dinosaur, helcopter->
+    // helicopter) while a misspelled proper name can never become
+    // a different common noun (iroman -/-> woman: different first
+    // letter, different phonetic key, *man proper-name guard).
+    // Ambiguous/low-confidence corrections never download junk.
+    // ============================================================
+    public sealed record ObjectIntent(string Query, string Label,
+        double Confidence, bool Branded, string Canonical);
+
+    static readonly HashSet<string> IntentStop = new()
+    {
+        "settings", "setting", "chat", "core", "weather", "news",
+        "time", "date", "agenda", "memory", "memories", "file",
+        "files", "folder", "downloads", "desktop", "documents",
+        "reminders", "reminder", "notes", "note", "tasks", "skills",
+        "plugins", "battery", "volume", "brightness", "theme",
+        "avatar", "library", "cache", "model", "models", "objects",
+        "object", "hello", "hi", "help", "tools", "status",
+        "security", "network", "wifi", "price", "email", "gmail",
+        "inbox", "facebook", "instagram", "music", "song", "video",
+        "window", "screen", "screenshot", "clipboard", "password",
+        "update", "version", "about", "setup", "quit", "lock",
+        "shutdown", "restart", "sleep", "mute", "unmute", "timer",
+        "alarm", "calendar", "call", "message", "search", "google",
+        "online", "website", "app", "apps", "list", "open", "close",
+        "hide", "export", "clear", "delete", "forget", "remember",
+        "explain", "what", "why", "when", "where", "who", "how",
+        "training", "watchlist", "portfolio", "briefing", "named", "history",
+        "name", "website", "chart", "graph", "report", "code",
+        "tell", "give", "want", "need", "please", "thanks",
+    };
+    static readonly HashSet<string> IntentFiller = new()
+    {
+        "a", "an", "the", "me", "my", "amar", "amake", "mujhe",
+        "mujko", "ek", "ekta", "ta", "ti", "to", "for", "of",
+        "with", "and", "in", "on", "at", "is", "it", "this",
+        "that", "does", "do", "did", "look", "looks", "looking",
+        "like", "diagram", "picture", "photo", "image", "pic",
+        "show", "display", "create", "make", "build", "draw",
+        "hologram", "dekhao", "dakhao", "kholo", "chalao", "karo",
+        "kor", "dao", "ekhon", "chai", "sir", "jarvis", "please",
+        "realistic", "premium", "detailed", "professional", "real",
+        "bigger", "smaller", "big", "small", "large", "wireframe",
+        "solid", "normal", "style", "3d", "model",
+    };
+    // Spelling dictionary ONLY (common object/animal/vehicle words,
+    // a few KB of text - not models, no file-size growth). Unknown
+    // words not in here still pass through for online search.
+    static readonly string[] CommonNouns =
+    {
+        "elephant", "dinosaur", "giraffe", "zebra", "lion", "tiger",
+        "leopard", "cheetah", "bear", "wolf", "dog", "cat", "cow",
+        "buffalo", "goat", "sheep", "pig", "duck", "chicken", "owl",
+        "eagle", "penguin", "shark", "whale", "dolphin", "octopus",
+        "turtle", "snake", "frog", "butterfly", "spider", "ant",
+        "bee", "dragon", "unicorn", "mermaid", "robot", "android",
+        "superhero", "hero", "knight", "armor", "armour", "helmet",
+        "sword", "shield", "castle", "house", "building", "bridge",
+        "tower", "temple", "mosque", "church", "pyramid", "lighthouse",
+        "windmill", "car", "bus", "truck", "train", "plane",
+        "airplane", "helicopter", "ship", "boat", "bike", "motorbike",
+        "bicycle", "rocket", "satellite", "telescope", "microscope",
+        "phone", "laptop", "computer", "camera", "watch", "glasses",
+        "chair", "table", "sofa", "bed", "lamp", "cup", "book",
+        "guitar", "piano", "violin", "drum", "football", "cricket",
+        "tree", "flower", "plant", "mountain", "river", "waterfall",
+        "island", "volcano", "earth", "moon", "sun", "mars",
+        "jupiter", "saturn", "planet", "galaxy", "star", "heart",
+        "brain", "eye", "hand", "skull", "skeleton", "man",
+        "woman", "human", "person", "girl", "boy", "soldier",
+        "king", "queen", "baby", "doctor", "teacher", "farmer",
+        "apple", "banana", "mango", "orange", "grape", "avocado",
+        "shoe", "dress", "hat", "bag", "key", "clock", "umbrella",
+        "bottle", "box", "cube", "sphere", "cone", "cylinder",
+        "taj", "mahal", "solar", "system", "black", "hole",
+        "batman", "superman", "spiderman", "hulk", "thor",
+    };
+    static readonly Dictionary<string, string> IntentAliases = new()
+    {
+        ["iroman"] = "iron man", ["ironman"] = "iron man",
+        ["iornman"] = "iron man", ["iromman"] = "iron man",
+        ["spider-man"] = "spiderman", ["super-man"] = "superman",
+        ["bat-man"] = "batman", ["tajmahal"] = "taj mahal",
+        ["solarsystem"] = "solar system", ["blackhole"] = "black hole",
+        ["aeroplane"] = "plane", ["aircraft"] = "plane",
+        ["motorcycle"] = "bike", ["bicycle"] = "bike",
+        ["mobile"] = "phone", ["smartphone"] = "phone",
+        ["globe"] = "earth", ["world"] = "earth",
+        ["home"] = "house", ["mug"] = "cup", ["couch"] = "sofa",
+        ["lorry"] = "truck", ["boat"] = "ship",
+        ["chopper"] = "helicopter", ["spectacles"] = "glasses",
+        ["elefant"] = "elephant", ["dinosor"] = "dinosaur",
+        ["helcopter"] = "helicopter",
+    };
+    // Copyrighted characters: exact models are not legally free,
+    // so search a generic style and label honestly "X-style".
+    static readonly Dictionary<string, (string query, string label)>
+        CharacterStyle = new()
+    {
+        ["iron man"] = ("iron man style armor", "Iron Man-style armor"),
+        ["spiderman"] = ("superhero", "Spider-Man-style superhero"),
+        ["superman"] = ("superhero", "Superman-style superhero"),
+        ["batman"] = ("superhero", "Batman-style superhero"),
+        ["hulk"] = ("superhero", "Hulk-style superhero"),
+        ["thor"] = ("superhero", "Thor-style superhero"),
+        ["captain america"] = ("superhero", "Captain America-style superhero"),
+        ["wonder woman"] = ("superhero", "Wonder Woman-style superhero"),
+        ["black panther"] = ("superhero", "Black Panther-style superhero"),
+        ["deadpool"] = ("superhero", "Deadpool-style superhero"),
+        ["wolverine"] = ("superhero", "Wolverine-style superhero"),
+    };
+
+    // Phonetic key: ph=f, ck=k, qu=kw, x=ks, z=s, c=k, collapse
+    // doubles, drop silent trailing e, drop inner vowels after
+    // first letter (elefant/elephant -> elfn t same key).
+    public static string PhoneticKey(string w)
+    {
+        string x = w.ToLowerInvariant()
+            .Replace("ph", "f").Replace("ck", "k").Replace("qu", "kw")
+            .Replace("x", "ks").Replace("z", "s").Replace("c", "k")
+            .Replace("y", "i");
+        x = Regex.Replace(x, @"(.)\1+", "$1");
+        if (x.Length > 3 && x.EndsWith("e")) x = x[..^1];
+        if (x.Length <= 2) return x;
+        return x[0] + Regex.Replace(x[1..], "[aeiou]", "");
+    }
+
+    static HashSet<string> IntentVocab()
+    {
+        var v = new HashSet<string>(CommonNouns);
+        foreach (string k in MeshLibrary.Builders.Keys)
+            foreach (string t in k.Split(' ')) v.Add(t);
+        foreach (var e in Catalog)
+            foreach (string t in Tokens(e.Name + " " + e.Keywords)) v.Add(t);
+        foreach (string k in PremiumObjects.Keys) v.Add(k);
+        foreach (string k in BrandFallback.Keys) v.Add(k);
+        foreach (string k in CharacterStyle.Keys)
+            foreach (string t in k.Split(' ')) v.Add(t);
+        v.RemoveWhere(t => t.Length < 3 || IntentStop.Contains(t) ||
+                           IntentFiller.Contains(t));
+        return v;
+    }
+
+    // Correct one token against the spelling dictionary.
+    // Returns (word, confidence, ambiguous). Guards: first letter
+    // or phonetic key must agree, person nouns need distance 1,
+    // *man proper names are never rewritten to a common noun.
+    static (string word, double conf, bool ambiguous) CorrectToken(
+        string w, HashSet<string> vocab)
+    {
+        if (vocab.Contains(w)) return (w, 1.0, false);
+        if (w.Length > 3 && w.EndsWith("s") &&
+            vocab.Contains(w[..^1])) return (w[..^1], 0.95, false);
+        if (IntentAliases.TryGetValue(w, out var alias))
+            return (alias, 0.95, false);
+        if (w.Length > 4 && w.EndsWith("man"))
+        {
+            // suparman/spidrman -> known character only, else keep
+            foreach (string c in new[] { "superman", "spiderman", "batman" })
+                if (Fuzzy.Levenshtein(w, c) <= 1) return (c, 0.9, false);
+            return (w, 0.8, false); // proper name, search as-is
+        }
+        string pk = PhoneticKey(w);
+        var phon = vocab.Where(v => PhoneticKey(v) == pk &&
+                                    v[0] == w[0]).Distinct().ToList();
+        if (phon.Count == 1) return (phon[0], 0.9, false);
+        if (phon.Count > 1) return (w, 0.4, true);
+        int maxDist = w.Length >= 6 ? 2 : w.Length >= 4 ? 1 : 0;
+        if (maxDist == 0) return (w, 0.75, false);
+        string? best = null; int bestD = int.MaxValue; bool tie = false;
+        foreach (string v in vocab)
+        {
+            if (v[0] != w[0]) continue; // iroman -/-> woman guard
+            if (Math.Abs(v.Length - w.Length) > maxDist) continue;
+            int d = Fuzzy.Levenshtein(w, v);
+            if (d < bestD) { bestD = d; best = v; tie = false; }
+            else if (d == bestD && best != v) tie = true;
+        }
+        if (best == null || bestD > maxDist) return (w, 0.75, false);
+        if (tie) return (w, 0.4, true);
+        if ((best is "woman" or "man" or "human" or "girl" or "lady"
+                or "female" or "person") && bestD > 1)
+            return (w, 0.75, false);
+        return (best, bestD == 1 ? 0.88 : 0.72, false);
+    }
+
+    public static bool IsVisualAsk(string raw)
+    {
+        string t = " " + Regex.Replace(raw.ToLowerInvariant(),
+            @"[^a-z0-9]+", " ") + " ";
+        return Regex.IsMatch(t,
+            @"\b(show|display|create|make|build|draw|dekhao|dakhao|diagram|picture|photo|image|hologram)\b") ||
+            t.Contains(" look like ") || t.Contains(" looks like ") ||
+            t.Contains(" lock like ");
+    }
+
+    // Resolve any visual ask to a canonical object, or null when
+    // it is not an object ask (settings/chat/weather/questions).
+    public static ObjectIntent? ResolveObjectIntent(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        string low = raw.ToLowerInvariant();
+        string[] allTok = Regex.Split(low, @"[^a-z0-9-]+")
+            .Where(x => x.Length > 0).ToArray();
+        if (allTok.Length == 0) return null;
+        bool visual = IsVisualAsk(raw);
+        if (!visual && allTok.Any(t => IntentStop.Contains(t)))
+            return null;
+        // Protected command heads never become holograms:
+        // create file / import model / show model / train / scan /
+        // send / post / remind / search / open / list ...
+        if (allTok[0] is "import" or "train" or "scan" or "send" or
+            "post" or "remind" or "search" or "open" or "list" or
+            "delete" or "hash" or "encode" or "decode" or "type" or
+            "visit" or "read" or "summarize" or "summarise")
+            return null;
+        if (allTok.Length >= 2 &&
+            (allTok[1] is "model" or "file" or "training" or
+             "reminder" or "note" or "password" or "website" or
+             "chart" or "report" or "code") &&
+            (allTok[0] is "show" or "create" or "make" or "build" or
+             "display" or "draw"))
+            return null;
+        var vocab = IntentVocab();
+        // Strip filler/question/diagram/show words, keep object words.
+        var rest = allTok.Where(t => !IntentFiller.Contains(t) &&
+            !IntentStop.Contains(t) &&
+            t is not ("red" or "blue" or "green" or "gold" or "golden"
+                or "purple" or "cyan" or "white" or "black" or "pink"
+                or "silver" or "yellow" or "orange")).ToList();
+        // black is part of black hole / black panther: put it back
+        if (allTok.Contains("black") &&
+            (allTok.Contains("hole") || allTok.Contains("panther")))
+            rest.Insert(0, "black");
+        if (rest.Count == 0) return null;
+        if (rest.Count > 4) rest = rest.Take(4).ToList();
+        // Compound joined word: tajmahal / solarsystem / ironman
+        string joined = string.Join("", rest);
+        string? phrase = null; double conf = 1.0; bool ambiguous = false;
+        if (IntentAliases.TryGetValue(joined, out var ja)) phrase = ja;
+        else if (rest.Count == 1 &&
+                 IntentAliases.TryGetValue(rest[0], out var ra))
+            phrase = ra;
+        if (phrase == null)
+        {
+            var corrected = new List<string>();
+            foreach (string tok in rest)
+            {
+                var (word, c, amb) = CorrectToken(tok, vocab);
+                corrected.Add(word);
+                conf = Math.Min(conf, c);
+                ambiguous |= amb;
+            }
+            phrase = string.Join(" ", corrected);
+            // Token order: mahal taj -> taj mahal, system solar ->
+            // solar system (known phrase in either order wins).
+            if (corrected.Count == 2)
+            {
+                string rev = corrected[1] + " " + corrected[0];
+                bool known(string p) => MeshLibrary.Builders.ContainsKey(p) ||
+                    CharacterStyle.ContainsKey(p) ||
+                    p is "taj mahal" or "solar system" or "black hole" ||
+                    PremiumObjects.ContainsKey(p);
+                if (!known(phrase) && known(rev)) phrase = rev;
+            }
+        }
+        phrase = Regex.Replace(phrase.Trim(), @"\s+", " ");
+        if (phrase.Length == 0 || phrase == "system") return null;
+        bool knownObject = MeshLibrary.Builders.ContainsKey(phrase) ||
+            CharacterStyle.ContainsKey(phrase) ||
+            PremiumObjects.ContainsKey(phrase) ||
+            BrandFallback.ContainsKey(phrase) ||
+            phrase.Split(' ').All(t => vocab.Contains(t));
+        // Not visual + not a lone known object = normal question /
+        // command, never hijack it ("what is elephant", "hello").
+        if (!visual && !(allTok.Length <= 3 && knownObject))
+            return null;
+        if (ambiguous) conf = Math.Min(conf, 0.4);
+        if (CharacterStyle.TryGetValue(phrase, out var ch))
+            return new ObjectIntent(ch.query, ch.label, conf, true, phrase);
+        return new ObjectIntent(phrase, phrase, conf, false, phrase);
+    }
+
+    public static bool IsIronManIntent(string raw) =>
+        ResolveObjectIntent(raw)?.Canonical == "iron man";
+
+
     // Objects whose premium version is our textured procedural mesh:
     // never send these to the web catalog (earth/black hole/brain...).
     static bool ProceduralPremium(string[] tok) =>
@@ -257,11 +558,30 @@ public static class WebModels
         string[] tok = Regex.Split(t, @"[^a-z0-9]+")
             .Where(x => x.Length > 0).ToArray();
         if (tok.Length == 0) return null;
+        // v5.8.1 general intent first: iron man / spiderman /
+        // diagram / look-like asks resolve generically, never to
+        // a wrong common noun (iroman -/-> woman).
+        var intent = ResolveObjectIntent(raw);
+        bool visual = IsVisualAsk(raw);
+        if (intent is { Branded: true })
+            return (intent.Query, intent.Label,
+                    tok.Any(x => x is "realistic" or "professional"
+                        or "detailed" or "premium" or "real"));
         if (tok[0] is "what" or "why" or "how" or "explain" or "who" or
-            "when" or "where" or "tell") return null;
-        bool verb = tok.Any(x => x is "show" or "create" or "make" or
+            "when" or "where" or "tell")
+        {
+            // Question alone never shows a hologram, but a visual
+            // ask does: "how does a car look like, show diagram".
+            if (!visual) return null;
+            // Re-route on the canonical object ("show <object>").
+            if (intent != null && intent.Canonical != t)
+                return PremiumRoute("show " + intent.Canonical);
+            if (intent == null) return null;
+        }
+        bool verb = visual || tok.Any(x => x is "show" or "create" or "make" or
             "build" or "display" or "draw" or "hologram" or "dekhao" or
-            "dakhao" or "kholo" or "open" or "load");
+            "dakhao" or "kholo" or "open" or "load" or "diagram" or
+            "picture" or "photo" or "look" or "looks");
         bool realistic = tok.Any(x => x is "realistic" or "professional"
             or "detailed" or "premium" or "real");
         // earth / black hole / moon / sun / planet / brain / galaxy:
@@ -380,17 +700,21 @@ public static class WebModels
         foreach (var e in Catalog.Concat(extra ?? Enumerable.Empty<WebModelEntry>()))
         {
             var words = Tokens(e.Name + " " + e.Keywords);
+            // v5.8.1 general junk guard: EVERY query word must be a
+            // real word of the model. One shared generic word is
+            // not enough ('how woman' must not match NormalWoman,
+            // 'iron man style armor' must not match NormalMan).
+            if (!q.All(t => words.Contains(t)) && Slug(e.Name) != Slug(query))
+                continue;
             int score = 0;
             foreach (string t in q)
-            {
-                if (words.Contains(t))
-                    score += 3 + Math.Min(3, words.Count(w => w == t));
-                else if (words.Any(w => w.StartsWith(t) || t.StartsWith(w))) score += 1;
-            }
+                score += 3 + Math.Min(3, words.Count(w => w == t));
             if (Slug(e.Name) == Slug(query)) score += 10;
+            // Prefer the tighter name (less unrelated extra words),
+            // without letting a toy/basic model tie the premium one.
+            score = score * 10 - words.Distinct().Count();
             if (score > bestScore) { bestScore = score; best = e; }
         }
-        // Require a real word match, not a vague prefix.
         return bestScore >= 3 ? best : null;
     }
 
@@ -657,9 +981,13 @@ public static class WebModels
                         "room", "interior", "cove", "camp", "nest",
                         "egg", "seal", "sign", "poster", "icon" })
                     if (words.Contains(bad) && !q.Contains(bad)) score -= 80;
-                // Prefer a detailed but light model.
+                // Prefer a detailed but light model (library size
+                // control starts at candidate choice, v5.8.1).
                 if (tris >= 800 && tris <= 120_000) score += 15;
                 if (tris > 250_000) score -= 20;
+                if (size < 1024 * 1024) score += 10;
+                else if (size < 5 * 1024 * 1024) score += 5;
+                else if (size > 15 * 1024 * 1024) score -= 12;
                 string slug = item.TryGetProperty("slug", out var sl)
                     ? sl.GetString() ?? main : main;
                 scored.Add((score, new WebModelEntry(main,
@@ -704,13 +1032,21 @@ public static class WebModels
         string t = raw.ToLowerInvariant().Trim().TrimEnd('.', '!', '?');
         string[] tok = Regex.Split(t, @"[^a-z0-9]+")
             .Where(x => x.Length > 0).ToArray();
-        if (tok.Length == 0 || tok.Length > 8) return null;
-        if (tok[0] is "what" or "why" or "how" or "explain" or "who" or
-            "when" or "where" or "tell") return null;
-        bool verb = tok.Any(x => x is "show" or "create" or "make" or
-            "build" or "display" or "draw" or "hologram" or "dekhao" or
-            "dakhao" or "kholo" or "open" or "load");
+        if (tok.Length == 0 || tok.Length > 12) return null;
+        // v5.8.1: canonical object from general intent (typos /
+        // diagram / look-like / token order all handled there).
+        var intent = ResolveObjectIntent(raw);
+        if (intent == null || intent.Confidence < 0.65) return null;
+        string[] ct = intent.Canonical.Split(' ');
+        if (ct.Length == 1 && MeshLibrary.Builders.ContainsKey(ct[0]) &&
+            !StayProcedural.Contains(ct[0]))
+            return (ct[0], ct[0]);
+        if (MeshLibrary.Builders.ContainsKey(intent.Canonical) &&
+            !StayProcedural.Contains(intent.Canonical))
+            return (intent.Canonical, intent.Canonical);
+        bool verb = IsVisualAsk(raw);
         if (!verb && tok.Length > 3) return null;
+        tok = ct;
         // Longest builder name present as whole words wins.
         string? best = null;
         foreach (string name in MeshLibrary.Builders.Keys)
@@ -725,19 +1061,199 @@ public static class WebModels
         return best == null ? null : (best, best);
     }
 
+    // ============================================================
+    // v5.8.1 library size control (dynamo: sob library add korle
+    // file size boro - adding everything makes file size big).
+    // Downloaded models live in models\library with metadata.
+    // Cap: HologramSettings.LibraryCapMB (default 500 MB) and
+    // LibraryMaxItems (default 60), both editable in Settings.
+    // Over cap -> LRU delete oldest/least-used DOWNLOADED models
+    // only. Never deleted: pinned (metadata pinned=true), the
+    // avatar normal-man/woman, user-imported models (they live in
+    // models\ root, not library\), built-in procedural objects
+    // (code, no file). Dedupe: same model + same SHA256 under a
+    // second name becomes a tiny alias .json, no second copy.
+    // ============================================================
+    static readonly HashSet<string> ProtectedSlugs = new()
+        { "normal-man", "normal-woman" };
+
+    static JsonObject? ReadMeta(string metaPath)
+    {
+        try
+        {
+            if (!File.Exists(metaPath)) return null;
+            return JsonNode.Parse(File.ReadAllText(metaPath)) as JsonObject;
+        }
+        catch { return null; }
+    }
+    static void WriteMeta(string metaPath, JsonObject meta) =>
+        File.WriteAllText(metaPath, meta.ToJsonString(
+            new JsonSerializerOptions { WriteIndented = true }));
+
+    public static (long bytes, int count) LibraryStats(ModelStore models)
+    {
+        string dir = LibraryDir(models);
+        if (!Directory.Exists(dir)) return (0, 0);
+        var files = Directory.GetFiles(dir, "*.glb");
+        return (files.Sum(f => new FileInfo(f).Length), files.Length);
+    }
+    public static string LibraryStatusText(ModelStore models,
+        HologramSettings? settings = null)
+    {
+        settings ??= HologramSettings.Load();
+        var (bytes, count) = LibraryStats(models);
+        return $"Downloaded model library: {count} model(s), " +
+               $"{bytes / 1048576.0:F1} MB of {settings.LibraryCapMB} MB cap " +
+               $"(max {settings.LibraryMaxItems} models, oldest unused " +
+               "auto-deleted). Say 'clear model cache' to remove " +
+               "downloaded models (pinned/imported/built-in stay).";
+    }
+
+    static bool IsPinned(string dir, string slug)
+    {
+        if (ProtectedSlugs.Contains(slug)) return true;
+        var meta = ReadMeta(Path.Combine(dir, slug + ".json"));
+        return meta?["pinned"]?.GetValue<bool>() == true;
+    }
+    static DateTime LastUsed(string dir, string slug, string glbPath)
+    {
+        var meta = ReadMeta(Path.Combine(dir, slug + ".json"));
+        string? s = meta?["lastUsedUtc"]?.GetValue<string>() ??
+                    meta?["downloadedUtc"]?.GetValue<string>();
+        if (s != null && DateTime.TryParse(s, null,
+                System.Globalization.DateTimeStyles.RoundtripKind,
+                out var dt)) return dt.ToUniversalTime();
+        return File.GetLastWriteTimeUtc(glbPath);
+    }
+    public static void TouchLibrary(ModelStore models, string query)
+    {
+        try
+        {
+            string dir = LibraryDir(models);
+            string slug = Slug(query);
+            string mp = Path.Combine(dir, slug + ".json");
+            var meta = ReadMeta(mp) ?? new JsonObject { ["name"] = query };
+            meta["lastUsedUtc"] = DateTime.UtcNow.ToString("o");
+            int uses = 0;
+            try { uses = meta["useCount"]?.GetValue<int>() ?? 0; } catch { }
+            meta["useCount"] = uses + 1;
+            Directory.CreateDirectory(dir);
+            WriteMeta(mp, meta);
+        }
+        catch { }
+    }
+
+    // Delete LRU downloaded models until under cap. Returns count
+    // deleted. keepSlug (just downloaded/shown) is never deleted.
+    public static int EnforceLibraryCap(ModelStore models,
+        HologramSettings? settings = null, string? keepSlug = null)
+    {
+        settings ??= HologramSettings.Load();
+        long capBytes = Math.Max(1, settings.LibraryCapMB) * 1048576L;
+        int capItems = Math.Max(1, settings.LibraryMaxItems);
+        string dir = LibraryDir(models);
+        if (!Directory.Exists(dir)) return 0;
+        int deleted = 0;
+        while (true)
+        {
+            var files = Directory.GetFiles(dir, "*.glb")
+                .Select(f => (path: f,
+                              slug: Path.GetFileNameWithoutExtension(f),
+                              bytes: new FileInfo(f).Length))
+                .ToList();
+            long total = files.Sum(f => f.bytes);
+            if (total <= capBytes && files.Count <= capItems) break;
+            var victim = files
+                .Where(f => f.slug != keepSlug && !IsPinned(dir, f.slug))
+                .OrderBy(f => LastUsed(dir, f.slug, f.path))
+                .ThenByDescending(f => f.bytes)
+                .FirstOrDefault();
+            if (victim.path == null) break; // only pinned/keep left
+            try
+            {
+                File.Delete(victim.path);
+                string mp = Path.Combine(dir, victim.slug + ".json");
+                if (File.Exists(mp)) File.Delete(mp);
+                deleted++;
+            }
+            catch { break; }
+        }
+        return deleted;
+    }
+
+    // Clear downloaded cache only (pinned/avatar stay; imported
+    // models in models\ root and built-in objects untouched).
+    public static int ClearDownloadedLibrary(ModelStore models)
+    {
+        string dir = LibraryDir(models);
+        if (!Directory.Exists(dir)) return 0;
+        int deleted = 0;
+        foreach (string f in Directory.GetFiles(dir, "*.glb"))
+        {
+            string slug = Path.GetFileNameWithoutExtension(f);
+            if (IsPinned(dir, slug)) continue;
+            try
+            {
+                File.Delete(f);
+                string mp = Path.Combine(dir, slug + ".json");
+                if (File.Exists(mp)) File.Delete(mp);
+                deleted++;
+            }
+            catch { }
+        }
+        // orphan alias metadata with no model file
+        foreach (string mp in Directory.GetFiles(dir, "*.json"))
+        {
+            string slug = Path.GetFileNameWithoutExtension(mp);
+            if (!IsPinned(dir, slug) &&
+                !File.Exists(Path.Combine(dir, slug + ".glb")))
+                try { File.Delete(mp); } catch { }
+        }
+        return deleted;
+    }
+
+    // Clean canonical query: strip question/show/diagram filler so
+    // a garbage name like 'how-woman' can never be created again.
+    public static string CleanFetchQuery(string query)
+    {
+        var tok = Regex.Split((query ?? "").ToLowerInvariant(),
+                @"[^a-z0-9-]+").Where(x => x.Length > 0)
+            .Where(x => x is not ("how" or "what" or "why" or "show"
+                or "diagram" or "picture" or "photo" or "image"
+                or "look" or "looks" or "like" or "me" or "a" or "an"
+                or "the" or "please" or "dekhao" or "dakhao"))
+            .ToArray();
+        return string.Join(" ", tok).Trim();
+    }
+
     public static string LibraryDir(ModelStore models) =>
         Path.Combine(models.Dir, "library");
 
     public static string? CachedPath(ModelStore models, string query)
     {
         string p = SafeLibraryPath(models, query);
-        return File.Exists(p) ? p : null;
+        if (File.Exists(p)) return p;
+        // dedupe alias: slug.json -> aliasOf another slug's file
+        var meta = ReadMeta(Path.Combine(LibraryDir(models),
+                                         Slug(query) + ".json"));
+        string? alias = null;
+        try { alias = meta?["aliasOf"]?.GetValue<string>(); } catch { }
+        if (!string.IsNullOrEmpty(alias))
+        {
+            string ap = SafeLibraryPath(models, alias);
+            if (File.Exists(ap)) return ap;
+        }
+        return null;
     }
 
     // Save already-downloaded bytes after validation + metadata.
     public static WebModelResult SaveValidated(ModelStore models, string query,
-        WebModelEntry entry, byte[] data)
+        WebModelEntry entry, byte[] data, HologramSettings? settings = null)
     {
+        query = CleanFetchQuery(query);
+        if (query.Length == 0)
+            return new(false, "No clear object name, Sir. Nothing downloaded.",
+                       null, query, false, entry.Source, entry.License);
         var (ok, error, tris) = ValidateGlb(data);
         if (!ok)
             return new(false, "Downloaded model refused: " + error + ".", null,
@@ -746,24 +1262,69 @@ public static class WebModels
         Directory.CreateDirectory(dir);
         string slug = Slug(query);
         string path = SafeLibraryPath(models, query);
+        string sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
+        string now = DateTime.UtcNow.ToString("o");
+        // Dedupe: same model + same hash already in library under
+        // another name -> alias metadata only, no second copy.
+        // (normal-man/athletic-man share bytes but are different
+        // outfit variants selected by filename, so model name must
+        // also match before aliasing.)
+        foreach (string mp in Directory.GetFiles(dir, "*.json"))
+        {
+            string other = Path.GetFileNameWithoutExtension(mp);
+            if (other == slug) continue;
+            var om = ReadMeta(mp);
+            string? oSha = null, oModel = null;
+            try
+            {
+                oSha = om?["sha256"]?.GetValue<string>();
+                oModel = om?["model"]?.GetValue<string>();
+            }
+            catch { }
+            if (oSha == sha && oModel == entry.Name &&
+                File.Exists(Path.Combine(dir, other + ".glb")))
+            {
+                var ameta = new JsonObject
+                {
+                    ["name"] = query, ["model"] = entry.Name,
+                    ["source"] = entry.Source, ["url"] = entry.Url,
+                    ["license"] = entry.License, ["sha256"] = sha,
+                    ["bytes"] = data.Length, ["triangles"] = tris,
+                    ["downloadedUtc"] = now, ["lastUsedUtc"] = now,
+                    ["useCount"] = 1, ["pinned"] = false,
+                    ["aliasOf"] = other,
+                };
+                WriteMeta(Path.Combine(dir, slug + ".json"), ameta);
+                return new(true,
+                    $"Found {entry.Name} on the web, Sir. Already in your " +
+                    $"library as '{other}', so no duplicate download. " +
+                    $"Source: {entry.Source}. Licence: {entry.License}.",
+                    Path.Combine(dir, other + ".glb"), slug, true,
+                    entry.Source, entry.License);
+            }
+        }
         string tmp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".tmp";
         File.WriteAllBytes(tmp, data);
         File.Move(tmp, path, overwrite: true);
-        string sha = Convert.ToHexString(SHA256.HashData(data)).ToLowerInvariant();
-        var meta = new
+        var meta = new JsonObject
         {
-            name = query, model = entry.Name, source = entry.Source,
-            url = entry.Url, license = entry.License, sha256 = sha,
-            bytes = data.Length, triangles = tris,
-            downloadedUtc = DateTime.UtcNow.ToString("o"),
+            ["name"] = query, ["model"] = entry.Name,
+            ["source"] = entry.Source, ["url"] = entry.Url,
+            ["license"] = entry.License, ["sha256"] = sha,
+            ["bytes"] = data.Length, ["triangles"] = tris,
+            ["downloadedUtc"] = now, ["lastUsedUtc"] = now,
+            ["useCount"] = 1, ["pinned"] = false,
         };
-        File.WriteAllText(Path.Combine(dir, slug + ".json"),
-            JsonSerializer.Serialize(meta, new JsonSerializerOptions { WriteIndented = true }));
+        WriteMeta(Path.Combine(dir, slug + ".json"), meta);
+        int evicted = EnforceLibraryCap(models, settings, keepSlug: slug);
         return new(true,
             $"Found {entry.Name} on the web, Sir. Downloaded and added to " +
             $"your library as '{slug}' ({data.Length / 1024} KB, {tris} triangles). " +
             $"Source: {entry.Source}. Licence: {entry.License}. " +
-            "Next time it opens offline, no download.",
+            "Next time it opens offline, no download." +
+            (evicted > 0
+                ? $" Library cap: removed {evicted} old unused model(s)."
+                : ""),
             path, slug, false, entry.Source, entry.License);
     }
 
@@ -797,6 +1358,8 @@ public static class WebModels
         ["mosquito-amber"] = "atom", ["corset-dress"] = "sofa",
         // v5.2 routes: exact procedural stand-in per premium query
         ["cesium-air"] = "plane", ["sunglasses"] = "glasses",
+        ["iron-man-style-armor"] = "armor", ["superhero"] = "robot",
+        ["armor"] = "armor",
         ["buggy"] = "car", ["plant"] = "tree",
         ["vase-flowers"] = "cup", ["engine"] = "cube",
     };
@@ -804,7 +1367,12 @@ public static class WebModels
     static WebModelResult? TryProceduralFallback(ModelStore models,
         string query, string reason)
     {
+        query = CleanFetchQuery(query);
         string slug = Slug(query);
+        if (query.Length == 0)
+            return new(false,
+                "No clear object name, Sir. Nothing downloaded.",
+                null, slug, false, "", "");
         if (!ProceduralFallback.TryGetValue(slug, out string? obj))
         {
             // v5.8: any known builder object is its own fallback
@@ -822,18 +1390,19 @@ public static class WebModels
             string path = SafeLibraryPath(models, query);
             var mesh = MeshLibrary.Build(obj);
             GltfLoader.WriteGlb(mesh, path);
-            var meta = new
+            var meta = new JsonObject
             {
-                name = query, model = "procedural-fallback",
-                source = "Jarvis procedural premium",
-                url = "", license = "Jarvis built-in",
-                sha256 = "", bytes = new FileInfo(path).Length,
-                triangles = mesh.TriangleCount,
-                downloadedUtc = DateTime.UtcNow.ToString("o"),
+                ["name"] = query, ["model"] = "procedural-fallback",
+                ["source"] = "Jarvis procedural premium",
+                ["url"] = "", ["license"] = "Jarvis built-in",
+                ["sha256"] = "", ["bytes"] = new FileInfo(path).Length,
+                ["triangles"] = mesh.TriangleCount,
+                ["downloadedUtc"] = DateTime.UtcNow.ToString("o"),
+                ["lastUsedUtc"] = DateTime.UtcNow.ToString("o"),
+                ["useCount"] = 1, ["pinned"] = false,
             };
-            File.WriteAllText(Path.Combine(dir, slug + ".json"),
-                JsonSerializer.Serialize(meta,
-                    new JsonSerializerOptions { WriteIndented = true }));
+            WriteMeta(Path.Combine(dir, slug + ".json"), meta);
+            EnforceLibraryCap(models, keepSlug: slug);
             return new(true,
                 reason + $" Showing premium procedural {obj} for now, Sir. " +
                 "Ask again with internet for the real detailed model.",
@@ -862,8 +1431,9 @@ public static class WebModels
                     using var doc = JsonDocument.Parse(File.ReadAllText(metaPath));
                     string have = doc.RootElement.TryGetProperty("model", out var mv)
                         ? mv.GetString() ?? "" : "";
-                    if (have == "procedural-fallback" ||
-                        (have.Length > 0 && have != want.Name))
+                    if ((have == "procedural-fallback" ||
+                        (have.Length > 0 && have != want.Name)) &&
+                        Path.GetFileNameWithoutExtension(stale) == slug)
                     {
                         File.Delete(stale);
                         File.Delete(metaPath);
@@ -883,9 +1453,12 @@ public static class WebModels
             }
             catch { }
             if (!fallbackCache)
+            {
+                TouchLibrary(models, query);
                 return new(true,
                     $"Showing {slug} from your library, Sir (downloaded before, offline).",
                     cached, slug, true, "your library", "");
+            }
             // fallback cache: fall through and retry the web model;
             // if still offline, TryProceduralFallback rewrites it.
         }
@@ -898,8 +1471,37 @@ public static class WebModels
         var candidates = new List<WebModelEntry>();
         var curated = MatchCatalog(query);
         if (curated != null) candidates.Add(curated);
-        foreach (var e in await SearchAssetsDevAsync(query, ct))
-            if (!candidates.Any(c => c.Url == e.Url)) candidates.Add(e);
+        // Generic online search for the canonical name. Branded /
+        // copyrighted asks search a generic style instead (exact
+        // Marvel/DC models are not legally free) and the result is
+        // labelled "X-style", never fake-claimed as exact.
+        string[] searchTerms = slug switch
+        {
+            "iron-man-style-armor" => new[]
+                { "armored robot", "robot armor", "iron armor",
+                  "armored man", "armor robot" },
+            "superhero" => new[]
+                { "superhero", "hero character", "caped hero" },
+            _ => new[] { query },
+        };
+        foreach (string term in searchTerms)
+        {
+            foreach (var e in await SearchAssetsDevAsync(term, ct))
+            {
+                string title = e.Name.ToLowerInvariant();
+                if (slug == "iron-man-style-armor" &&
+                    (!Regex.IsMatch(title, @"armor|armour|robot|mech") ||
+                     Regex.IsMatch(title,
+                         @"helmet|sword|shield|gauntlet|chestplate|boots|gloves|piece")))
+                    continue;
+                if (slug == "superhero" &&
+                    !Regex.IsMatch(title, @"superhero|hero"))
+                    continue;
+                if (!candidates.Any(c => c.Url == e.Url))
+                    candidates.Add(e);
+            }
+            if (candidates.Count >= 4) break;
+        }
         if (candidates.Count == 0)
         {
             var remote = await RemoteIndexAsync(ct);
@@ -921,7 +1523,10 @@ public static class WebModels
         }
         if (candidates.Count == 0)
             return TryProceduralFallback(models, query,
-                       $"No free {query} model found online, Sir.")
+                       slug is "iron-man-style-armor" or "superhero"
+                           ? "No free exact character model found online " +
+                             "(that character model is not legally free), Sir."
+                           : $"No free {query} model found online, Sir.")
                    ?? new(false,
                        $"No free {query} model found online, Sir. " +
                        "Searched 3dassets.dev CC0, Khronos, three.js, Babylon and NASA catalogs.",

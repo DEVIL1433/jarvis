@@ -133,6 +133,14 @@ public static class Fuzzy
         ["inbx"] = "inbox", ["permision"] = "permission",
         ["emergancy"] = "emergency", ["audti"] = "audit", ["solor"] = "solar", ["soler"] = "solar",
         ["sollar"] = "solar", ["sistm"] = "system", ["sistem"] = "system",
+        // v5.8.1 proper-name priority: iroman/ironman is Iron Man,
+        // NEVER woman (edit distance iroman->woman is 2, that was
+        // the bug: 'how iroman look like' -> 'how woman lock like').
+        ["iroman"] = "iron man", ["ironman"] = "iron man",
+        ["iornman"] = "iron man", ["iromman"] = "iron man",
+        ["iron-man"] = "iron man", ["iorn"] = "iron",
+        ["womna"] = "woman", ["womn"] = "woman", ["womann"] = "woman",
+        ["humn"] = "human", ["humna"] = "human",
     };
 
     // Command vocabulary for generic fuzzy correction of head words.
@@ -174,6 +182,11 @@ public static class Fuzzy
         "atom", "snowman", "penguin", "motorbike", "airplane", "mobile",
         "globe", "spaceship", "taj", "mahal", "music", "note",
         "sql", "xss", "csrf", "sqli", "injection", "attack", "brain", "human", "woman", "man", "moon", "sun", "mars", "jupiter",
+        // v5.8.1 visual-ask + proper names stay exact (look must
+        // never become lock; batman/superman never become woman)
+        "iron", "armor", "armour", "diagram", "picture", "photo",
+        "look", "looks", "looking", "like", "batman", "superman",
+        "spiderman", "elephant",
         "saturn", "planet", "galaxy", "asteroid", "hole", "solar", "system",
         "red", "gold", "green", "purple", "cyan",
         "white", "black", "pink", "silver", "yellow",
@@ -279,6 +292,11 @@ public static class Fuzzy
             return w;
         if (WordAliases.TryGetValue(w, out var alias)) return alias;
         if (StopWords.Contains(w)) return w;
+        // v5.8.1: a *man proper name (iroman handled by alias,
+        // batman, antman, aquaman...) is never rewritten into a
+        // different common noun. Unknown proper names pass through
+        // so the hologram search can look for THAT name honestly.
+        if (w.Length > 4 && w.EndsWith("man")) return w;
         // singular/plural of a vocab word (setting handled by alias;
         // chats->chat, objects/object, tasks/task ...)
         string sing = Singular(w);
@@ -303,6 +321,13 @@ public static class Fuzzy
             if (d < bestD) { bestD = d; best = v; tie = false; }
             else if (d == bestD && best != v) tie = true;
         }
+        // v5.8.1: person nouns need a close match (distance 1 or a
+        // known alias above). A loose distance-2 hit turned the
+        // proper name 'iroman' into 'woman' and downloaded the
+        // wrong model under a garbage name.
+        if ((best is "woman" or "man" or "human" or "girl" or "lady"
+                or "female" or "person") && bestD > 1)
+            return w;
         return best != null && !tie && bestD <= maxDist ? best : w;
     }
 
@@ -337,6 +362,17 @@ public static class Fuzzy
         };
         if (phraseFixed != norm) norm = phraseFixed;
         norm = BengaliGrammar(norm);
+        // v5.8.1 Iron Man phrase priority BEFORE generic fuzzy:
+        // 'iorn man' / 'iron mann' / 'irom man' -> 'iron man'.
+        // Skipped for protected free-text heads (remember/search/
+        // password...) so arguments stay verbatim.
+        if (!Regex.IsMatch(norm,
+                @"^(remember|search|find|password|note|encode|decode|explain|google)\b"))
+        {
+            norm = Regex.Replace(norm,
+                @"\b(iroman|ironman|iornman|iromman|iron-man|iorn man|irom man|iron mann|iron man)\b",
+                "iron man");
+        }
 
         // Strip polite prefixes for matching, remember to keep command
         // simple: downstream parsers strip these too.

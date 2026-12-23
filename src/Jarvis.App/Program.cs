@@ -494,7 +494,15 @@ public static class Program
                         HologramCommands.TryHandle("chat", new HologramState(), models) == null &&
                         rCore2 != null && !stCore.Active &&
                         HologramCommands.TryHandle("what is a car", new HologramState(), models) == null,
-                        "car=" + Fuzzy.Fix("car") + " sho=" + Fuzzy.Fix("sho care"));
+                        $"car={HoloIs("car","car")} train={HoloIs("train","train")} " +
+                        $"locklike={HoloIs("show a car lock like","car")} " +
+                        $"lookrocket={HoloIs("show me a car look like rocket","car")} " +
+                        $"sho={HoloIs("sho care","car")} jarvis={HoloIs("jarvis car dekhao","car")} " +
+                        $"dekhao={HoloIs("car dekhao","car")} red={rRedCar != null && stRed.Name == "car" && stRed.TintName == "red" && stRed.ScaleFactor > 1f} " +
+                        $"fuzzycar={Fuzzy.Normalize("car").Text}/{Fuzzy.Normalize("car").Confirm} " +
+                        $"chat={HologramCommands.TryHandle("chat", new HologramState(), models) == null} " +
+                        $"core={rCore2 != null && !stCore.Active} " +
+                        $"whatcar={HologramCommands.TryHandle("what is a car", new HologramState(), models) == null}");
                 }
                 Check("holo-cmd-chat-null",
                     HologramCommands.TryHandle("explain gravity in simple words", hs, models) == null);
@@ -936,8 +944,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.8.0.0" &&
-                    AppInfo.AboutText().Contains("5.8.0.0"));
+                Check("prod-version-about", AppInfo.Version == "5.8.1.0" &&
+                    AppInfo.AboutText().Contains("5.8.1.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -963,7 +971,7 @@ public static class Program
                 Check("prod-update-check-local", !noneNewer && foundNewer &&
                     updateText.Contains("9.9.9") &&
                     updateText.Contains("github.com/DEVIL1433/jarvis") &&
-                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.8.0.exe") == new Version(5,8,0,0) &&
+                    UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v5.8.1.exe") == new Version(5,8,1,0) &&
                     UpdateCheck.ParseInstallerVersion("JarvisNew-Setup-v99999.exe") == null, updateText);
                 // v5.3 audit checks
                 var auditFails = FriendlyError.SelfTest();
@@ -1473,7 +1481,32 @@ public static class Program
                     WebModels.RealisticQuery("realistic earth") == null &&
                     WebModels.RealisticQuery("realistic chair") == "sheen chair";
                 Check("engine-premium-route-v31", premiumOk,
-                    "car/bmw/sports/robot -> real GLB, question stays chat");
+                    $"car={WebModels.PremiumRoute("show me a car")?.query} " +
+                    $"caronly={WebModels.PremiumRoute("car")?.query} " +
+                    $"bmw={WebModels.PremiumRoute("show a bmw lock like")?.label} " +
+                    $"sports={WebModels.PremiumRoute("create a realistic sports car")?.realistic} " +
+                    $"robot={WebModels.PremiumRoute("show me a robot")?.query ?? "null"} " +
+                    $"whatcar={WebModels.PremiumRoute("what is a car")?.query ?? "null"} " +
+                    $"matchcar={WebModels.MatchCatalog("car")?.Name} " +
+                    $"human={WebModels.PremiumRoute("show a human lock like")?.query} " +
+                    $"man={WebModels.PremiumRoute("show me a man")?.query} " +
+                    $"woman={WebModels.PremiumRoute("show a woman")?.query} " +
+                    $"athman={WebModels.PremiumRoute("show man without shirt")?.query} " +
+                    $"athwoman={WebModels.PremiumRoute("show woman without shirt pant")?.query} " +
+                    $"soldier={WebModels.PremiumRoute("show a soldier")?.query} " +
+                    $"fox={WebModels.PremiumRoute("show me a fox")?.query} " +
+                    $"sofa={WebModels.PremiumRoute("show a sofa")?.query} " +
+                    $"chair={WebModels.PremiumRoute("show me a chair")?.query} " +
+                    $"watch={WebModels.PremiumRoute("show a watch")?.query} " +
+                    $"horse={WebModels.PremiumRoute("show a horse")?.query} " +
+                    $"truck={WebModels.PremiumRoute("show a truck")?.query} " +
+                    $"earth={WebModels.PremiumRoute("show me earth")?.query ?? "null"} " +
+                    $"bh={WebModels.PremiumRoute("show a black hole")?.query ?? "null"} " +
+                    $"brain={WebModels.PremiumRoute("show human brain")?.query ?? "null"} " +
+                    $"moon={WebModels.PremiumRoute("show me the moon")?.query ?? "null"} " +
+                    $"sun={WebModels.PremiumRoute("show sun")?.query ?? "null"} " +
+                    $"planet={WebModels.PremiumRoute("show a planet")?.query ?? "null"} " +
+                    $"realchair={WebModels.RealisticQuery("realistic chair")}");
                 Check("engine-web-catalog-realistic",
                     WebModels.Catalog.Length >= 26 &&
                     WebModels.RealisticQuery("create a realistic sports car") == "car concept" &&
@@ -2004,6 +2037,209 @@ public static class Program
                     Check("old-structure-v580",
                         stN.Active && !stN.IsSolar && stS.IsSolar,
                         $"normalSolar={stN.IsSolar} solarSolar={stS.IsSolar}");
+                }
+            }
+
+            // v5.8.1 GENERAL intent + library size control.
+            // dynamo: manually adding each object is not right;
+            // Jarvis must understand any spelling/phrase itself,
+            // and library must not grow forever. Iron Man is one
+            // example; unseen misspellings prove generality.
+            {
+                (string phrase, string canonical)[] intentCases =
+                {
+                    ("how iroman look like , show me a diagram", "iron man"),
+                    ("how ironman look like", "iron man"),
+                    ("show me iron man", "iron man"),
+                    ("iron man diagram", "iron man"),
+                    ("iroman", "iron man"),
+                    ("iorn man dekhao", "iron man"),
+                    ("show me a diagram of an elefant", "elephant"),
+                    ("elefant dekhao", "elephant"),
+                    ("how dinosor look like", "dinosaur"),
+                    ("show helcopter picture", "helicopter"),
+                    ("tajmahal diagram", "taj mahal"),
+                    ("mahal taj show me", "taj mahal"),
+                    ("show me spiderman", "spiderman"),
+                    ("suparman diagram", "superman"),
+                    ("show gitar", "guitar"),
+                    ("elephant ta dekhao", "elephant"),
+                    ("how does a woman look like", "woman"),
+                    ("show me a car", "car"),
+                    ("solor system", "solar system"),
+                };
+                var intentFails = intentCases.Where(c =>
+                    WebModels.ResolveObjectIntent(c.phrase)?.Canonical != c.canonical)
+                    .Select(c => c.phrase + "=>" +
+                        (WebModels.ResolveObjectIntent(c.phrase)?.Canonical ?? "null"))
+                    .ToList();
+                Check("v581-general-intent-exact-phrases",
+                    intentFails.Count == 0,
+                    string.Join(" | ", intentFails));
+                bool guardOk =
+                    WebModels.ResolveObjectIntent("what is an elephant") == null &&
+                    WebModels.ResolveObjectIntent("show settings") == null &&
+                    WebModels.ResolveObjectIntent("show chat history") == null &&
+                    WebModels.ResolveObjectIntent("create file car.txt") == null &&
+                    WebModels.ResolveObjectIntent("hello") == null &&
+                    Fuzzy.Fix("how iroman look like , show me a diagram")
+                        .Contains("iron man") &&
+                    !Fuzzy.Fix("how iroman look like , show me a diagram")
+                        .Contains("woman") &&
+                    !Fuzzy.Fix("how iroman look like").Contains("lock") &&
+                    WebModels.MatchCatalog("how woman") == null &&
+                    WebModels.MatchCatalog("iron man style armor") == null &&
+                    WebModels.CleanFetchQuery("how woman diagram") == "woman" &&
+                    WebModels.PremiumRoute("how iroman look like , show me a diagram")
+                        ?.label == "Iron Man-style armor" &&
+                    WebModels.PremiumRoute("show a woman")?.query == "normal woman" &&
+                    WebModels.PremiumRoute("show me a car")?.query == "car concept" &&
+                    WebModels.PremiumRoute("show me a train")?.query == "train locomotive" &&
+                    HologramCommands.UnknownCandidate("show me an elephant") == "elephant" &&
+                    WebModels.ResolveObjectIntent("show me spiderman")?.Branded == true &&
+                    WebModels.ResolveObjectIntent("show me spiderman")?.Label
+                        .Contains("style") == true;
+                Check("v581-intent-guards-no-junk", guardOk,
+                    $"fuzzy={Fuzzy.Fix("how iroman look like , show me a diagram")} " +
+                    $"whatele={WebModels.ResolveObjectIntent("what is an elephant")?.Canonical ?? "null"} " +
+                    $"settings={WebModels.ResolveObjectIntent("show settings")?.Canonical ?? "null"} " +
+                    $"chat={WebModels.ResolveObjectIntent("show chat history")?.Canonical ?? "null"} " +
+                    $"file={WebModels.ResolveObjectIntent("create file car.txt")?.Canonical ?? "null"} " +
+                    $"hello={WebModels.ResolveObjectIntent("hello")?.Canonical ?? "null"} " +
+                    $"matchhow={WebModels.MatchCatalog("how woman")?.Name ?? "null"} " +
+                    $"matchiron={WebModels.MatchCatalog("iron man style armor")?.Name ?? "null"} " +
+                    $"clean={WebModels.CleanFetchQuery("how woman diagram")} " +
+                    $"iron={WebModels.PremiumRoute("how iroman look like , show me a diagram")?.label} " +
+                    $"woman={WebModels.PremiumRoute("show a woman")?.query} " +
+                    $"unk={HologramCommands.UnknownCandidate("show me an elephant")} " +
+                    $"spider={WebModels.ResolveObjectIntent("show me spiderman")?.Label}");
+                // Armor procedural fallback mesh: red/gold hero,
+                // tall on Y, glowing reactor/eyes parts present.
+                var armorMesh = MeshLibrary.Build("armor");
+                bool armorOk = armorMesh.TriangleCount > 3000 &&
+                    armorMesh.Dimensions.Y > armorMesh.Dimensions.X &&
+                    armorMesh.Parts.Any(pt => pt.Name.Contains("faceplate gold")) &&
+                    armorMesh.Parts.Any(pt => pt.Name.Contains("arc reactor")) &&
+                    armorMesh.Parts.Any(pt => pt.Name.Contains("shoulder pads"));
+                Check("v581-armor-fallback-mesh", armorOk,
+                    $"tris={armorMesh.TriangleCount} dims={armorMesh.Dimensions} parts={armorMesh.Parts.Count}");
+                // Cache cap / LRU / dedupe / clear in a temp store.
+                {
+                    string tmpRoot = Path.Combine(Path.GetTempPath(),
+                        "jarvisnew-lib-test-" + Guid.NewGuid().ToString("N"));
+                    var store = new ModelStore(Path.Combine(tmpRoot, "models"));
+                    string libDir = WebModels.LibraryDir(store);
+                    Directory.CreateDirectory(libDir);
+                    // imported model in models root (never deleted)
+                    string imported = Path.Combine(store.Dir, "my-import.glb");
+                    File.WriteAllBytes(imported, new byte[2048]);
+                    void FakeModel(string slug, int kb, string lastUsed,
+                                   bool pinned = false)
+                    {
+                        File.WriteAllBytes(Path.Combine(libDir, slug + ".glb"),
+                                           new byte[kb * 1024]);
+                        File.WriteAllText(Path.Combine(libDir, slug + ".json"),
+                            "{\"name\":\"" + slug + "\",\"model\":\"Fake" + slug +
+                            "\",\"sha256\":\"sha-" + slug +
+                            "\",\"lastUsedUtc\":\"" + lastUsed +
+                            "\",\"pinned\":" + (pinned ? "true" : "false") + "}");
+                    }
+                    FakeModel("old-one", 400, "2026-01-01T00:00:00Z");
+                    FakeModel("mid-one", 400, "2026-06-01T00:00:00Z");
+                    FakeModel("new-one", 400, "2026-12-01T00:00:00Z");
+                    FakeModel("pinned-one", 400, "2025-01-01T00:00:00Z", pinned: true);
+                    var capSettings = new HologramSettings(tmpRoot)
+                        { LibraryCapMB = 1, LibraryMaxItems = 60 };
+                    int evicted = WebModels.EnforceLibraryCap(
+                        store, capSettings, keepSlug: "new-one");
+                    var (libBytes, libCount) = WebModels.LibraryStats(store);
+                    bool lruOk = evicted >= 1 &&
+                        !File.Exists(Path.Combine(libDir, "old-one.glb")) &&
+                        File.Exists(Path.Combine(libDir, "pinned-one.glb")) &&
+                        File.Exists(Path.Combine(libDir, "new-one.glb")) &&
+                        File.Exists(imported) &&
+                        libBytes <= 1048576 + 400 * 1024; // pinned may remain
+                    Check("v581-library-cap-lru", lruOk,
+                        $"evicted={evicted} bytes={libBytes} count={libCount}");
+                    // count cap
+                    FakeModel("extra-one", 10, "2026-12-02T00:00:00Z");
+                    FakeModel("extra-two", 10, "2026-12-03T00:00:00Z");
+                    var countSettings = new HologramSettings(tmpRoot)
+                        { LibraryCapMB = 500, LibraryMaxItems = 3 };
+                    WebModels.EnforceLibraryCap(store, countSettings,
+                                                keepSlug: "extra-two");
+                    var (_, countAfter) = WebModels.LibraryStats(store);
+                    Check("v581-library-count-cap",
+                        countAfter <= 3 &&
+                        File.Exists(Path.Combine(libDir, "pinned-one.glb")),
+                        $"count={countAfter}");
+                    // dedupe: same model+hash, second name = alias
+                    string glbTmp = Path.Combine(tmpRoot, "cube.glb");
+                    GltfLoader.WriteGlb(MeshLibrary.Build("cube"), glbTmp);
+                    byte[] glbBytes = File.ReadAllBytes(glbTmp);
+                    var entry = new WebModelEntry("CubeTest", "cube",
+                        "https://raw.githubusercontent.com/test/cube.glb",
+                        "test", "CC0");
+                    var save1 = WebModels.SaveValidated(store, "cube test",
+                                                        entry, glbBytes);
+                    var save2 = WebModels.SaveValidated(store, "cube alias",
+                                                        entry, glbBytes);
+                    bool dedupeOk = save1.Ok && save2.Ok && save2.FromCache &&
+                        !File.Exists(Path.Combine(libDir, "cube-alias.glb")) &&
+                        WebModels.CachedPath(store, "cube alias") != null;
+                    Check("v581-library-dedupe-alias", dedupeOk,
+                        save2.Message);
+                    int cleared = WebModels.ClearDownloadedLibrary(store);
+                    bool clearOk = cleared >= 1 &&
+                        File.Exists(Path.Combine(libDir, "pinned-one.glb")) &&
+                        File.Exists(imported) &&
+                        !File.Exists(Path.Combine(libDir, "cube-test.glb"));
+                    Check("v581-library-clear-keeps-pinned-imported", clearOk,
+                        $"cleared={cleared}");
+                    var defSettings = new HologramSettings(tmpRoot);
+                    Check("v581-library-defaults-500mb-60",
+                        defSettings.LibraryCapMB == 500 &&
+                        defSettings.LibraryMaxItems == 60,
+                        WebModels.LibraryStatusText(store, defSettings));
+                    try { Directory.Delete(tmpRoot, true); } catch { }
+                }
+                // Live Iron Man test: online style search first,
+                // honest armor fallback if nothing free/usable.
+                // Never NormalWoman, never garbage 'how-woman'.
+                {
+                    var store581 = new ModelStore();
+                    var ironRes = WebModels.FetchAsync(
+                        "iron man style armor", store581)
+                        .GetAwaiter().GetResult();
+                    Mesh? ironMesh = ironRes.Path != null
+                        ? GltfLoader.LoadCached(ironRes.Path) : null;
+                    bool ironOk = ironRes.Ok && ironMesh != null &&
+                        ironMesh.TriangleCount > 500 &&
+                        ironMesh.Dimensions.Y > ironMesh.Dimensions.X * 0.8f &&
+                        !ironRes.Message.Contains("NormalWoman") &&
+                        File.Exists(Path.Combine(
+                            WebModels.LibraryDir(store581),
+                            "iron-man-style-armor.json"));
+                    Check("v581-ironman-style-live", ironOk,
+                        $"ok={ironRes.Ok} cache={ironRes.FromCache} " +
+                        $"tris={ironMesh?.TriangleCount} dims={ironMesh?.Dimensions} " +
+                        $"src={ironRes.Source} lic={ironRes.License} msg={ironRes.Message}");
+                    if (ironMesh != null)
+                    {
+                        var hsI = new HologramState();
+                        hsI.Show(ironMesh, "Iron Man-style armor");
+                        hsI.Build = 1f; hsI.SpinPaused = true; hsI.StillTime = 1f;
+                        using var it = new CanvasRenderTarget(device, 1920, 1080, 96);
+                        using (var ds = it.CreateDrawingSession())
+                            scene.Draw(ds, 1920, 1080, 3.0, JarvisState.Object, 1f, core,
+                                       drawCards: true, assets: assets, holo: hsI, holoQuality: "High");
+                        string iOut = Path.Combine(JarvisCore.DataDir, "render-ironman.png");
+                        it.SaveAsync(iOut, CanvasBitmapFileFormat.Png).AsTask().GetAwaiter().GetResult();
+                        Check("render-ironman.png",
+                            File.Exists(iOut) && new FileInfo(iOut).Length > 10000 &&
+                            !hsI.IsSolar,
+                            $"{new FileInfo(iOut).Length} bytes tris={ironMesh.TriangleCount} solar={hsI.IsSolar}");
+                    }
                 }
             }
 

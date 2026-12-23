@@ -3,6 +3,16 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.8.1] - 2026-12-23
+
+### Added
+- General object intent understanding: any visual ask (`show`, `diagram`, `picture`, `look like`, `dekhao`, typos, broken grammar, roman Bengali filler, token order) is resolved to the canonical object generically — no manual per-object adding. A small spelling dictionary plus phonetic key and guarded edit distance fixes misspellings (`elefant`→elephant, `dinosor`→dinosaur, `helcopter`→helicopter, `tajmahal`→taj mahal) while a misspelled proper name can never become a different common noun (`iroman` is Iron Man-style armor, never woman). Ambiguous/low-confidence asks clarify instead of downloading junk; questions and protected commands are never hijacked.
+- Honest branded-character handling: copyrighted characters (Iron Man, Spider-Man, Superman, Batman, …) search a generic free style model and are labelled `X-style`, never fake-claimed as the exact model. Red/gold procedural armor is the honest fallback when no free usable model is found.
+- Downloaded-model library size control: Settings cap (default 500 MB / 60 models), LRU auto-delete of oldest unused downloads over cap, dedupe by model+SHA256 (alias metadata, no duplicate copies), clean canonical names (no garbage names like `how-woman`), smaller-model preference in online ranking, `library size` and approval-gated `clear model cache` commands plus a Settings clear button. Pinned, user-imported and built-in objects are never auto-deleted.
+
+### Fixed
+- `how iroman look like, show me a diagram` was misread as "how woman lock like" and downloaded NormalWoman as `how-woman`. It now resolves to Iron Man-style armor; the garbage cache is removed on upgrade. Catalog matching now requires every query word to really match, so one generic shared word cannot download the wrong model.
+
 ## [5.8.0] - 2026-12-23
 
 ### Added

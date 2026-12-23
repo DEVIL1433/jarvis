@@ -1250,6 +1250,9 @@ public static class MeshLibrary
         ["mars"] = MarsObj, ["jupiter"] = JupiterObj, ["saturn"] = SaturnObj,
         ["planet"] = SaturnObj, ["brain"] = BrainObj, ["galaxy"] = GalaxyObj,
         ["solar system"] = SolarSystem, ["asteroid"] = AsteroidObj,
+        // v5.8.1 red/gold armored hero (Iron Man-style, honest
+        // procedural fallback when no free exact model exists)
+        ["armor"] = Armor,
     };
     public static string[] Names => Builders.Keys.OrderBy(k => k).ToArray();
     public static Mesh Build(string name) => Builders[name]();
@@ -1921,6 +1924,119 @@ public static class MeshLibrary
         return M("robot", head, visor, eyes, mouth, antenna, bulb, ears, neck,
                  body, chestPanel, chest, buttons, vents, backpack, packLights,
                  arms, joints, hands, hips, legs, feet);
+    }
+
+    // v5.8.1 Iron Man-STYLE armor (honest procedural fallback:
+    // the exact Marvel model is not legally free, so Jarvis first
+    // searches the free CC0 catalogs online and only shows this
+    // red/gold armored hero, labelled "Iron Man-style armor",
+    // when nothing usable is found). Heroic proportions, gold
+    // faceplate, glowing eyes + arc reactor, shoulder pads,
+    // segmented arms/legs, repulsor palms, boots.
+    static Mesh Armor()
+    {
+        var red = C(178, 24, 20); var redDark = C(128, 16, 20);
+        var goldC = C(232, 170, 62); var goldDark = C(196, 138, 44);
+        var joint = C(52, 54, 62); var glowC = C(190, 240, 255);
+        // helmet: red shell + gold faceplate + glowing eye slits
+        var helmet = B("helmet red armor metal", red)
+            .Sphere(V(0, 0.94f, -0.02f), 0.205f, 20, 12, V(0.88f, 1.12f, 0.96f));
+        helmet.Box(V(0, 0.80f, -0.10f), V(0.30f, 0.20f, 0.24f));
+        var face = B("faceplate gold armor", goldC)
+            .Sphere(V(0, 0.92f, 0.085f), 0.175f, 20, 12, V(0.80f, 1.08f, 0.62f));
+        face.Box(V(0, 0.76f, 0.13f), V(0.20f, 0.14f, 0.10f), rotX: 0.15f);
+        var eyes = B("eyes led glow", glowC);
+        foreach (float sx in new[] { -1f, 1f })
+            eyes.Box(V(sx * 0.072f, 0.985f, 0.205f), V(0.085f, 0.022f, 0.02f),
+                     rotZ: sx * -0.18f);
+        var mouth = B("mouth slit metal", joint)
+            .Box(V(0, 0.795f, 0.205f), V(0.11f, 0.018f, 0.02f));
+        var ears = B("helmet ear discs gold", goldDark);
+        foreach (float sx in new[] { -1f, 1f })
+            ears.Cylinder(V(sx * 0.16f, 0.92f), V(sx * 0.205f, 0.92f),
+                          0.055f, 0.055f, 20);
+        var neck = B("neck joint metal", joint)
+            .Cylinder(V(0, 0.66f), V(0, 0.78f), 0.095f, 0.105f, 20);
+        // torso: broad red chest, gold pec trim, arc reactor
+        var chest = B("chest red armor metal", red)
+            .RoundedBox(V(0, 0.44f), V(0.74f, 0.52f, 0.40f), 0.10f);
+        chest.RoundedBox(V(0, 0.60f, 0.10f), V(0.80f, 0.26f, 0.34f), 0.09f);
+        var pecs = B("pec plates gold armor", goldC);
+        foreach (float sx in new[] { -1f, 1f })
+            pecs.RoundedBox(V(sx * 0.20f, 0.52f, 0.20f),
+                            V(0.32f, 0.24f, 0.10f), 0.04f, rotZ: sx * 0.10f);
+        var reactorRing = B("arc reactor ring gold", goldC)
+            .Torus(V(0, 0.46f, 0.26f), 0.085f, 0.022f, 28, 10);
+        var reactor = B("arc reactor chest glow led", glowC)
+            .Sphere(V(0, 0.46f, 0.255f), 0.072f, 22, 14, V(1, 1, 0.45f));
+        var abdomen = B("abdomen gold armor", goldDark);
+        for (int i = 0; i < 3; i++)
+            abdomen.RoundedBox(V(0, 0.14f - i * 0.105f, 0.02f),
+                               V(0.46f - i * 0.03f, 0.09f, 0.30f), 0.035f);
+        var pelvis = B("pelvis red armor metal", redDark)
+            .RoundedBox(V(0, -0.22f), V(0.52f, 0.24f, 0.34f), 0.07f);
+        var belt = B("belt gold armor", goldC)
+            .Box(V(0, -0.115f, 0.10f), V(0.50f, 0.055f, 0.26f));
+        var back = B("back plate red armor metal", redDark)
+            .RoundedBox(V(0, 0.42f, -0.24f), V(0.58f, 0.52f, 0.14f), 0.06f);
+        // arms: big shoulder pads, red upper/forearm, gold joints,
+        // red gauntlet hands with glowing repulsor palms
+        var shoulders = B("shoulder pads red armor metal", red);
+        var armRed = B("arms red armor metal", red);
+        var armGold = B("arm joints gold armor", goldC);
+        var hands = B("gauntlets red armor metal", redDark);
+        var repulsors = B("repulsor palm glow led", glowC);
+        foreach (float sx in new[] { -1f, 1f })
+        {
+            shoulders.Sphere(V(sx * 0.50f, 0.62f), 0.20f, 24, 16,
+                             V(1.05f, 0.92f, 1.05f));
+            shoulders.Torus(V(sx * 0.50f, 0.50f), 0.155f, 0.028f, 24, 10,
+                            rotX: MathF.PI / 2);
+            armRed.Tube(new[] { V(sx * 0.54f, 0.54f), V(sx * 0.63f, 0.22f) }, 0.125f);
+            armGold.Sphere(V(sx * 0.64f, 0.18f), 0.105f, 20, 14);
+            armRed.Tube(new[] { V(sx * 0.64f, 0.16f), V(sx * 0.68f, -0.16f) }, 0.135f);
+            armGold.Torus(V(sx * 0.68f, -0.20f), 0.115f, 0.026f, 22, 10,
+                          rotX: MathF.PI / 2);
+            hands.RoundedBox(V(sx * 0.69f, -0.34f, 0.02f),
+                             V(0.17f, 0.24f, 0.19f), 0.05f);
+            repulsors.Sphere(V(sx * 0.69f, -0.36f, 0.125f), 0.052f,
+                             20, 12, V(1, 1, 0.45f));
+            for (int f = 0; f < 4; f++)
+                hands.Tube(new[] { V(sx * 0.69f + (f - 1.5f) * 0.04f, -0.46f, 0.03f),
+                                   V(sx * 0.69f + (f - 1.5f) * 0.045f, -0.57f, 0.05f) },
+                           0.021f);
+        }
+        // legs: red thighs, gold knees, red/gold shins, red boots
+        var legRed = B("legs red armor metal", red);
+        var legGold = B("knee calf gold armor", goldC);
+        var boots = B("boots red armor metal", redDark);
+        var legJoint = B("hip joint metal", joint);
+        foreach (float sx in new[] { -1f, 1f })
+        {
+            legJoint.Sphere(V(sx * 0.20f, -0.32f), 0.13f, 20, 14);
+            legRed.Tube(new[] { V(sx * 0.21f, -0.34f), V(sx * 0.23f, -0.66f) }, 0.145f);
+            legGold.Sphere(V(sx * 0.23f, -0.70f, 0.05f), 0.115f, 20, 14,
+                           V(1, 1, 0.85f));
+            legRed.Tube(new[] { V(sx * 0.23f, -0.72f), V(sx * 0.24f, -1.02f) }, 0.125f);
+            legGold.Box(V(sx * 0.24f, -0.90f, 0.11f), V(0.15f, 0.30f, 0.07f));
+            boots.RoundedBox(V(sx * 0.24f, -1.10f, 0.07f),
+                             V(0.22f, 0.13f, 0.42f), 0.045f);
+            boots.RoundedBox(V(sx * 0.24f, -1.12f, 0.28f),
+                             V(0.20f, 0.09f, 0.16f), 0.035f);
+        }
+        // dark panel seams on chest/thighs (manufactured look)
+        var seams = B("panel seams metal", joint);
+        seams.Box(V(0, 0.30f, 0.215f), V(0.56f, 0.018f, 0.02f));
+        foreach (float sx in new[] { -1f, 1f })
+        {
+            seams.Box(V(sx * 0.23f, -0.52f, 0.145f), V(0.16f, 0.018f, 0.02f));
+            seams.Box(V(sx * 0.20f, 0.66f, 0.24f), V(0.24f, 0.018f, 0.02f),
+                      rotZ: sx * 0.35f);
+        }
+        return M("Iron Man-style armor", helmet, face, eyes, mouth, ears,
+                 neck, chest, pecs, reactorRing, reactor, abdomen, pelvis,
+                 belt, back, shoulders, armRed, armGold, hands, repulsors,
+                 legRed, legGold, boots, legJoint, seams);
     }
 
     static Mesh TajMahal()

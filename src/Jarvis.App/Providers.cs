@@ -179,7 +179,7 @@ public sealed class OpenAiCompatProvider : IAIProvider
         req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         if (_def.Id == "openrouter")
         {
-            req.Headers.Add("X-Title", "Jarvis New");
+            req.Headers.Add("X-Title", "Jarvis");
             req.Headers.Add("HTTP-Referer", "https://github.com/DEVIL1433/jarvis");
         }
         req.Content = new StringContent(JsonSerializer.Serialize(body),

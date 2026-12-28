@@ -53,10 +53,10 @@ and keeps it in its own library for instant offline use next time.
 
 ## 🚀 Install
 
-1. Download **`JarvisNew-Setup-v5.8.1.exe`** from the
+1. Download **`JarvisNew-Setup-v5.8.2.exe`** from the
    [latest release](https://github.com/DEVIL1433/jarvis/releases/latest).
 2. Run it — it installs for your user only, no admin password needed.
-3. Open **Jarvis New** from the Desktop shortcut.
+3. Open **Jarvis** from the Desktop shortcut.
 4. First-run wizard (or `settings` anytime): pick your AI provider —
    Gemini, OpenAI, Claude, Groq, OpenRouter, DeepSeek, Mistral, or a custom
    OpenAI-compatible base URL + model — and paste its API key. Or choose

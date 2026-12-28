@@ -1057,7 +1057,7 @@ public static class AutoUpdate
             var rel = await LatestAsync(ct);
             if (rel == null) return "Update check failed, Sir (no release / offline).";
             return IsNewer(rel.Tag)
-                ? $"New Jarvis {rel.Tag} ache, Sir! Current v{AppInfo.VersionShort}. Say 'update jarvis' — download + install Approve kore hobe. {rel.Url}"
+                ? $"Jarvis {rel.Tag} ache, Sir! Current v{AppInfo.VersionShort}. Say 'update jarvis' — download + install Approve kore hobe. {rel.Url}"
                 : $"Jarvis up to date, Sir. Current v{AppInfo.VersionShort}, latest {rel.Tag}.";
         }
         catch { return "Update check failed (offline?), Sir."; }

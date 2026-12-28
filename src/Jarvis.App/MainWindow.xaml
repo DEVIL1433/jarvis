@@ -1,4 +1,4 @@
-<Window x:Class="Jarvis.App.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:canvas="using:Microsoft.Graphics.Canvas.UI.Xaml" Title="Jarvis New">
+<Window x:Class="Jarvis.App.MainWindow" xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" xmlns:canvas="using:Microsoft.Graphics.Canvas.UI.Xaml" Title="Jarvis">
   <!-- Scene (Win2D) draws exact base design + live text. XAML only hosts
        transparent input over pill + hidden settings overlay. Design unchanged. -->
   <!-- v2.4 window mode: dark letterbox around the 1920x1080 scene,
@@ -56,7 +56,7 @@
            orange originals; theme mapper turns them blue in blue theme. -->
       <Border x:Name="ChatPanel" Width="430" Height="620" CornerRadius="18"
               HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,150,45,0"
-              Background="#591A0E06" BorderBrush="#CCFF9A3C" BorderThickness="1.5"
+              Background="#A61A0E06" BorderBrush="#CCFF9A3C" BorderThickness="1.5"
               Padding="18,14">
         <Border.Projection><PlaneProjection RotationY="-6"/></Border.Projection>
         <Grid>
@@ -103,6 +103,14 @@
               Background="#FF35E065" BorderBrush="#CCFFFFFF" BorderThickness="1.5"
               HorizontalAlignment="Left" VerticalAlignment="Top" Margin="36,36,0,0"
               IsHitTestVisible="False"/>
+      <!-- v5.8.2 visible brain status (local/cloud/not set up) -->
+      <Border x:Name="BrainStatusPill" CornerRadius="12" Background="#CC061A30"
+              BorderBrush="#992DAFFF" BorderThickness="1.2" Padding="12,5"
+              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="36,66,0,0"
+              IsHitTestVisible="False">
+        <TextBlock x:Name="BrainStatusLabel" Text="🧠 Brain check ho raha hai…"
+                   FontSize="15" FontFamily="Segoe UI Semibold" Foreground="#DFF4FF"/>
+      </Border>
       <TextBlock x:Name="WakeLabel" Text="Jarvis listening" FontSize="15"
                  FontFamily="Segoe UI Semilight" Foreground="#BFE8FF"
                  HorizontalAlignment="Left" VerticalAlignment="Top" Margin="64,38,0,0"
@@ -118,6 +126,12 @@
               Background="#66261606" BorderBrush="#99FF9A3C" BorderThickness="1.5"
               Foreground="#FFC98A" HorizontalAlignment="Left" VerticalAlignment="Top"
               Margin="1385,922,0,0" Click="OnToggleChat"/>
+      <!-- v5.8.2 always-visible window/fullscreen toggle -->
+      <Button x:Name="WindowToggleButton" Content="⛶ Window" FontSize="15"
+              Padding="14,6" CornerRadius="12" Background="#4D061A30"
+              BorderBrush="#992DAFFF" BorderThickness="1.2" Foreground="#DFF4FF"
+              HorizontalAlignment="Right" VerticalAlignment="Top"
+              Margin="0,26,45,0" Click="OnWindowToggle"/>
       <!-- v3.0 hologram controls toolbar (visible when model shown) -->
       <Border x:Name="HoloToolbar" Visibility="Collapsed" CornerRadius="18"
               Background="#4D061A30" BorderBrush="#992DAFFF" BorderThickness="1.2"
@@ -159,8 +173,8 @@
         </StackPanel>
       </Border>
       <!-- Settings overlay (hidden; type "settings", F2, or Ctrl+O) -->
-      <Grid x:Name="SettingsPanel" Visibility="Collapsed" Background="#40020A18">
-        <Border Width="720" Padding="36" CornerRadius="22" Background="#66061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+      <Grid x:Name="SettingsPanel" Visibility="Collapsed" Background="#8C020A18">
+        <Border Width="720" Padding="36" CornerRadius="22" Background="#E6061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
                 HorizontalAlignment="Center" VerticalAlignment="Center">
           <ScrollViewer x:Name="SettingsScroll" MaxHeight="920" VerticalScrollBarVisibility="Visible" VerticalScrollMode="Enabled"><StackPanel Spacing="12">
             <TextBlock Text="⚙ JARVIS SETTINGS" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
@@ -181,11 +195,12 @@
             <TextBox x:Name="OllamaModelBox" Header="Ollama model (backup)"/>
             <TextBox x:Name="OllamaUrlBox" Header="Ollama URL"/>
             <TextBlock x:Name="BrainSetupStateText" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
-            <Button Content="Brain setup (AI provider key or local Ollama auto)" Click="OnBrainSetup"/>
+            <Button Content="Run brain setup again (AI provider key or local Ollama auto)" Click="OnBrainSetup"/>
             <TextBlock Text="🎙 VOICE" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <TextBlock x:Name="VoiceState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
             <ToggleSwitch x:Name="SpeakToggle" Header="Speak replies (Piper, local)"/>
             <ToggleSwitch x:Name="MuteToggle" Header="Mute voice"/>
+            <Button Content="Test microphone (bolo, Jarvis sun ke dikhayega)" Click="OnMicTest"/>
             <ToggleSwitch x:Name="WakeToggle" Header="Wake word 'Jarvis' — say Jarvis + command (pauses under 30% battery)"/>
             <TextBlock Text="🪟 WINDOWS TOOLS" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ToggleSwitch x:Name="ToolsToggle" Header="Windows tools enabled"/>
@@ -198,6 +213,13 @@
             <ToggleSwitch x:Name="AutoRotateToggle" Header="Auto-rotate hologram object"/>
             <ToggleSwitch x:Name="RealisticModeToggle" Header="Realistic mode default (off = hologram mode)"/>
             <ToggleSwitch x:Name="WebModelsToggle" Header="Web models — unknown object: search web, download free model, add to library"/>
+            <TextBox x:Name="ProfileNameBox" Header="Your name"/>
+            <TextBox x:Name="ProfileCallNameBox" Header="What Jarvis calls you"/>
+            <ComboBox x:Name="ProfileHonorificBox" Header="Jarvis should say (Sir / Madam / name only / none)">
+              <ComboBoxItem Content="Sir"/><ComboBoxItem Content="Madam"/>
+              <ComboBoxItem Content="My name only"/><ComboBoxItem Content="No honorific"/>
+            </ComboBox>
+            <Button Content="Save profile" Click="OnSaveProfile"/>
             <TextBox x:Name="LibraryCapBox" Header="Downloaded model library cap (MB, default 500 — oldest unused auto-deleted)"/>
             <TextBox x:Name="LibraryMaxItemsBox" Header="Downloaded model library max models (default 60)"/>
             <TextBlock x:Name="LibraryStateText" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
@@ -276,7 +298,7 @@
             <ToggleSwitch x:Name="WebToggle" Header="Web search online (say: search online topic)"/>
             <ToggleSwitch x:Name="TrayToggle" Header="Close button hides to tray (Ctrl+Space show/hide, tray menu Quit)"/>
             <ToggleSwitch x:Name="ChatToggle" Header="Chat panel open (right side; Ctrl+H or say 'chat' toggles)"/>
-            <ToggleSwitch x:Name="AutostartToggle" Header="Start Jarvis New with Windows (this user only, approval needed)"/>
+            <ToggleSwitch x:Name="AutostartToggle" Header="Start Jarvis with Windows (this user only, approval needed)"/>
             <ToggleSwitch x:Name="AutoQualityToggle" Header="Auto quality by FPS / battery"/>
             <ToggleSwitch x:Name="SafeModeToggle" Header="Safe mode (no wake word, low quality, next start)"/>
             <TextBlock x:Name="ProdState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
@@ -296,12 +318,25 @@
         </Border>
       </Grid>
       <!-- First-run setup overlay (M8; type "setup" to reopen) -->
-      <Grid x:Name="SetupPanel" Visibility="Collapsed" Background="#40020A18">
-        <Border Width="720" Padding="36" CornerRadius="22" Background="#66061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+      <Grid x:Name="SetupPanel" Visibility="Collapsed" Background="#8C020A18">
+        <Border Width="720" Padding="36" CornerRadius="22" Background="#E6061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
                 HorizontalAlignment="Center" VerticalAlignment="Center">
           <StackPanel Spacing="14">
-            <TextBlock Text="⚙ JARVIS NEW SETUP" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock Text="⚙ JARVIS SETUP" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <TextBlock x:Name="SetupText" FontSize="17" FontFamily="Segoe UI Semilight" Foreground="#F2FAFF" TextWrapping="Wrap"/>
+            <TextBlock Text="👤 About you" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBox x:Name="SetupNameBox" Header="Your name"/>
+            <TextBox x:Name="SetupCallNameBox" Header="What should Jarvis call you? (username / nickname)"/>
+            <StackPanel Orientation="Horizontal" Spacing="10">
+              <ComboBox x:Name="SetupGenderBox" Header="Gender" Width="220">
+                <ComboBoxItem Content="Male"/><ComboBoxItem Content="Female"/>
+                <ComboBoxItem Content="Other"/><ComboBoxItem Content="Prefer not to say"/>
+              </ComboBox>
+              <ComboBox x:Name="SetupHonorificBox" Header="Jarvis should say" Width="260">
+                <ComboBoxItem Content="Sir"/><ComboBoxItem Content="Madam"/>
+                <ComboBoxItem Content="My name only"/><ComboBoxItem Content="No honorific"/>
+              </ComboBox>
+            </StackPanel>
             <TextBlock Text="🧠 Choose your brain" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ComboBox x:Name="SetupProviderBox" Header="Option 1: choose AI provider" SelectionChanged="OnSetupProviderChanged">
               <ComboBoxItem Content="Gemini"/><ComboBoxItem Content="OpenAI"/>
@@ -315,7 +350,7 @@
             <StackPanel Orientation="Horizontal" Spacing="10">
               <Button Content="Use AI key" Click="OnSetupProvider"/>
               <Button Content="Local brain auto setup" Click="OnSetupLocalBrain"/>
-              <Button Content="Offline only" Click="OnSetupOffline"/>
+              <Button Content="Later / Offline basic mode" Click="OnSetupOffline"/>
             </StackPanel>
             <ProgressBar x:Name="SetupProgress" Minimum="0" Maximum="100" Value="0" Visibility="Collapsed"/>
             <StackPanel Orientation="Horizontal" Spacing="10">
@@ -324,13 +359,13 @@
               <Button Content="Finish setup" Click="OnFinishSetup"/>
               <Button Content="Skip" Click="OnFinishSetup"/>
             </StackPanel>
-            <TextBlock x:Name="SetupStatus" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <TextBlock x:Name="SetupStatus" FontSize="16" FontFamily="Segoe UI Semibold" Foreground="#A8D4F2" TextWrapping="Wrap"/>
           </StackPanel>
         </Border>
       </Grid>
       <!-- Agent task progress overlay -->
       <Grid x:Name="TaskPanel" Visibility="Collapsed" Background="#33020A18">
-        <Border Width="640" Padding="30" CornerRadius="22" Background="#66061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+        <Border Width="640" Padding="30" CornerRadius="22" Background="#E6061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
                 HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,120,0,0">
           <StackPanel Spacing="10">
             <TextBlock Text="🤖 AGENT TASK" FontSize="22" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
@@ -340,8 +375,8 @@
         </Border>
       </Grid>
       <!-- Approval overlay for level-2 tool actions (exact action + target) -->
-      <Grid x:Name="ApprovalPanel" Visibility="Collapsed" Background="#40020A18">
-        <Border Width="640" Padding="36" CornerRadius="22" Background="#66061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+      <Grid x:Name="ApprovalPanel" Visibility="Collapsed" Background="#8C020A18">
+        <Border Width="640" Padding="36" CornerRadius="22" Background="#E6061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
                 HorizontalAlignment="Center" VerticalAlignment="Center">
           <StackPanel Spacing="14">
             <TextBlock Text="🛡 APPROVAL NEEDED" FontSize="26" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>

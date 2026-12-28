@@ -16,10 +16,10 @@ namespace Jarvis.App;
 
 public static class AppInfo
 {
-    public const string Version = "5.8.1.0";
-    public const string VersionShort = "5.8.1";
+    public const string Version = "5.8.2.0";
+    public const string VersionShort = "5.8.2";
     public static string AboutText() =>
-        $"Jarvis New v{Version}, Sir. Native Windows hologram assistant: " +
+        $"Jarvis v{Version}, Sir. Native Windows hologram assistant: " +
         "AI brain (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) " +
         "+ Ollama backup, local Whisper/Piper voice, " +
         "Windows tools with approval policy, 3D hologram objects, " +
@@ -40,7 +40,7 @@ public sealed class ProdSettings
     public string Theme { get; set; } = "blue"; // v2.3 default blue, orange restorable
     // v2.4 window mode: start full screen (current behaviour) first time,
     // then remember last mode + window bounds (physical pixels).
-    public bool StartFullScreen { get; set; } = true;
+    public bool StartFullScreen { get; set; } = false; // v5.8.2 fresh install = normal window; choice remembered after
     public int WindowX { get; set; } = 0;
     public int WindowY { get; set; } = 0;
     public int WindowWidth { get; set; } = 0;
@@ -49,6 +49,29 @@ public sealed class ProdSettings
     public bool ChatPanelOpen { get; set; } = true;
     public bool MinimizeToTray { get; set; } = true; // v2.7 close X -> tray
     public string SetupCompletedAt { get; set; } = "";
+    // v5.8.2 user profile: never assume Sir. Asked first run,
+    // editable in Settings. Honorific: Sir|Madam|Name|None.
+    public string UserName { get; set; } = "";
+    public string CallName { get; set; } = "";
+    public string Gender { get; set; } = "";
+    public string Honorific { get; set; } = "Sir";
+    public bool ProfileAsked { get; set; } = false;
+    public string Address =>
+        Honorific == "Madam" ? "Madam" :
+        Honorific == "Name" && CallName.Length > 0 ? CallName :
+        Honorific == "None" ? "" : "Sir";
+    public string ApplyHonorific(string text)
+    {
+        string a = Address;
+        if (a == "Sir") return text;
+        if (a.Length == 0)
+            return text.Replace(", Sir", "").Replace(" Sir.", ".")
+                       .Replace("Sir, ", "").Replace("Sir ", "");
+        return text.Replace(", Sir", ", " + a)
+                   .Replace(" Sir.", " " + a + ".")
+                   .Replace("Sir, ", a + ", ")
+                   .Replace("Hello Sir", "Hello " + a);
+    }
 
     readonly string _dir;
     public ProdSettings(string? dir = null) => _dir = dir ?? JarvisCore.DataDir;
@@ -77,6 +100,15 @@ public sealed class ProdSettings
                 if (r.TryGetProperty("SetupCompletedAt", out var d) &&
                     d.ValueKind == JsonValueKind.String)
                     s.SetupCompletedAt = d.GetString() ?? "";
+                string S(string n) =>
+                    r.TryGetProperty(n, out var e) &&
+                    e.ValueKind == JsonValueKind.String
+                        ? e.GetString() ?? "" : "";
+                s.UserName = S("UserName"); s.CallName = S("CallName");
+                s.Gender = S("Gender");
+                s.Honorific = S("Honorific") is "Madam" or "Name" or "None"
+                    ? S("Honorific") : "Sir";
+                s.ProfileAsked = B("ProfileAsked", false);
                 if (r.TryGetProperty("Theme", out var th) &&
                     th.ValueKind == JsonValueKind.String)
                     s.Theme = th.GetString() == "orange" ? "orange" : "blue";
@@ -113,7 +145,8 @@ public sealed class ProdSettings
         Directory.CreateDirectory(_dir);
         File.WriteAllText(JsonPath, JsonSerializer.Serialize(
             new { FirstRunDone, AutoQuality, SafeMode, SetupCompletedAt, Theme,
-                  StartFullScreen, WindowX, WindowY, WindowWidth, WindowHeight, ChatPanelOpen, MinimizeToTray },
+                  StartFullScreen, WindowX, WindowY, WindowWidth, WindowHeight, ChatPanelOpen, MinimizeToTray,
+                  UserName, CallName, Gender, Honorific, ProfileAsked },
             new JsonSerializerOptions { WriteIndented = true }));
         try
         {
@@ -464,7 +497,7 @@ public static class BackupService
             var manifest = zip.CreateEntry("backup-manifest.txt");
             using (var w = new StreamWriter(manifest.Open()))
             {
-                w.WriteLine($"Jarvis New backup v{AppInfo.Version}");
+                w.WriteLine($"Jarvis backup v{AppInfo.Version}");
                 w.WriteLine($"Created: {DateTime.Now:yyyy-MM-dd HH:mm:ss}");
                 w.WriteLine("Contains: database (WAL-safe snapshot), settings/state, skills, plugins, training, brain5, models list.");
                 w.WriteLine("NOT included (by design): brain-key*.dpapi (AI provider keys), " +
@@ -503,12 +536,12 @@ public static class BackupService
 
     public static string RestoreInfoText() =>
         "Restore is manual and approval-gated, Sir (never automatic):\n" +
-        "1. Close Jarvis New.\n" +
+        "1. Close Jarvis.\n" +
         "2. Keep a copy of the current jarvis.db first.\n" +
         "3. Unzip the backup and copy jarvis.db, *-settings.json, state json, skills\\, " +
         "plugins\\, training\\ and brain5\\ into " + JarvisCore.DataDir + ".\n" +
         "4. AI provider keys are not in any backup: paste again in Settings if needed.\n" +
-        "5. Open Jarvis New and say 'health check'.";
+        "5. Open Jarvis and say 'health check'.";
 }
 
 // v5.3 unified update check: GitHub Releases (DEVIL1433/jarvis) is the
@@ -584,7 +617,7 @@ public static class HealthCheck
     {
         string data = dataDir ?? JarvisCore.DataDir;
         var sb = new StringBuilder();
-        sb.AppendLine($"Health check, Sir — Jarvis New v{AppInfo.Version}");
+        sb.AppendLine($"Health check, Sir — Jarvis v{AppInfo.Version}");
         var prod = ProdSettings.Load(data);
         sb.AppendLine($"- App: v{AppInfo.Version}, first-run setup " +
             $"{(prod.FirstRunDone ? "done" : "not done (say setup)")}, " +
@@ -635,7 +668,7 @@ public static class HealthCheck
         var brain = BrainSettings.Load(data);
         bool whisper = File.Exists(Path.Combine(data, "voice", "ggml-base.en.bin"));
         bool piper = File.Exists(Path.Combine(data, "voice", "piper", "piper.exe"));
-        return "Welcome to Jarvis New, Sir.\n" +
+        return "Welcome to Jarvis, Sir.\n" +
             $"- Mic devices found: {NAudio.Wave.WaveInEvent.DeviceCount} " +
             "(allow microphone in Windows Settings > Privacy if 0)\n" +
             $"- Voice listen (Whisper local): {(whisper ? "ready" : "model missing")}\n" +

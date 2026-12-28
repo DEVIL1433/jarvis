@@ -882,26 +882,67 @@ public sealed class HologramScene
             var rf = Fmt(22); rf.HorizontalAlignment = CanvasHorizontalAlignment.Center;
             ds.DrawText(reply, new Windows.Foundation.Rect(560, 858, 800, 38), C(255, 255, 235, 210), rf);
         }
-        if (baseMode)
-        {
-            // exact base pill (mic/send/glass from design); live text only,
-            // centred horizontally + vertically in the pill (centre 961,953)
-            DrawPillText(ds, pillText);
-            return;
-        }
-        // Ask pill: clean vector interior over texture (kills double outline),
-        // mic/send circles + clean white medium text like target.
-        ds.FillRoundedRectangle(564, 936, 795, 111, 55, 55, C(42, 255, 150, 60));
+        // v5.8.2 real floating-glass Ask pill (dynamo: baked photo
+        // pill + transparent overlay looked fake). Cover any baked
+        // pill fully, then draw shadow, backdrop-darkened glass,
+        // inner highlight, edge glow, glass mic/send, reflection.
+        DrawRealGlassPill(ds, pillText);
+    }
+
+    void DrawRealGlassPill(CanvasDrawingSession ds, string pillText)
+    {
         float px = 572, py = 944, pw = 779, ph = 95;
-        using (var fill = new CanvasLinearGradientBrush(ds, C(215, 66, 48, 36), C(225, 24, 18, 14)))
+        // hide baked-in pill/buttons underneath (scene-dark mask)
+        using (var mask = new CanvasLinearGradientBrush(ds,
+            Color.FromArgb(255, 4, 8, 16), Color.FromArgb(255, 2, 4, 9)))
         {
-            fill.StartPoint = new Vector2(px, py); fill.EndPoint = new Vector2(px, py + ph);
+            mask.StartPoint = new Vector2(px - 30, py - 24);
+            mask.EndPoint = new Vector2(px - 30, py + ph + 30);
+            ds.FillRoundedRectangle(px - 30, py - 24, pw + 60, ph + 54,
+                60, 60, mask);
+        }
+        // soft shadow + platform reflection
+        ds.FillEllipse(px + pw / 2, py + ph + 16, pw * 0.46f, 17,
+            Color.FromArgb(120, 0, 0, 0));
+        ds.FillEllipse(px + pw / 2, py + ph + 13, pw * 0.40f, 10,
+            C(46, 255, 150, 60));
+        // outer edge glow
+        ds.FillRoundedRectangle(px - 7, py - 7, pw + 14, ph + 14, 54, 54,
+            C(52, 255, 150, 60));
+        // glass body: dark backdrop gradient (readable, not photo)
+        using (var fill = new CanvasLinearGradientBrush(ds,
+            C(238, 52, 64, 84), C(242, 10, 16, 28)))
+        {
+            fill.StartPoint = new Vector2(px, py);
+            fill.EndPoint = new Vector2(px, py + ph);
             ds.FillRoundedRectangle(px, py, pw, ph, 47, 47, fill);
         }
-        ds.DrawRoundedRectangle(px, py, pw, ph, 47, 47, C(245, 255, 200, 140), 2.4f);
+        // top glass sheen
+        using (var sheen = new CanvasLinearGradientBrush(ds,
+            Color.FromArgb(88, 255, 255, 255), Color.FromArgb(0, 255, 255, 255)))
+        {
+            sheen.StartPoint = new Vector2(px, py);
+            sheen.EndPoint = new Vector2(px, py + ph * 0.55f);
+            ds.FillRoundedRectangle(px + 6, py + 5, pw - 12, ph * 0.5f,
+                42, 42, sheen);
+        }
+        // edge + inner highlight
+        ds.DrawRoundedRectangle(px, py, pw, ph, 47, 47,
+            C(235, 255, 200, 140), 2.2f);
+        ds.DrawRoundedRectangle(px + 3, py + 3, pw - 6, ph - 6, 44, 44,
+            Color.FromArgb(70, 255, 255, 255), 1f);
+        // mic glass button
         float mx = 633, my = 991;
-        ds.FillCircle(mx, my, 34, C(80, 255, 150, 60));
-        ds.DrawCircle(mx, my, 29, C(255, 255, 190, 115), 2.4f);
+        ds.FillCircle(mx, my + 3, 31, Color.FromArgb(110, 0, 0, 0));
+        using (var mb = new CanvasRadialGradientBrush(ds,
+            C(235, 90, 130, 170), C(240, 18, 28, 46)))
+        {
+            mb.Center = new Vector2(mx - 10, my - 12);
+            mb.RadiusX = 44; mb.RadiusY = 44;
+            ds.FillCircle(mx, my, 30, mb);
+        }
+        ds.DrawCircle(mx, my, 30, C(240, 255, 200, 140), 2f);
+        ds.FillCircle(mx - 11, my - 14, 6, Color.FromArgb(150, 255, 255, 255));
         ds.FillRoundedRectangle(mx - 6, my - 16, 12, 21, 6, 6, Amber);
         for (int si = 0; si < 12; si++)
         {
@@ -911,8 +952,18 @@ public sealed class HologramScene
         }
         ds.DrawLine(mx, my + 15, mx, my + 21, Amber, 2.6f);
         DrawPillText(ds, pillText);
+        // send glass button
         float sx = 1293;
-        ds.DrawCircle(sx, my, 29, C(220, 255, 225, 195), 2f);
+        ds.FillCircle(sx, my + 3, 31, Color.FromArgb(110, 0, 0, 0));
+        using (var sb = new CanvasRadialGradientBrush(ds,
+            C(235, 90, 130, 170), C(240, 18, 28, 46)))
+        {
+            sb.Center = new Vector2(sx - 10, my - 12);
+            sb.RadiusX = 44; sb.RadiusY = 44;
+            ds.FillCircle(sx, my, 30, sb);
+        }
+        ds.DrawCircle(sx, my, 30, C(240, 255, 200, 140), 2f);
+        ds.FillCircle(sx - 11, my - 14, 6, Color.FromArgb(150, 255, 255, 255));
         var arrow = new[] { new Vector2(sx - 9, my - 11), new Vector2(sx + 14, my), new Vector2(sx - 9, my + 11), new Vector2(sx - 4, my) };
         using var ga = CanvasGeometry.CreatePolygon(ds, arrow);
         ds.FillGeometry(ga, Cream);

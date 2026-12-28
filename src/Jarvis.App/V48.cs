@@ -525,7 +525,7 @@ public static class Pilot
             WindowAllowed("notepad", "Untitled - Notepad") &&
             !WindowAllowed("consent", "User Account Control") &&
             !WindowAllowed("chrome", "Sign in - Google") &&
-            !WindowAllowed("JarvisNew", "Jarvis New"));
+            !WindowAllowed("JarvisNew", "Jarvis"));
         int before = _steps; _steps = MaxSteps;
         C("pilot-step-cap", !StepAllowed());
         _steps = before;

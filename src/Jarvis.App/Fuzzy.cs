@@ -110,6 +110,7 @@ public static class Fuzzy
         ["ornge"] = "orange", ["setpu"] = "setup", ["versin"] = "version",
         ["abut"] = "about", ["updte"] = "update",
         ["hologrm"] = "hologram", ["hologam"] = "hologram",
+        ["holo"] = "hologram", ["holgram"] = "hologram",
         ["wirefram"] = "wireframe", ["explod"] = "explode",
         ["rotat"] = "rotate", ["biger"] = "bigger", ["smaler"] = "smaller",
         ["listn"] = "listening", ["port"] = "ports",
@@ -372,6 +373,16 @@ public static class Fuzzy
             norm = Regex.Replace(norm,
                 @"\b(iroman|ironman|iornman|iromman|iron-man|iorn man|irom man|iron mann|iron man)\b",
                 "iron man");
+            // v5.8.2: 'holo gram' (split word, dynamo screenshot)
+            // is hologram, NEVER 'hole glam' object search.
+            norm = Regex.Replace(norm,
+                @"\b(holo gram|holo-gram|hole gram|hol gram)\b",
+                "hologram");
+            // v5.8.2 speech-error dictionary (domain words):
+            norm = Regex.Replace(norm, @"\breal stick\b", "realistic");
+            norm = Regex.Replace(norm, @"\bwire frame\b", "wireframe");
+            norm = Regex.Replace(norm, @"\bbrain set up\b", "brain setup");
+            norm = Regex.Replace(norm, @"\bfull scream\b", "full screen");
         }
 
         // Strip polite prefixes for matching, remember to keep command

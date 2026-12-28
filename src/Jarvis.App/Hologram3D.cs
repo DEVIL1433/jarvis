@@ -25,9 +25,10 @@ public sealed class HologramSettings
     public bool WebModels { get; set; } = true; // v2.8 web model library
     // v5.8.1 downloaded-model library size control (Settings):
     // LRU auto-delete oldest unused over cap; pinned/imported/
-    // built-in never deleted. Defaults 500 MB / 60 models.
+    // built-in never deleted. v5.8.2 dynamo rule: max 250 stored
+    // holograms + 500 MB size guard; beyond cap = temporary only.
     public int LibraryCapMB { get; set; } = 500;
-    public int LibraryMaxItems { get; set; } = 60;
+    public int LibraryMaxItems { get; set; } = 250;
     public string Mode { get; set; } = "hologram"; // v3.0 hologram | realistic
     // v5.2 avatar centre (default OFF: locked blue core stays default)
     public bool AvatarMode { get; set; } = false;
@@ -44,7 +45,13 @@ public sealed class HologramSettings
             if (File.Exists(s.FilePath))
             {
                 var loaded = JsonSerializer.Deserialize<HologramSettings>(File.ReadAllText(s.FilePath));
-                if (loaded != null) { loaded._dir = s._dir; return loaded; }
+                if (loaded != null)
+                {
+                    loaded._dir = s._dir;
+                    if (loaded.LibraryMaxItems == 60)
+                        loaded.LibraryMaxItems = 250; // v5.8.2 new cap
+                    return loaded;
+                }
             }
         }
         catch { }
@@ -357,6 +364,50 @@ public static class HologramCommands
         bool second = tok[1] is "system" or "sistm" or "sistem" or "systm" ||
                       Fuzzy.Levenshtein(tok[1], "system") <= 1;
         return first && second;
+    }
+
+    // v5.8.2 MODE commands for the CURRENT object. 'make the holo
+    // gram realistic' / 'realistic mode' / 'hologram mode' /
+    // wireframe / front view etc are never an object search.
+    // Returns reply or null (not a mode command).
+    public static string? TryModeCommand(string q, HologramState holo)
+    {
+        string t = Clean(Fuzzy.Fix(q.Trim()));
+        t = Regex.Replace(t, @"\b(holo gram|holo-gram|hole gram)\b", "hologram");
+        t = Regex.Replace(t, @"^(please |jarvis[, ]+)", "");
+        string cur = holo.Active ? holo.Name : "hologram";
+        if (Regex.IsMatch(t,
+            @"^(make|set|turn|switch|change)? ?(it|the hologram|hologram|this|the model|model)? ?(to |into )?(realistic|real)( mode)?$") ||
+            t is "realistic mode" or "studio mode")
+        {
+            holo.Mode = HoloMode.Realistic;
+            return $"Realistic mode, Sir — {cur} with solid materials, studio light. Say 'hologram mode' to switch back.";
+        }
+        if (Regex.IsMatch(t,
+            @"^(make|set|turn|switch|change)? ?(it|the hologram|hologram|this|the model|model)? ?(to |into )?hologram( mode)?$") ||
+            t is "hologram mode" or "holo mode" or "holographic mode")
+        {
+            holo.Mode = HoloMode.Hologram;
+            return $"Hologram mode, Sir — {cur} with cyan glow, scan beam, particles.";
+        }
+        if (t is "wireframe" or "wireframe on" or "show wireframe" or
+            "make it wireframe" or "wireframe mode")
+        { holo.Wireframe = true; return "Wireframe on, Sir."; }
+        if (t is "solid" or "wireframe off" or "solid mode" or
+            "make it solid")
+        { holo.Wireframe = false; return "Solid mode, Sir."; }
+        var vm = Regex.Match(t,
+            @"^(?:show |make it |turn to )?(front|back|left|right|top|bottom)(?: view| side)?$");
+        if (vm.Success && (t.Contains("view") || t.Contains("side") ||
+            t.StartsWith("show ") || t.StartsWith("make it ") ||
+            t.StartsWith("turn to ")))
+        {
+            if (holo.Mesh == null)
+                return "No model shown yet, Sir. Say 'show me a car' first.";
+            holo.SetView(vm.Groups[1].Value);
+            return $"{char.ToUpper(vm.Groups[1].Value[0])}{vm.Groups[1].Value[1..]} view, Sir.";
+        }
+        return null;
     }
 
     // Returns reply text if this was a hologram command, else null.

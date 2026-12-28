@@ -3,6 +3,16 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [5.8.2] - 2026-12-28
+
+### Fixed
+- Brain setup is checked on every launch: if no cloud key and the local Ollama model is not verified ready, the setup wizard opens (reinstall/upgrade no longer skips it silently); if ready, a clear `Local brain ready: llama3.2:3b` (or cloud provider) status line shows. Settings button renamed to "Run brain setup again" with visible brain status.
+- A downloaded hologram model always replaces the current object; a late/stale download can never overwrite a newer command (cat downloaded but the old rocket stayed on screen).
+- `make the holo gram realistic`, `realistic mode`, `hologram mode`, wireframe and front/back/left/right/top/bottom views are mode commands for the current object — never an online object search (`hole glam` bug). Split words `holo gram` are understood as `hologram`.
+- Always-visible Window / Full screen button (top-right); Esc exits full screen; fresh installs start in a normal window and the choice is remembered.
+- Uninstaller auto-closes 3 seconds after PASS (Uninstall button hidden so it cannot be clicked again), black-box button repaint fixed, proper success exit code, registry uninstall entry verified removed and an app manifest added so Windows Program Compatibility Assistant no longer claims it 'might not have uninstalled correctly'.
+- Settings microphone test (speak, Jarvis shows what it heard) and a clearer "mic se awaz nahi aayi" message with the Windows mic-permission path.
+
 ## [5.8.1] - 2026-12-23
 
 ### Added

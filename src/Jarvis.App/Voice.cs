@@ -212,7 +212,8 @@ public sealed class VoiceService
         lock (_samplesGate) { snapshot = _samples.ToArray(); _samples.Clear(); }
         if (send && snapshot.Length > 4000) UtteranceReady?.Invoke(snapshot);
         else if (silentRestart && wasWake) WakeSegmentEmpty?.Invoke();
-        else if (send) Error?.Invoke("I heard nothing, Sir. Try again, closer to the mic.");
+        else if (send) Error?.Invoke("I heard nothing, Sir — mic se awaz nahi aayi. " +
+                "Closer to the mic bolo, ya Settings > Test microphone se check karo.");
     }
 
     public void CancelListening() => StopListening(send: false);

@@ -605,6 +605,37 @@ public static class SystemControl
         catch { return "Instagram post failed (offline?), Sir. Fake kori nai."; }
     }
 
+    // v5.8.2 app-open intent, Hindi/English mix:
+    // "VS Code open karo", "WhatsApp kholo", "open Chrome",
+    // "open app WhatsApp". Returns app name or null.
+    public static string? ParseAppOpen(string q)
+    {
+        string t = q.Trim().TrimEnd('.', '!', '?').Trim();
+        string low = t.ToLowerInvariant();
+        var m = Regex.Match(low,
+            @"^(.+?)\s+(open karo|open koro|kholo|chalu karo|start karo|open kar do)$");
+        if (m.Success)
+        {
+            string name = m.Groups[1].Value.Trim();
+            if (name is "settings" or "chat" or "desktop" or
+                "downloads" or "documents") return null;
+            return name;
+        }
+        m = Regex.Match(low, @"^open app\s+(.+)$");
+        if (m.Success) return m.Groups[1].Value.Trim();
+        m = Regex.Match(low, @"^open\s+(.+)$");
+        if (m.Success)
+        {
+            string name = m.Groups[1].Value.Trim();
+            if (name is "settings" or "chat" or "desktop" or
+                "downloads" or "documents" or "desktop folder" or
+                "downloads folder" or "documents folder" ||
+                name.StartsWith("http")) return null;
+            return name;
+        }
+        return null;
+    }
+
     public static async Task<(string tag, string reply)?> TryHandleAsync(
         string q, Func<ApprovalRequest, Task<bool>> approver,
         Func<string, Task<(string reply, string brain)>> brainAsk)
@@ -657,9 +688,9 @@ public static class SystemControl
                 : "Windows: " + string.Join(" | ", wins.Select(w => w.title).Take(15)) +
                   "\nSay 'focus <name>' / 'close window <name>'.");
         }
-        if (low.StartsWith("open app "))
+        if (ParseAppOpen(t) is string appName)
         {
-            string name = t[9..].Trim();
+            string name = appName;
             if (IsShellOrAdmin(name))
             {
                 Audit("pc_open_app", name, false, "blocked shell/admin");
@@ -669,8 +700,9 @@ public static class SystemControl
             string? target = app?.target ?? ToolRegistry.ResolveApp(name);
             string display = app?.name ?? name;
             if (target == null)
-                return ("PC", $"'{name}' app pai nai, Sir. 'list apps' bolo.");
-            var lnk = LnkGuard.Inspect(display, target); // M1 preview+block
+                return ("PC", $"'{name}' installed nahi mila, Sir — random app nahi kholunga. " +
+                    "'list apps' bolo, ya web version chahiye to bolo 'web par kholo'.");
+            var lnk = LnkGuard.Inspect(display, target);
             if (lnk.Blocked)
             {
                 Audit("pc_open_app", display, false, "blocked: " + lnk.Reason);
@@ -680,8 +712,24 @@ public static class SystemControl
                     lnk.Preview, lnk.Target) is string denied)
                 return ("PC", denied);
             bool ok = PcControl.Launch(target);
-            Audit("pc_open_app", display, true, ok ? "opened" : "open failed");
-            return ("PC", ok ? $"Opening {display}, Sir." : $"Open failed: {display}, Sir.");
+            // Verify a window actually appeared before claiming.
+            bool seen = false;
+            if (ok)
+            {
+                for (int i = 0; i < 6 && !seen; i++)
+                {
+                    await Task.Delay(500, ct).ContinueWith(_ => { });
+                    seen = PcControl.Windows().Any(w =>
+                        w.title.Contains(display, StringComparison.OrdinalIgnoreCase) ||
+                        w.title.Contains(name, StringComparison.OrdinalIgnoreCase));
+                }
+            }
+            Audit("pc_open_app", display, true,
+                ok ? (seen ? "opened+window-seen" : "launched-window-not-seen")
+                   : "open failed");
+            return ("PC", !ok ? $"Open failed: {display}, Sir."
+                : seen ? $"{display} khul gaya, Sir."
+                : $"{display} start kiya, Sir — window abhi dikha nahi, thoda wait karo.");
         }
         if (low.StartsWith("focus ") || low.StartsWith("switch to "))
         {

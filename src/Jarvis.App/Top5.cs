@@ -470,7 +470,7 @@ public sealed class TrayHotkeyService : IDisposable
                 Flags = 0x1 | 0x2 | 0x4, // MESSAGE|ICON|TIP
                 CallbackMessage = WM_TRAY,
                 Icon = _hicon,
-                Tip = "Jarvis New — Ctrl+Space show/hide",
+                Tip = "Jarvis — Ctrl+Space show/hide",
             };
             TrayOk = Shell_NotifyIcon(0 /*NIM_ADD*/, ref nid);
             JarvisCore.Log($"tray ok={TrayOk} hotkeyCtrlSpace ok={HotkeyOk} dictationCtrlShiftD ok={DictationHotkeyOk} emergencyCtrlShiftEsc ok={EmergencyHotkeyOk}");

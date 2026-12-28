@@ -182,6 +182,19 @@ public static class Program
             Check("route-gemini-first",
                 rGem.Brain == "Gemini" && rGem.Text.Contains("gemini answer") && rGem.Text.Contains("Confidence:") && ensureCalls == 0,
                 rGem.Brain);
+            // v5.8.2 invalid cloud key: local brain silently takes
+            // over, NO error shown to user (log/Settings only).
+            var rBadKey = new BrainRouter(BrainSettings.Load(tmpDir),
+                    new FakeProvider("Gemini", null), okP, ensureUp, webEmpty)
+                .AskAsync("compare and design architecture in detail for winter fog river app", new List<ChatTurn>())
+                .GetAwaiter().GetResult();
+            Check("v582-invalid-key-silent-local-fallback",
+                rBadKey.Brain == "Ollama" &&
+                rBadKey.Text.Contains("local answer") &&
+                !rBadKey.Text.Contains("failed", StringComparison.OrdinalIgnoreCase) &&
+                !rBadKey.Text.Contains("down (test)") &&
+                !rBadKey.Text.Contains("key", StringComparison.OrdinalIgnoreCase),
+                rBadKey.Brain + ": " + rBadKey.Text);
             BrainSettings.Load(tmpDir).DeleteKey();
             // Both brains down -> web extract summary with sources.
             var rWeb = new BrainRouter(ts2, fail, new FakeProvider("Ollama", null), ensureDown, webHits)
@@ -944,8 +957,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.8.1.0" &&
-                    AppInfo.AboutText().Contains("5.8.1.0"));
+                Check("prod-version-about", AppInfo.Version == "5.8.2.0" &&
+                    AppInfo.AboutText().Contains("5.8.2.0"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
                 var v48fails = V48.SelfTest();
@@ -1080,7 +1093,7 @@ public static class Program
                         w1.WindowY == 80 && w1.WindowWidth == 1280 && w1.WindowHeight == 720;
                     w1.StartFullScreen = true; w1.Save();
                     bool backFull = ProdSettings.Load(winDir).StartFullScreen;
-                    Check("window-default-fullscreen-persist", defFull && persisted && backFull);
+                    Check("window-default-fullscreen-persist", !defFull && persisted && backFull); // v5.8.2 fresh = normal window
                     Check("window-toggle-parse",
                         WindowModePolicy.Toggle(true) == false &&
                         WindowModePolicy.Toggle(false) == true &&
@@ -1121,7 +1134,7 @@ public static class Program
                         ChatPanelPolicy.ParseCommand("chat history kholo") == true &&
                         ChatPanelPolicy.ParseCommand("open histry") == true &&
                         !ChatPanelPolicy.FriendlyToolFailure("open chat history").Contains("Tool failed"));
-                Check("chat-glass-alpha", ChatGlass.PanelAlphaMax <= 0x73 && ChatGlass.BubbleAlphaMax <= 0x80);
+                Check("chat-glass-alpha", ChatGlass.PanelAlphaMax <= 0xA6 && ChatGlass.BubbleAlphaMax <= 0xB3); // v5.8.2 readability
                 Check("overlay-glass-alpha", OverlayGlass.CardAlphaMax <= 0x73 && OverlayGlass.DimAlphaMax <= 0x40 && OverlayGlass.BlueAccentIsBlue);
                 // v2.6 understanding routing (his exact bug question first)
                 {
@@ -2181,14 +2194,22 @@ public static class Program
                         "https://raw.githubusercontent.com/test/cube.glb",
                         "test", "CC0");
                     var save1 = WebModels.SaveValidated(store, "cube test",
-                                                        entry, glbBytes);
+                        entry, glbBytes,
+                        new HologramSettings(tmpRoot) { LibraryMaxItems = 0 });
                     var save2 = WebModels.SaveValidated(store, "cube alias",
                                                         entry, glbBytes);
-                    bool dedupeOk = save1.Ok && save2.Ok && save2.FromCache &&
-                        !File.Exists(Path.Combine(libDir, "cube-alias.glb")) &&
-                        WebModels.CachedPath(store, "cube alias") != null;
-                    Check("v581-library-dedupe-alias", dedupeOk,
-                        save2.Message);
+                    // v5.8.2 quality gate: 12-triangle cube is
+                    // temporary only, never saved to library.
+                    bool dedupeOk = save1.Ok && save2.Ok &&
+                        !File.Exists(Path.Combine(libDir, "cube-test.glb")) &&
+                        save1.Path != null &&
+                        save1.Path.Contains("temp");
+                    Check("v582-library-quality-temp-only", dedupeOk,
+                        save1.Message);
+                    Check("v582-library-cap-250",
+                        new HologramSettings(tmpRoot).LibraryMaxItems == 250 &&
+                        WebModels.LibraryStatusText(store,
+                            new HologramSettings(tmpRoot)).Contains("/250"));
                     int cleared = WebModels.ClearDownloadedLibrary(store);
                     bool clearOk = cleared >= 1 &&
                         File.Exists(Path.Combine(libDir, "pinned-one.glb")) &&
@@ -2197,11 +2218,110 @@ public static class Program
                     Check("v581-library-clear-keeps-pinned-imported", clearOk,
                         $"cleared={cleared}");
                     var defSettings = new HologramSettings(tmpRoot);
-                    Check("v581-library-defaults-500mb-60",
+                    Check("v582-library-defaults-500mb-250",
                         defSettings.LibraryCapMB == 500 &&
-                        defSettings.LibraryMaxItems == 60,
+                        defSettings.LibraryMaxItems == 250,
                         WebModels.LibraryStatusText(store, defSettings));
                     try { Directory.Delete(tmpRoot, true); } catch { }
+                }
+                // v5.8.2 dynamo live bugs (28 Dec screenshot):
+                // cat phrase, holo gram realistic, brain launch,
+                // rocket premium route, display switch replaces.
+                {
+                    var h582 = new HologramState();
+                    h582.Show(MeshLibrary.Build("rocket"), "rocket");
+                    var catIntent = WebModels.ResolveObjectIntent(
+                        "how a cat look like , make a hologram");
+                    // mock download: cat mesh replaces rocket on screen
+                    var catMesh = MeshLibrary.Build("penguin");
+                    h582.Show(catMesh, catIntent?.Label ?? "cat");
+                    bool catOk = catIntent?.Canonical == "cat" &&
+                        h582.Name == "cat" && h582.Mesh == catMesh &&
+                        h582.Active && !h582.IsSolar;
+                    Check("v582-cat-phrase-display-switch", catOk,
+                        $"intent={catIntent?.Canonical} name={h582.Name}");
+                    string? modeReply = HologramCommands.TryModeCommand(
+                        "make the holo gram realistic", h582);
+                    bool modeOk = modeReply != null &&
+                        h582.Mode == HoloMode.Realistic &&
+                        h582.Name == "cat" && h582.Mesh == catMesh &&
+                        !Fuzzy.Fix("make the holo gram realistic")
+                            .Contains("hole") &&
+                        HologramCommands.TryModeCommand(
+                            "realistic mode", h582) != null &&
+                        HologramCommands.TryModeCommand(
+                            "hologram mode", h582) != null &&
+                        h582.Mode == HoloMode.Hologram &&
+                        HologramCommands.TryModeCommand(
+                            "make it wireframe", h582) != null &&
+                        h582.Wireframe &&
+                        HologramCommands.TryModeCommand(
+                            "front view", h582) != null &&
+                        h582.ViewName == "front" &&
+                        HologramCommands.TryModeCommand(
+                            "show me a cat", h582) == null &&
+                        HologramCommands.TryModeCommand(
+                            "show me a black hole", h582) == null;
+                    Check("v582-holo-gram-realistic-mode", modeOk,
+                        $"reply={modeReply} fuzzy={Fuzzy.Fix("make the holo gram realistic")}");
+                    var rocketRoute = WebModels.PremiumRoute("show me a rocket");
+                    Check("v582-rocket-premium-saturnv",
+                        rocketRoute?.query == "saturn rocket" &&
+                        (rocketRoute?.label.Contains("Saturn V") ?? false),
+                        $"route={rocketRoute?.query}/{rocketRoute?.label}");
+                    var ready582 = new BrainSetupStatus(
+                        false, true, true, true, "llama3.2:3b", "ok");
+                    var dead582 = new BrainSetupStatus(
+                        false, false, false, false, "llama3.2:3b", "no");
+                    // Broad intent set: question vs hologram vs
+                    // mode vs command — nothing random.
+                    bool broadOk =
+                        WebModels.ResolveObjectIntent("what is a cat") == null &&
+                        WebModels.ResolveObjectIntent("explain gravity") == null &&
+                        WebModels.ResolveObjectIntent("how a cat look like , make a hologram")?.Canonical == "cat" &&
+                        WebModels.ResolveObjectIntent("show me a rocket")?.Canonical == "rocket" &&
+                        WebModels.ResolveObjectIntent("elefant dekhao")?.Canonical == "elephant" &&
+                        WebModels.ResolveObjectIntent("settings") == null &&
+                        WebModels.ResolveObjectIntent("window mode") == null &&
+                        WebModels.IsKnownObject("cat") &&
+                        !WebModels.IsKnownObject("hole glam") &&
+                        HologramCommands.TryModeCommand("make the holo gram realistic", h582) != null &&
+                        HologramCommands.TryModeCommand("real stick mode", h582) != null &&
+                        HologramCommands.TryModeCommand("wire frame", h582) != null &&
+                        HologramCommands.TryModeCommand("what is realistic", h582) == null &&
+                        Fuzzy.Fix("make the holo gram realistic") ==
+                            "make the hologram realistic";
+                    var prof = new ProdSettings(Path.GetTempPath())
+                        { Honorific = "Madam", CallName = "Priya" };
+                    Check("v582-profile-honorific",
+                        prof.ApplyHonorific("Hello, Sir. Done, Sir.") ==
+                            "Hello, Madam. Done, Madam." &&
+                        new ProdSettings(Path.GetTempPath()) { Honorific = "Name", CallName = "dynamo" }
+                            .ApplyHonorific("Done, Sir.") == "Done, dynamo.");
+                    Check("v582-app-open-intent",
+                        SystemControl.ParseAppOpen("VS Code open karo") == "vs code" &&
+                        SystemControl.ParseAppOpen("WhatsApp kholo") == "whatsapp" &&
+                        SystemControl.ParseAppOpen("open Chrome") == "chrome" &&
+                        SystemControl.ParseAppOpen("open app WhatsApp") == "whatsapp" &&
+                        SystemControl.ParseAppOpen("open settings") == null &&
+                        SystemControl.ParseAppOpen("show me a car") == null &&
+                        SystemControl.ParseAppOpen("what is whatsapp") == null);
+                    Check("v582-intent-broad-no-random", broadOk,
+                        $"cat={WebModels.ResolveObjectIntent("how a cat look like , make a hologram")?.Canonical} " +
+                        $"ele={WebModels.ResolveObjectIntent("elefant dekhao")?.Canonical} " +
+                        $"knownCat={WebModels.IsKnownObject("cat")} knownHole={WebModels.IsKnownObject("hole glam")} " +
+                        $"mode1={HologramCommands.TryModeCommand("make the holo gram realistic", h582) != null} " +
+                        $"mode2={HologramCommands.TryModeCommand("real stick mode", h582) != null} " +
+                        $"mode3={HologramCommands.TryModeCommand("wire frame", h582) != null} " +
+                        $"modeQ={HologramCommands.TryModeCommand("what is realistic", h582) == null} " +
+                        $"q1={WebModels.ResolveObjectIntent("what is a cat") == null} " +
+                        $"set={WebModels.ResolveObjectIntent("settings") == null} " +
+                        $"win={WebModels.ResolveObjectIntent("window mode") == null}");
+                    Check("v582-brain-launch-check",
+                        BrainSetup.LaunchAction(true, "local", dead582) == "wizard" &&
+                        BrainSetup.LaunchAction(true, "local", ready582) == "ready" &&
+                        BrainSetup.ReadyLine(ready582) ==
+                            "Local brain ready: llama3.2:3b");
                 }
                 // Live Iron Man test: online style search first,
                 // honest armor fallback if nothing free/usable.

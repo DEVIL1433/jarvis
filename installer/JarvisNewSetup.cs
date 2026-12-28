@@ -1,4 +1,4 @@
-// Jarvis New Setup v5.8.1.0 — GUI installer + uninstaller (same source).
+// Jarvis Setup v5.8.2.0 — GUI installer + uninstaller (same source).
 // Clean Dark Pro style, orange accent. User-scope only, NO admin:
 // installs to %LOCALAPPDATA%\JarvisNew, Desktop + Start Menu shortcuts,
 // HKCU uninstall registry entry. Upgrade keeps all user data (database,
@@ -28,16 +28,16 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyTitle("Jarvis New Setup")]
-[assembly: AssemblyProduct("Jarvis New")]
-[assembly: AssemblyVersion("5.8.1.0")]
-[assembly: AssemblyFileVersion("5.8.1.0")]
+[assembly: AssemblyTitle("Jarvis Setup")]
+[assembly: AssemblyProduct("Jarvis")]
+[assembly: AssemblyVersion("5.8.2.0")]
+[assembly: AssemblyFileVersion("5.8.2.0")]
 
 namespace JarvisNewSetup
 {
     static class Program
     {
-        public const string Version = "5.8.1.0";
+        public const string Version = "5.8.2.0";
         public const string Magic = "JARVISNWPAYLOAD1"; // 16 bytes
         public static readonly Color Bg = Color.FromArgb(17, 17, 19);
         public static readonly Color Panel = Color.FromArgb(28, 28, 32);
@@ -58,8 +58,8 @@ namespace JarvisNewSetup
             if (opt.ParseError != null)
             {
                 if (!opt.Silent)
-                    MessageBox.Show("Jarvis New Setup: " + opt.ParseError,
-                        "Jarvis New Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("Jarvis Setup: " + opt.ParseError,
+                        "Jarvis Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 2;
             }
             string exeName = Path.GetFileNameWithoutExtension(
@@ -84,13 +84,16 @@ namespace JarvisNewSetup
                     ? (Form)new UninstallForm(opt)
                     : new InstallForm(opt);
                 Application.Run(form);
-                return 0;
+                // v5.8.2: real exit code (0 = success/cancel-clean,
+                // 1 = failed) so Windows PCA / callers see success.
+                var uf = form as UninstallForm;
+                return uf != null ? uf.ExitCode : 0;
             }
             catch (Exception ex)
             {
                 if (!opt.Silent)
-                    MessageBox.Show("Jarvis New Setup failed:\n" + ex.Message,
-                        "Jarvis New Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show("Jarvis Setup failed:\n" + ex.Message,
+                        "Jarvis Setup", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return 1;
             }
         }
@@ -99,6 +102,7 @@ namespace JarvisNewSetup
     sealed class Options
     {
         public bool Silent, Fresh, Uninstall, KeepData = true, Launch, NoShortcuts;
+        public bool AutoBrain = true; // one install consent: free local brain auto setup
         public string TestDir;
         public string ParseError;
         public string TargetDir
@@ -132,6 +136,7 @@ namespace JarvisNewSetup
                 else if (a == "/fresh") o.Fresh = true;
                 else if (a == "/upgrade") o.Fresh = false;
                 else if (a == "/uninstall") o.Uninstall = true;
+                else if (a == "/noautobrain") o.AutoBrain = false;
                 else if (a == "/keepdata") o.KeepData = true;
                 else if (a == "/removedata" || a == "/removeall") o.KeepData = false;
                 else if (a == "/launch") o.Launch = true;
@@ -168,7 +173,7 @@ namespace JarvisNewSetup
             {
                 Directory.CreateDirectory(_target);
                 File.AppendAllText(Path.Combine(_target, "install.log"),
-                    "=== Jarvis New Setup v" + Program.Version + " " +
+                    "=== Jarvis Setup v" + Program.Version + " " +
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " ===\r\n" +
                     Text + "\r\n");
             }
@@ -306,7 +311,7 @@ namespace JarvisNewSetup
                             Path.GetFullPath(target).TrimEnd('\\') + "\\",
                             StringComparison.OrdinalIgnoreCase))
                     {
-                        log.Line("Closing running Jarvis New from target folder (pid " + p.Id + ")");
+                        log.Line("Closing running Jarvis from target folder (pid " + p.Id + ")");
                         // v5.3 graceful first so DB/settings flush.
                         bool graceful = false;
                         try { graceful = p.CloseMainWindow(); } catch { }
@@ -319,7 +324,7 @@ namespace JarvisNewSetup
                         }
                         else log.Line("Closed gracefully pid " + p.Id);
                     }
-                    else log.Line("Jarvis New running from another folder: left alone");
+                    else log.Line("Jarvis running from another folder: left alone");
                 }
                 catch { }
             }
@@ -375,7 +380,7 @@ namespace JarvisNewSetup
             linkType.InvokeMember("WorkingDirectory", BindingFlags.SetProperty, null, link,
                 new object[] { workDir });
             linkType.InvokeMember("Description", BindingFlags.SetProperty, null, link,
-                new object[] { "Jarvis New hologram assistant v" + Program.Version });
+                new object[] { "Jarvis hologram assistant v" + Program.Version });
             string ico = Path.Combine(workDir, "Assets", "jarvis.ico");
             linkType.InvokeMember("IconLocation", BindingFlags.SetProperty, null, link,
                 new object[] { (File.Exists(ico) ? ico : targetExe) + ",0" });
@@ -517,8 +522,8 @@ namespace JarvisNewSetup
                     if (opt.TestMode)
                     {
                         string dir = Path.Combine(target, "_shortcuts");
-                        CreateShortcut(Path.Combine(dir, "Jarvis New.lnk"), exe, target);
-                        CreateShortcut(Path.Combine(dir, "StartMenu-Jarvis New.lnk"), exe, target);
+                        CreateShortcut(Path.Combine(dir, "Jarvis.lnk"), exe, target);
+                        CreateShortcut(Path.Combine(dir, "StartMenu-Jarvis.lnk"), exe, target);
                         log.Line("Shortcuts (test): " + dir + " (real Desktop/Start untouched)");
                     }
                     else
@@ -527,9 +532,9 @@ namespace JarvisNewSetup
                             Environment.SpecialFolder.DesktopDirectory);
                         string startMenu = Path.Combine(Environment.GetFolderPath(
                             Environment.SpecialFolder.StartMenu), "Programs");
-                        CreateShortcut(Path.Combine(desktop, "Jarvis New.lnk"), exe, target);
-                        CreateShortcut(Path.Combine(startMenu, "Jarvis New.lnk"), exe, target);
-                        log.Line("Shortcuts: Desktop + Start Menu 'Jarvis New'");
+                        CreateShortcut(Path.Combine(desktop, "Jarvis.lnk"), exe, target);
+                        CreateShortcut(Path.Combine(startMenu, "Jarvis.lnk"), exe, target);
+                        log.Line("Shortcuts: Desktop + Start Menu 'Jarvis'");
                     }
                 }
                 else log.Line("Shortcuts skipped (/no-shortcuts)");
@@ -540,7 +545,7 @@ namespace JarvisNewSetup
                     @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" + keyName))
                 {
                     k.SetValue("DisplayName", opt.TestMode
-                        ? "Jarvis New (test install)" : "Jarvis New");
+                        ? "Jarvis (test install)" : "Jarvis");
                     k.SetValue("DisplayVersion", Program.Version);
                     k.SetValue("Publisher", "dynamo");
                     k.SetValue("InstallLocation", target);
@@ -549,13 +554,26 @@ namespace JarvisNewSetup
                         (opt.TestMode ? " /testdir \"" + target + "\"" : ""));
                     k.SetValue("DisplayIcon", Path.Combine(target, "Assets", "jarvis.ico") + ",0");
                     k.SetValue("EstimatedSize", (int)(bytes / 1024), RegistryValueKind.DWord);
+                    k.SetValue("QuietUninstallString", "\"" +
+                        Path.Combine(target, "Uninstall-JarvisNew.exe") +
+                        "\" /uninstall /silent" +
+                        (opt.TestMode ? " /testdir \"" + target + "\"" : ""));
                     k.SetValue("NoModify", 1, RegistryValueKind.DWord);
                     k.SetValue("NoRepair", 1, RegistryValueKind.DWord);
                 }
                 log.Line("Registry uninstall entry HKCU ...\\Uninstall\\" + keyName);
+                // v5.8.2 one-consent auto local brain: app reads this
+                // on first run and sets up Ollama+model automatically.
+                string consent = Path.Combine(target, "brain-auto-consent.txt");
+                if (opt.AutoBrain)
+                    File.WriteAllText(consent,
+                        "auto local brain setup approved at install " +
+                        DateTime.Now.ToString("o"));
+                else if (File.Exists(consent)) File.Delete(consent);
+                log.Line("Auto local brain consent: " + opt.AutoBrain);
 
                 File.WriteAllText(Path.Combine(target, "install-info.txt"),
-                    "Jarvis New v" + Program.Version + "\r\nInstalled " +
+                    "Jarvis v" + Program.Version + "\r\nInstalled " +
                     DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "\r\n" +
                     "User-scope install, no admin. Unsigned exe: SmartScreen may warn.\r\n" +
                     "Upgrade keeps data. Uninstall: Uninstall-JarvisNew.exe\r\n");
@@ -566,7 +584,7 @@ namespace JarvisNewSetup
                 {
                     Process.Start(new ProcessStartInfo(exePath)
                         { WorkingDirectory = target, UseShellExecute = true });
-                    log.Line("Launched Jarvis New");
+                    log.Line("Launched Jarvis");
                 }
                 if (progress != null) progress(100);
                 return true;
@@ -605,18 +623,36 @@ namespace JarvisNewSetup
                 else
                 {
                     string desktop = Path.Combine(Environment.GetFolderPath(
-                        Environment.SpecialFolder.DesktopDirectory), "Jarvis New.lnk");
+                        Environment.SpecialFolder.DesktopDirectory), "Jarvis.lnk");
                     string start = Path.Combine(Environment.GetFolderPath(
-                        Environment.SpecialFolder.StartMenu), "Programs", "Jarvis New.lnk");
+                        Environment.SpecialFolder.StartMenu), "Programs", "Jarvis.lnk");
                     if (File.Exists(desktop)) File.Delete(desktop);
                     if (File.Exists(start)) File.Delete(start);
+                    string oldDesktop = Path.Combine(Environment.GetFolderPath(
+                        Environment.SpecialFolder.DesktopDirectory), "Jarvis New.lnk");
+                    string oldStart = Path.Combine(Environment.GetFolderPath(
+                        Environment.SpecialFolder.StartMenu), "Programs", "Jarvis New.lnk");
+                    if (File.Exists(oldDesktop)) File.Delete(oldDesktop);
+                    if (File.Exists(oldStart)) File.Delete(oldStart);
                     log.Line("Removed Desktop + Start Menu shortcuts");
                 }
                 // Registry: uninstall entry + autostart only if it points here
                 string keyName = RegistryKeyName(opt);
                 Registry.CurrentUser.DeleteSubKeyTree(
                     @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" + keyName, false);
-                log.Line("Removed registry uninstall entry " + keyName);
+                // v5.8.2 verify entry really gone (PCA popup fix):
+                // Windows shows "might not have uninstalled
+                // correctly" when the entry survives the process.
+                using (var check = Registry.CurrentUser.OpenSubKey(
+                    @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\" + keyName))
+                {
+                    if (check != null)
+                    {
+                        log.Line("FAIL: registry uninstall entry still present");
+                        return false;
+                    }
+                }
+                log.Line("Removed registry uninstall entry " + keyName + " (verified gone)");
                 using (var run = Registry.CurrentUser.OpenSubKey(
                     @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run", true))
                 {
@@ -685,7 +721,7 @@ namespace JarvisNewSetup
     {
         readonly Options _opt;
         readonly RadioButton _upgrade, _fresh;
-        readonly CheckBox _shortcuts, _launch;
+        readonly CheckBox _shortcuts, _launch, _autoBrain;
         readonly ProgressBar _progress;
         readonly TextBox _logBox;
         readonly Label _result;
@@ -696,7 +732,7 @@ namespace JarvisNewSetup
         public InstallForm(Options opt)
         {
             _opt = opt;
-            Text = "Jarvis New Setup v" + Program.Version;
+            Text = "Jarvis Setup v" + Program.Version;
             Icon = Program.AppIcon();
             Width = 720; Height = 620;
             BackColor = Program.Bg; ForeColor = Program.TextMain;
@@ -707,7 +743,7 @@ namespace JarvisNewSetup
 
             var title = new Label
             {
-                Text = "JARVIS NEW", Font = new Font("Segoe UI Semibold", 26f),
+                Text = "JARVIS", Font = new Font("Segoe UI Semibold", 26f),
                 ForeColor = Program.Orange, Left = 28, Top = 18, Width = 500, Height = 44
             };
             var sub = new Label
@@ -740,16 +776,22 @@ namespace JarvisNewSetup
             };
             _launch = new CheckBox
             {
-                Text = "Launch Jarvis New after install", Checked = opt.Launch,
+                Text = "Launch Jarvis after install", Checked = opt.Launch,
                 Left = 30, Top = 214, Width = 400, ForeColor = Program.TextMain
+            };
+            _autoBrain = new CheckBox
+            {
+                Text = "Set up free local AI brain automatically (Ollama + best free model for this PC, no account needed)",
+                Checked = opt.AutoBrain, Left = 30, Top = 240, Width = 640,
+                ForeColor = Program.TextMain
             };
             _progress = new ProgressBar
             {
-                Left = 30, Top = 248, Width = 640, Height = 18, Minimum = 0, Maximum = 100
+                Left = 30, Top = 272, Width = 640, Height = 18, Minimum = 0, Maximum = 100
             };
             _logBox = new TextBox
             {
-                Left = 30, Top = 276, Width = 640, Height = 220, Multiline = true,
+                Left = 30, Top = 298, Width = 640, Height = 198, Multiline = true,
                 ReadOnly = true, ScrollBars = ScrollBars.Vertical,
                 BackColor = Program.Panel, ForeColor = Program.TextMain,
                 Font = new Font("Consolas", 9f)
@@ -777,7 +819,7 @@ namespace JarvisNewSetup
             { if (_busy) e.Cancel = true; };
             var closeBtn = _closeBtn;
             Controls.AddRange(new Control[]
-                { title, sub, targetLabel, _upgrade, _fresh, _shortcuts, _launch,
+                { title, sub, targetLabel, _upgrade, _fresh, _shortcuts, _launch, _autoBrain,
                   _progress, _logBox, _result, _installBtn, closeBtn });
         }
 
@@ -792,6 +834,7 @@ namespace JarvisNewSetup
             _opt.Fresh = _fresh.Checked;
             _opt.NoShortcuts = !_shortcuts.Checked;
             _opt.Launch = _launch.Checked;
+            _opt.AutoBrain = _autoBrain.Checked;
             var log = new InstallLog(_opt.TargetDir);
             log.OnLine = delegate(string line)
             {
@@ -813,7 +856,7 @@ namespace JarvisNewSetup
                 log.Save();
                 BeginInvoke((Action)delegate
                 {
-                    _result.Text = ok ? "PASS — Jarvis New installed, Sir."
+                    _result.Text = ok ? "PASS — Jarvis installed, Sir."
                                       : "FAIL — see log above.";
                     _result.ForeColor = ok ? Color.LimeGreen : Color.Red;
                     _busy = false;
@@ -835,11 +878,14 @@ namespace JarvisNewSetup
         readonly TextBox _logBox;
         readonly Label _result;
         bool _busy;
+        public int ExitCode; // 0 success/cancel, 1 failed
+        System.Windows.Forms.Timer _autoClose;
+        int _closeIn;
 
         public UninstallForm(Options opt)
         {
             _opt = opt;
-            Text = "Uninstall Jarvis New";
+            Text = "Uninstall Jarvis";
             Icon = Program.AppIcon();
             Width = 640; Height = 520;
             BackColor = Program.Bg; ForeColor = Program.TextMain;
@@ -850,7 +896,7 @@ namespace JarvisNewSetup
 
             var title = new Label
             {
-                Text = "UNINSTALL JARVIS NEW",
+                Text = "UNINSTALL JARVIS",
                 Font = new Font("Segoe UI Semibold", 20f),
                 ForeColor = Program.Orange, Left = 28, Top = 18, Width = 520, Height = 38
             };
@@ -877,12 +923,17 @@ namespace JarvisNewSetup
                 Text = "", Left = 30, Top = 362, Width = 360, Height = 26,
                 Font = new Font("Segoe UI Semibold", 12f), ForeColor = Program.Orange
             };
+            DoubleBuffered = true; // v5.8.2 black-box repaint glitch
             var btn = new Button
             {
                 Text = "Uninstall", Left = 360, Top = 356, Width = 120, Height = 38,
                 BackColor = Program.Orange, ForeColor = Color.Black,
-                FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI Semibold", 11f)
+                FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI Semibold", 11f),
+                UseVisualStyleBackColor = false
             };
+            btn.FlatAppearance.BorderSize = 0;
+            btn.FlatAppearance.MouseOverBackColor = Program.Orange;
+            btn.FlatAppearance.MouseDownBackColor = Program.Orange;
             btn.Click += delegate
             {
                 if (_busy) return;
@@ -902,8 +953,35 @@ namespace JarvisNewSetup
                     BeginInvoke((Action)delegate
                     {
                         _busy = false;
-                        _result.Text = ok ? "PASS — uninstalled, Sir." : "FAIL — see log.";
+                        ExitCode = ok ? 0 : 1;
                         _result.ForeColor = ok ? Color.LimeGreen : Color.Red;
+                        if (ok)
+                        {
+                            // v5.8.2: hide Uninstall (cannot click
+                            // again), show PASS, auto-close in 3s.
+                            btn.Visible = false;
+                            _closeIn = 3;
+                            _result.Text = "PASS — uninstalled, Sir. Closing in 3…";
+                            _autoClose = new System.Windows.Forms.Timer
+                                { Interval = 1000 };
+                            _autoClose.Tick += delegate
+                            {
+                                _closeIn--;
+                                if (_closeIn <= 0)
+                                { _autoClose.Stop(); Close(); }
+                                else _result.Text =
+                                    "PASS — uninstalled, Sir. Closing in " +
+                                    _closeIn + "…";
+                            };
+                            _autoClose.Start();
+                        }
+                        else
+                        {
+                            _result.Text = "FAIL — see log.";
+                            btn.Enabled = true;
+                            _keepData.Enabled = true;
+                        }
+                        Invalidate(true); // repaint, no black box
                     });
                 });
                 thread.IsBackground = true;
@@ -913,8 +991,9 @@ namespace JarvisNewSetup
             {
                 Text = "Close", Left = 490, Top = 356, Width = 90, Height = 38,
                 BackColor = Program.Panel, ForeColor = Program.TextMain,
-                FlatStyle = FlatStyle.Flat
+                FlatStyle = FlatStyle.Flat, UseVisualStyleBackColor = false
             };
+            closeBtn.FlatAppearance.BorderSize = 0;
             closeBtn.Click += delegate { if (!_busy) Close(); };
             FormClosing += delegate(object s, FormClosingEventArgs e)
             { if (_busy) e.Cancel = true; };

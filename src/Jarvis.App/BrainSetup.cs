@@ -74,7 +74,10 @@ public static class BrainSetup
         u.Scheme == "https" && u.Port == 443 &&
         string.IsNullOrEmpty(u.UserInfo) && InstallerHosts.Contains(u.Host);
 
+    // Best free local model for the system (no account needed):
+    // 14GB+ RAM -> stronger 8B, normal -> 3B, low RAM -> 1B.
     public static string ChooseModel(double totalRamGb) =>
+        totalRamGb >= 14 ? "llama3.1:8b" :
         totalRamGb >= 6.5 ? "llama3.2:3b" : "llama3.2:1b";
     public static double TotalRamGb()
     {
@@ -98,13 +101,26 @@ public static class BrainSetup
     public static bool ShouldShowWizard(bool firstRunDone, BrainSetupStatus st) =>
         !firstRunDone && !st.Ready;
 
+    // v5.8.2 (dynamo reinstall bug): EVERY launch checks the brain
+    // for real. Not ready -> wizard opens (even after upgrade /
+    // reinstall kept old flags). Ready -> one clear status line so
+    // he can SEE the brain is set up. Offline choice is respected.
+    public static string LaunchAction(bool firstRunDone, string choice,
+        BrainSetupStatus st) =>
+        st.Ready ? "ready" :
+        choice == "offline" && firstRunDone ? "offline" : "wizard";
+    public static string ReadyLine(BrainSetupStatus st) =>
+        st.CloudReady ? "Brain ready: " + st.Text.Replace("Brain ready: ", "")
+        : st.ModelReady ? $"Local brain ready: {st.Model}"
+        : st.Text;
+
     public static async Task<BrainSetupStatus> StatusAsync(string? dir = null,
         CancellationToken ct = default)
     {
         var s = BrainSettings.Load(dir);
         string model = ChooseModel(TotalRamGb());
         // Keep user's chosen model if already set to a llama3.2 variant.
-        if (s.OllamaModel.StartsWith("llama3.2")) model = s.OllamaModel;
+        if (s.OllamaModel.StartsWith("llama")) model = s.OllamaModel;
         bool installed = OllamaLauncher.FindExe() != null;
         var (up, models) = await new OllamaProvider(s).HealthAsync(ct);
         bool modelReady = up && models.Split(',').Select(m => m.Trim())
@@ -260,7 +276,7 @@ public static class BrainSetup
     {
         var fails = new List<string>();
         void T(bool ok, string name) { if (!ok) fails.Add(name); }
-        T(ChooseModel(8) == "llama3.2:3b", "model-8gb");
+        T(ChooseModel(8) == "llama3.2:3b" && ChooseModel(16) == "llama3.1:8b", "model-8gb");
         T(ChooseModel(4) == "llama3.2:1b", "model-lowram");
         T(PullPercent(50, 200) == 25 && PullPercent(5, 0) == 0, "pull-pct");
         T(ParsePullLine("{\"status\":\"pulling\",\"completed\":25,\"total\":100}").pct == 25,
@@ -277,6 +293,14 @@ public static class BrainSetup
         var notReady = new BrainSetupStatus(false, false, false, false, "llama3.2:3b", "no");
         T(!ShouldShowWizard(false, ready) && ShouldShowWizard(false, notReady) &&
           !ShouldShowWizard(true, notReady), "wizard-skip-existing");
+        // v5.8.2 launch check: reinstall/upgrade with dead brain
+        // must show wizard again; ready brain shows a status line.
+        T(LaunchAction(true, "local", notReady) == "wizard" &&
+          LaunchAction(false, "", notReady) == "wizard" &&
+          LaunchAction(true, "local", ready) == "ready" &&
+          LaunchAction(true, "offline", notReady) == "offline" &&
+          ReadyLine(ready) == "Local brain ready: llama3.2:3b",
+          "v582-brain-launch-check");
         string tmp = Path.Combine(Path.GetTempPath(),
             "jarvis-brainsetup-" + Guid.NewGuid().ToString("N"));
         try {

@@ -101,7 +101,7 @@ CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, text TEXT, created_at T
         using var c = new SqliteConnection($"Data Source={DbPath}");
         c.Open();
         using var cmd = c.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*), COALESCE((SELECT text FROM messages ORDER BY id DESC LIMIT 1),'New Jarvis started') FROM messages";
+        cmd.CommandText = "SELECT COUNT(*), COALESCE((SELECT text FROM messages ORDER BY id DESC LIMIT 1),'Jarvis started') FROM messages";
         using var r = cmd.ExecuteReader();
         r.Read();
         return (r.GetInt32(0), r.GetString(1));

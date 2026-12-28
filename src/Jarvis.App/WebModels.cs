@@ -514,6 +514,23 @@ public static class WebModels
         return new ObjectIntent(phrase, phrase, conf, false, phrase);
     }
 
+    // v5.8.2 intent-first: is this a KNOWN object (library /
+    // premium / brand / character / common noun)? Unknown +
+    // low confidence must ask, never guess/download junk.
+    public static bool IsKnownObject(string phrase)
+    {
+        string p = phrase.ToLowerInvariant().Trim();
+        if (MeshLibrary.Builders.ContainsKey(p) ||
+            CharacterStyle.ContainsKey(p) ||
+            PremiumObjects.ContainsKey(p) ||
+            BrandFallback.ContainsKey(p)) return true;
+        var parts = p.Split(' ');
+        if (parts.Length > 1)
+            return MeshLibrary.Builders.ContainsKey(parts[^1]) ||
+                   PremiumObjects.ContainsKey(parts[^1]);
+        return IntentVocab().Contains(p);
+    }
+
     public static bool IsIronManIntent(string raw) =>
         ResolveObjectIntent(raw)?.Canonical == "iron man";
 
@@ -1102,11 +1119,11 @@ public static class WebModels
     {
         settings ??= HologramSettings.Load();
         var (bytes, count) = LibraryStats(models);
-        return $"Downloaded model library: {count} model(s), " +
-               $"{bytes / 1048576.0:F1} MB of {settings.LibraryCapMB} MB cap " +
-               $"(max {settings.LibraryMaxItems} models, oldest unused " +
-               "auto-deleted). Say 'clear model cache' to remove " +
-               "downloaded models (pinned/imported/built-in stay).";
+        return $"Hologram library: {count}/{settings.LibraryMaxItems} stored, " +
+               $"{bytes / 1048576.0:F1} MB of {settings.LibraryCapMB} MB size guard. " +
+               "Beyond cap new models are temporary only (not saved). " +
+               "Say 'clear model cache' to remove downloaded models " +
+               "(pinned/imported/built-in stay).";
     }
 
     static bool IsPinned(string dir, string slug)
@@ -1185,6 +1202,7 @@ public static class WebModels
     // models in models\ root and built-in objects untouched).
     public static int ClearDownloadedLibrary(ModelStore models)
     {
+        ClearTempModels(models);
         string dir = LibraryDir(models);
         if (!Directory.Exists(dir)) return 0;
         int deleted = 0;
@@ -1247,6 +1265,24 @@ public static class WebModels
     }
 
     // Save already-downloaded bytes after validation + metadata.
+    // v5.8.2: beyond 250 cap or poor quality (<300 triangles) the
+    // model is TEMPORARY only: shown, never saved to library,
+    // cleared on close / clear model cache.
+    public static string TempDir(ModelStore models) =>
+        Path.Combine(models.Dir, "temp");
+    public static int ClearTempModels(ModelStore models)
+    {
+        int n = 0;
+        try
+        {
+            string dir = TempDir(models);
+            if (Directory.Exists(dir))
+                foreach (string f in Directory.GetFiles(dir))
+                { try { File.Delete(f); n++; } catch { } }
+        }
+        catch { }
+        return n;
+    }
     public static WebModelResult SaveValidated(ModelStore models, string query,
         WebModelEntry entry, byte[] data, HologramSettings? settings = null)
     {
@@ -1258,6 +1294,29 @@ public static class WebModels
         if (!ok)
             return new(false, "Downloaded model refused: " + error + ".", null,
                        query, false, entry.Source, entry.License);
+        settings ??= HologramSettings.Load();
+        string slug0 = Slug(query);
+        var (libBytes, libCount) = LibraryStats(models);
+        bool alreadyStored = File.Exists(
+            Path.Combine(LibraryDir(models), slug0 + ".glb"));
+        if (!alreadyStored &&
+            (tris < 300 || libCount >= settings.LibraryMaxItems ||
+             libBytes + data.Length >
+                 (long)settings.LibraryCapMB * 1048576))
+        {
+            string tdir = TempDir(models);
+            Directory.CreateDirectory(tdir);
+            string tpath = Path.Combine(tdir, slug0 + ".glb");
+            File.WriteAllBytes(tpath, data);
+            string why = tris < 300
+                ? "quality low hai, library me save nahi kiya"
+                : $"library full hai ({libCount}/{settings.LibraryMaxItems}), temporary dikha raha hu, save nahi kiya";
+            return new(true,
+                $"Found {entry.Name} on the web, Sir ({tris} triangles). " +
+                why + ". Source: " + entry.Source +
+                ". Licence: " + entry.License + ".",
+                tpath, slug0, false, entry.Source, entry.License);
+        }
         string dir = LibraryDir(models);
         Directory.CreateDirectory(dir);
         string slug = Slug(query);

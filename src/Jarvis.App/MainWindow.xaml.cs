@@ -63,6 +63,7 @@ public sealed partial class MainWindow : Window
     bool _draggingHolo; bool _panningHolo; Windows.Foundation.Point _dragLast; DateTime _lastTap = DateTime.MinValue;
     // v4.2 dictation anywhere state
     bool _dictating;
+    bool _micTest; // v5.8.2 Settings mic test: transcribe only, no command
     // v4.5 provider picker: per-provider model text kept while switching;
     // key box is cleared on switch so a key never lands on wrong provider.
     readonly Dictionary<string, string> _uiModels = new();
@@ -184,7 +185,11 @@ public sealed partial class MainWindow : Window
         InitScrollHandlers();
         InitTop5();
         AppWindow.Changed += OnAppWindowChanged;
-        Closed += (s, e) => SaveWindowBounds(force: true);
+        Closed += (s, e) =>
+        {
+            SaveWindowBounds(force: true);
+            try { WebModels.ClearTempModels(_models); } catch { }
+        };
         _timer.Tick += (s, e) => RefreshCards();
         _timer.Start();
         RefreshCards();
@@ -273,9 +278,10 @@ public sealed partial class MainWindow : Window
                                  "Say 'resume task' to continue it, or 'list tasks'.";
         }
         catch { }
-        // First-run setup wizard (fresh installs only; existing users are
-        // migrated as done in ProdSettings.Load, so no popup on upgrade).
-        if (!_prod.FirstRunDone) OpenSetup();
+        // v5.8.2 brain check EVERY launch (dynamo reinstall bug:
+        // setup silently skipped / no sign brain was ready).
+        // Not ready -> wizard. Ready -> clear status line.
+        _ = CheckBrainOnLaunchAsync();
     }
 
     // ---- v2.4 window mode / full screen ----
@@ -319,7 +325,9 @@ public sealed partial class MainWindow : Window
                 _prod.WindowX = b.x; _prod.WindowY = b.y;
                 _prod.WindowWidth = b.w; _prod.WindowHeight = b.h;
             }
-            Title = "Jarvis New";
+            Title = "Jarvis";
+            try { WindowToggleButton.Content =
+                fullScreen ? "⛶ Window" : "⛶ Full screen"; } catch { }
             if (persist)
             {
                 _prod.StartFullScreen = fullScreen;
@@ -654,6 +662,19 @@ public sealed partial class MainWindow : Window
             _state = JarvisState.Speaking; SpeakReply(clearReply);
             return;
         }
+        // v5.8.2 MODE commands first: 'make the holo gram
+        // realistic' changes current object mode, never searches
+        // for a 'hole glam' object / overwrites the shown model.
+        if (HologramCommands.TryModeCommand(originalQ, _holo) is string modeReply)
+        {
+            _askCts?.Cancel(); // stale download must not overwrite
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", modeReply);
+            SetReply("[Hologram] " + modeReply, modeReply);
+            _state = _holo.Active ? JarvisState.Object : JarvisState.Speaking;
+            SpeakReply(modeReply);
+            return;
+        }
         // v5.8.1 GENERAL object objIntent, local before brain/tool:
         // any visual ask (show/diagram/picture/look like/dekhao,
         // typos, broken grammar) resolves to the canonical object
@@ -664,11 +685,14 @@ public sealed partial class MainWindow : Window
                          WebModels.ResolveObjectIntent(q);
             if (objIntent != null)
             {
-                if (objIntent.Confidence < 0.65)
+                if (objIntent.Confidence < 0.65 ||
+                    (!WebModels.IsKnownObject(objIntent.Canonical) &&
+                     objIntent.Confidence < 0.9))
                 {
-                    string askReply = "Sir, object ta clear bujhlam na. " +
-                        "Exact name ta bolo, ami hologram dekhai. " +
-                        "Nothing downloaded.";
+                    string askReply = "Sir, object ta clear bujhlam na — " +
+                        $"'{objIntent.Canonical}' bujhlam. Thik hole exact " +
+                        "name ta bolo, ami hologram dekhai. " +
+                        "Nothing downloaded, guess korbo na.";
                     JarvisCore.SaveChat("user", originalQ);
                     JarvisCore.SaveChat("jarvis", askReply);
                     SetReply("[Hologram] " + askReply, askReply);
@@ -682,7 +706,7 @@ public sealed partial class MainWindow : Window
                     if (ep.realistic ||
                         low.Contains("realistic") || low.Contains("premium"))
                         _holo.Mode = HoloMode.Realistic;
-                    await HandleWebModelAsync(q, ep.query, ep.label);
+                    await HandleWebModelAsync(q, ep.query, ep.label, Stale);
                     return;
                 }
                 string canon = objIntent.Canonical;
@@ -704,7 +728,7 @@ public sealed partial class MainWindow : Window
                     SpeakReply(stayReply);
                     return;
                 }
-                await HandleWebModelAsync(q, objIntent.Query, objIntent.Label);
+                await HandleWebModelAsync(q, objIntent.Query, objIntent.Label, Stale);
                 return;
             }
         }
@@ -905,7 +929,7 @@ public sealed partial class MainWindow : Window
         if (WebModels.PremiumRoute(q) is { } premium)
         {
             if (premium.realistic) _holo.Mode = HoloMode.Realistic;
-            await HandleWebModelAsync(q, premium.query, premium.label);
+            await HandleWebModelAsync(q, premium.query, premium.label, Stale);
             return;
         }
         // v2.8 web model library: unknown object -> search web ->
@@ -914,12 +938,12 @@ public sealed partial class MainWindow : Window
         if (WebModels.RealisticQuery(q.ToLowerInvariant()) is string realQ)
         {
             _holo.Mode = HoloMode.Realistic;
-            await HandleWebModelAsync(q, realQ);
+            await HandleWebModelAsync(q, realQ, null, Stale);
             return;
         }
         if (HologramCommands.UnknownCandidate(q) is string unknownObj)
         {
-            await HandleWebModelAsync(q, unknownObj);
+            await HandleWebModelAsync(q, unknownObj, null, Stale);
             return;
         }
         // v5.8 dynamo order: object library te na thakle / known
@@ -929,7 +953,7 @@ public sealed partial class MainWindow : Window
         // Structure unchanged: same old-structure hologram scene.
         if (WebModels.OnlineRoute(q) is { } online)
         {
-            await HandleWebModelAsync(q, online.query, online.label);
+            await HandleWebModelAsync(q, online.query, online.label, Stale);
             return;
         }
         if (HologramCommands.TryHandle(q, _holo, _models) is string holoReply)
@@ -1148,11 +1172,14 @@ public sealed partial class MainWindow : Window
         if (l.Contains("robot") || l.Contains("human") ||
             l.Contains("woman") || l.Contains("man") ||
             l.Contains("soldier") || l.Contains("michelle")) return "robot";
-        return "car"; // car / brand / buggy / engine-style asks
+        if (l.Contains("car") || l.Contains("bmw") ||
+            l.Contains("vehicle") || l.Contains("buggy")) return "car";
+        return ""; // v5.8.2 unknown: NO random model, fail honestly
     }
 
     // v2.8 web model library flow (progress in reply strip + chat).
-    async Task HandleWebModelAsync(string q, string candidate, string? label = null)
+    async Task HandleWebModelAsync(string q, string candidate, string? label = null,
+        Func<bool>? stale = null)
     {
         string reply;
         if (!HologramSettings.Load().WebModels)
@@ -1161,6 +1188,16 @@ public sealed partial class MainWindow : Window
             {
                 // premium ask but web off: procedural only as fallback
                 string obj = PremiumFallbackObject(label);
+                if (obj.Length == 0)
+                {
+                    reply = $"'{label}' ka model nahi mila, Sir, aur web " +
+                        "models off hain. Random model nahi dikhaunga.";
+                    JarvisCore.SaveChat("user", q);
+                    JarvisCore.SaveChat("jarvis", reply);
+                    SetReply("[Hologram] " + reply, reply);
+                    SpeakReply(reply);
+                    return;
+                }
                 _holo.Show(MeshLibrary.Build(obj), label);
                 _morphTarget = 1; _state = JarvisState.Object;
                 reply = $"Web models are off in Settings, Sir, so this is the " +
@@ -1177,13 +1214,36 @@ public sealed partial class MainWindow : Window
             try
             {
                 var result = await WebModels.FetchAsync(candidate, _models,
-                    msg => { ReplyText.Text = msg; }, _askCts.Token);
+                    msg => { if (stale?.Invoke() != true) ReplyText.Text = msg; },
+                    _askCts.Token);
+                // v5.8.2: a newer command already ran — this late
+                // download must NOT replace what is on screen now
+                // (cat downloaded, then mode command, rocket stayed).
+                if (stale?.Invoke() == true)
+                {
+                    JarvisCore.Log($"holoShow stale-skip candidate={candidate}");
+                    return;
+                }
                 if (result.Ok && result.Path != null)
                 {
                     var mesh = await GltfLoader.LoadAsync(result.Path, _askCts.Token);
+                    if (mesh == null || mesh.TriangleCount == 0)
+                    {
+                        reply = $"'{candidate}' model load nahi hua, Sir. " +
+                            "Purana hologram hi rakha hai, jhootha 'downloaded' nahi bolunga.";
+                        _state = _holo.Active
+                            ? JarvisState.Object : JarvisState.Speaking;
+                        JarvisCore.SaveChat("user", q);
+                        JarvisCore.SaveChat("jarvis", reply);
+                        SetReply("[Hologram] " + reply, reply);
+                        SpeakReply(reply);
+                        return;
+                    }
                     mesh.Source = result.Source; mesh.License = result.License;
                     mesh.Status = result.FromCache ? "ready (library cache)" : "ready (downloaded)";
                     _holo.Show(mesh, label ?? result.DisplayName);
+                    JarvisCore.Log($"holoShow name={_holo.Name} " +
+                        $"tris={mesh.TriangleCount} source={result.Source}");
                     ApplyShowModifiers(q);
                     _morphTarget = 1; _state = JarvisState.Object;
                     // Never claim "real model" for procedural fallback.
@@ -1202,6 +1262,21 @@ public sealed partial class MainWindow : Window
                         : (obj: PremiumFallbackObject(label), label: label);
                     string obj = fb.obj;
                     string lbl = fb.label;
+                    if (obj.Length == 0)
+                    {
+                        // v5.8.2: no match = honest fail, current
+                        // hologram stays, never a random model.
+                        reply = result.Message +
+                            $" '{lbl}' ka sahi model nahi mila, Sir. " +
+                            "Random model nahi dikhaunga — exact name bolo.";
+                        _state = _holo.Active
+                            ? JarvisState.Object : JarvisState.Speaking;
+                        JarvisCore.SaveChat("user", q);
+                        JarvisCore.SaveChat("jarvis", reply);
+                        SetReply("[Hologram] " + reply.Split('.')[0] + ".", reply);
+                        SpeakReply(reply.Length > 220 ? reply[..220] : reply);
+                        return;
+                    }
                     _holo.Show(MeshLibrary.Build(obj), lbl);
                     ApplyShowModifiers(q);
                     _morphTarget = 1; _state = JarvisState.Object;
@@ -1484,6 +1559,8 @@ public sealed partial class MainWindow : Window
             tagged = tagged + $"  (understood as: {note})";
             _understoodNote = null;
         }
+        tagged = _prod.ApplyHonorific(tagged);
+        bubble = _prod.ApplyHonorific(bubble);
         ReplyText.Text = tagged;
         RemoveThinkingBubble();
         if (!sensitive) AppendChat("jarvis", bubble);
@@ -1611,6 +1688,7 @@ public sealed partial class MainWindow : Window
     }
 
     // ---- Milestone 8: production commands ----
+    string _setupNote = "";
     async void OpenSetup()
     {
         var bs0 = BrainSettings.Load();
@@ -1624,13 +1702,111 @@ public sealed partial class MainWindow : Window
         SetupPanel.Visibility = Visibility.Visible;
         try {
             var st = await BrainSetup.StatusAsync();
-            SetupStatus.Text = st.Text + (st.Ready
+            SetupStatus.Text = _setupNote + st.Text + (st.Ready
                 ? " You can finish setup." :
                 " AI provider = smart cloud. Local = private, downloads Ollama + model once.");
         } catch { SetupStatus.Text = "Brain check failed; offline answers still work."; }
     }
     void OnBrainSetup(object sender, RoutedEventArgs e)
     { SettingsPanel.Visibility = Visibility.Collapsed; OpenSetup(); }
+    async Task CheckBrainOnLaunchAsync()
+    {
+        try
+        {
+            var st = await BrainSetup.StatusAsync();
+            string choice = BrainSetupState.Load().Choice;
+            string act = BrainSetup.LaunchAction(
+                _prod.FirstRunDone, choice, st);
+            JarvisCore.Log($"brainLaunch action={act} ready={st.Ready} " +
+                           $"model={st.Model} choice={choice}");
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (!_prod.ProfileAsked && act != "wizard")
+                {
+                    _setupNote = "Ek minute, Sir/Madam — profile batao " +
+                        "taki Jarvis sahi naam se bulaye. ";
+                    OpenSetup();
+                }
+                BrainStatusLabel.Text = act == "ready"
+                    ? "🧠 " + BrainSetup.ReadyLine(st)
+                    : act == "offline" ? "🧠 Offline mode"
+                    : "🧠 Brain setup baki hai — screen par choose karo";
+                if (act == "wizard")
+                {
+                    OpenSetup();
+                    // v5.8.2 one install consent: auto local brain,
+                    // no manual steps, progress on setup screen.
+                    string consent = Path.Combine(
+                        JarvisCore.DataDir, "brain-auto-consent.txt");
+                    if (File.Exists(consent) && choice.Length == 0)
+                        _ = AutoLocalBrainAsync();
+                }
+                else if (act == "ready" && !_prod.FirstRunDone &&
+                         choice.Length > 0)
+                {
+                    // v5.8.2 old settings found (kept data after
+                    // uninstall/reinstall): ask on screen, never
+                    // silently reuse. Finish = keep, or change it.
+                    _setupNote = "Purani settings mili, Sir — " +
+                        BrainSetup.ReadyLine(st) +
+                        ". Yehi rakhu to 'Finish setup' dabao, " +
+                        "badalna hai to neeche se choose karo. ";
+                    OpenSetup();
+                }
+                else if (act == "ready")
+                    ReplyText.Text = "[Brain] " + BrainSetup.ReadyLine(st) +
+                        ", Sir. Settings me 'Run brain setup again' bhi hai.";
+                else
+                    ReplyText.Text = "[Brain] Offline mode, Sir. " +
+                        "Settings se brain setup kar sakte ho.";
+            });
+        }
+        catch (Exception ex)
+        { JarvisCore.Log("brainLaunch check fail: " + ex.Message); }
+    }
+    async Task AutoLocalBrainAsync()
+    {
+        SetupProgress.Visibility = Visibility.Visible;
+        SetupProgress.Value = 0;
+        SetupStatus.Text = "Free local brain auto setup shuru, Sir — " +
+            "Ollama + best free model is PC ke liye. Koi account nahi chahiye.";
+        try
+        {
+            string msg = await BrainSetup.SetupLocalAsync(pr =>
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    SetupProgress.Value = pr.Percent;
+                    SetupStatus.Text = $"{pr.Percent}% {pr.Text}";
+                });
+            });
+            SetupStatus.Text = msg + " Finish setup dabao, Sir.";
+            BrainStatusLabel.Text = "🧠 " + msg;
+            ReplyText.Text = "[Brain] " + msg;
+        }
+        catch (Exception ex)
+        {
+            SetupStatus.Text = "Local brain auto setup nahi hua, Sir: " +
+                FriendlyError.Safe(ex) +
+                " Internet check karke 'Local brain auto setup' fir dabao. " +
+                "Tab tak hologram/commands/offline answers chalte rahenge.";
+            BrainStatusLabel.Text = "🧠 Brain setup baki hai — retry karo";
+        }
+    }
+    void OnWindowToggle(object sender, RoutedEventArgs e)
+    {
+        ToggleWindowMode();
+        ReplyText.Text = _isFullScreen
+            ? "[Local] Full screen, Sir. Upar 'Window' button ya Esc dabao normal view ke liye."
+            : "[Local] Window mode, Sir. Upar 'Full screen' button se bada kar sakte ho.";
+    }
+    void OnMicTest(object sender, RoutedEventArgs e)
+    {
+        if (_voice.IsListening) { _voice.StopListening(send: true); return; }
+        _micTest = true;
+        VoiceState.Text = "Mic test: bolo kuch, Sir… (3-4 second, fir ruk jao)";
+        StartListeningUi("Mic test — bolo, Sir…");
+    }
     async void OnSetupProvider(object sender, RoutedEventArgs e)
     {
         string id = ProviderIdAt(Math.Max(0, SetupProviderBox.SelectedIndex));
@@ -1674,8 +1850,13 @@ public sealed partial class MainWindow : Window
                     SetupStatus.Text = $"{pr.Percent}% {pr.Text}"; });
             });
             SetupStatus.Text = msg + " Finish setup, Sir.";
+            ReplyText.Text = "[Brain] " + msg;
         } catch (Exception ex) {
-            SetupStatus.Text = "Local setup stopped: " + FriendlyError.Safe(ex);
+            SetupStatus.Text = "Local setup nahi hua, Sir: " +
+                FriendlyError.Safe(ex) +
+                " Internet check karke 'Local brain auto setup' fir dabao (retry). " +
+                "Tab tak hologram, commands aur offline answers chalte rahenge. " +
+                "Brain ready ka jhootha dawa nahi karunga.";
         }
     }
     void OnSetupOffline(object sender, RoutedEventArgs e)
@@ -1688,10 +1869,34 @@ public sealed partial class MainWindow : Window
         SettingsPanel.Visibility = Visibility.Collapsed;
         OpenSetup();
     }
+    void SaveProfileFromSetup()
+    {
+        _prod.UserName = SetupNameBox.Text.Trim();
+        _prod.CallName = SetupCallNameBox.Text.Trim();
+        _prod.Gender = (SetupGenderBox.SelectedItem as ComboBoxItem)
+            ?.Content?.ToString() ?? "";
+        _prod.Honorific = SetupHonorificBox.SelectedIndex switch
+        { 1 => "Madam", 2 => "Name", 3 => "None", _ => "Sir" };
+        _prod.ProfileAsked = true;
+        _prod.Save();
+    }
+    void OnSaveProfile(object sender, RoutedEventArgs e)
+    {
+        _prod.UserName = ProfileNameBox.Text.Trim();
+        _prod.CallName = ProfileCallNameBox.Text.Trim();
+        _prod.Honorific = ProfileHonorificBox.SelectedIndex switch
+        { 1 => "Madam", 2 => "Name", 3 => "None", _ => "Sir" };
+        _prod.ProfileAsked = true;
+        _prod.Save();
+        SettingsStatus.Text = "Profile saved. Hello" +
+            (_prod.Address.Length > 0 ? ", " + _prod.Address : "") + ".";
+    }
     void OnFinishSetup(object sender, RoutedEventArgs e)
     {
+        SaveProfileFromSetup();
         _prod.CompleteSetup();
         SetupPanel.Visibility = Visibility.Collapsed;
+        _ = CheckBrainOnLaunchAsync(); // show clear brain-ready line
         ReplyText.Text = "[Local] Setup done, Sir. Say 'health check' any time.";
     }
     void OnSetupOpenSettings(object sender, RoutedEventArgs e)
@@ -1796,16 +2001,16 @@ public sealed partial class MainWindow : Window
         if (t is "autostart on" or "start with windows on" or "enable autostart")
         {
             if (!await ConfirmAsync("autostart_on",
-                    "Start Jarvis New automatically when you sign in to Windows (HKCU Run, this user only, no admin)",
+                    "Start Jarvis automatically when you sign in to Windows (HKCU Run, this user only, no admin)",
                     Autostart.ExePath))
                 return ("Autostart unchanged, Sir.", "Local");
             Autostart.Set(true);
-            return ("Autostart ON, Sir. Jarvis New will start when you sign in.", "Local");
+            return ("Autostart ON, Sir. Jarvis will start when you sign in.", "Local");
         }
         if (t is "autostart off" or "start with windows off" or "disable autostart")
         {
             if (!await ConfirmAsync("autostart_off",
-                    "Stop Jarvis New starting automatically with Windows", "HKCU Run / JarvisNew"))
+                    "Stop Jarvis starting automatically with Windows", "HKCU Run / JarvisNew"))
                 return ("Autostart unchanged, Sir.", "Local");
             Autostart.Set(false);
             return ("Autostart OFF, Sir.", "Local");
@@ -1816,19 +2021,19 @@ public sealed partial class MainWindow : Window
         if (t is "safe mode on" or "enable safe mode")
         {
             if (!await ConfirmAsync("safe_mode_on",
-                    "Turn safe mode ON (no wake word, low quality)", "Jarvis New"))
+                    "Turn safe mode ON (no wake word, low quality)", "Jarvis"))
                 return ("Safe mode unchanged, Sir.", "Local");
             _prod.SafeMode = true; _prod.Save(); _effectiveQuality = "Low";
-            return ("Safe mode ON, Sir. Restart Jarvis New for full effect.", "Local");
+            return ("Safe mode ON, Sir. Restart Jarvis for full effect.", "Local");
         }
         if (t is "safe mode off" or "disable safe mode")
         {
             if (!await ConfirmAsync("safe_mode_off",
-                    "Turn safe mode OFF (normal wake word and quality)", "Jarvis New"))
+                    "Turn safe mode OFF (normal wake word and quality)", "Jarvis"))
                 return ("Safe mode unchanged, Sir.", "Local");
             _prod.SafeMode = false; _prod.Save();
             _effectiveQuality = _holoSettings.Quality;
-            return ("Safe mode OFF, Sir. Restart Jarvis New for full effect.", "Local");
+            return ("Safe mode OFF, Sir. Restart Jarvis for full effect.", "Local");
         }
         if (t is "auto quality" or "auto quality status")
             return ($"Auto quality is {(_prod.AutoQuality ? "ON" : "OFF")}, Sir. " +
@@ -1841,7 +2046,7 @@ public sealed partial class MainWindow : Window
             {
                 if (_isFullScreen) ApplyWindowMode(false);
                 (AppWindow.Presenter as Microsoft.UI.Windowing.OverlappedPresenter)?.Minimize();
-                return ("Minimized, Sir. Click Jarvis New in the taskbar to return.", "Local");
+                return ("Minimized, Sir. Click Jarvis in the taskbar to return.", "Local");
             }
             catch (Exception ex) { return ("Could not minimize, Sir: " + FriendlyError.Safe(ex), "Local"); }
         }
@@ -2205,6 +2410,34 @@ public sealed partial class MainWindow : Window
 
     async void OnUtterance(float[] samples)
     {
+        if (_micTest)
+        {
+            _micTest = false;
+            try
+            {
+                var (heard, engine) = await _voice.TranscribeAsync(samples);
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    VoiceState.Text = $"Mic test OK ({engine}): \"{heard.Trim()}\" — " +
+                        VoicePaths.StatusText();
+                    ReplyText.Text = $"[Voice] Mic test OK, Sir. Heard: {heard.Trim()}";
+                    _state = JarvisState.Idle; MaybeRestartWake();
+                });
+            }
+            catch (Exception ex)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    VoiceState.Text = "Mic test: awaz nahi aayi, Sir. " +
+                        "Windows Settings > Privacy > Microphone me access ON karo, " +
+                        "sahi mic select karo. " + VoicePaths.StatusText();
+                    ReplyText.Text = "[Voice] Mic test fail, Sir: " +
+                        FriendlyError.Safe(ex);
+                    _state = JarvisState.Idle; MaybeRestartWake();
+                });
+            }
+            return;
+        }
         if (_dictating)
         {
             _dictating = false;
@@ -2416,6 +2649,10 @@ public sealed partial class MainWindow : Window
         AutoRotateToggle.IsOn = _holoSettings.AutoRotate;
         WebModelsToggle.IsOn = _holoSettings.WebModels;
         LibraryCapBox.Text = _holoSettings.LibraryCapMB.ToString();
+        ProfileNameBox.Text = _prod.UserName;
+        ProfileCallNameBox.Text = _prod.CallName;
+        ProfileHonorificBox.SelectedIndex = _prod.Honorific switch
+        { "Madam" => 1, "Name" => 2, "None" => 3, _ => 0 };
         LibraryMaxItemsBox.Text = _holoSettings.LibraryMaxItems.ToString();
         LibraryStateText.Text = WebModels.LibraryStatusText(_models, _holoSettings);
         AvatarToggle.IsOn = _holoSettings.AvatarMode;
@@ -2446,7 +2683,7 @@ public sealed partial class MainWindow : Window
         AutostartToggle.IsOn = Autostart.IsEnabled();
         AutoQualityToggle.IsOn = _prod.AutoQuality;
         SafeModeToggle.IsOn = _prod.SafeMode;
-        ProdState.Text = $"Jarvis New v{AppInfo.Version}. {Autostart.StatusText()}. " +
+        ProdState.Text = $"Jarvis v{AppInfo.Version}. {Autostart.StatusText()}. " +
             $"Setup {( _prod.FirstRunDone ? "done" : "not done")}. " +
             "Backup never includes your AI provider keys.";
         var aSet = AssistantSettings.Load();
@@ -2550,8 +2787,8 @@ public sealed partial class MainWindow : Window
         {
             bool want = AutostartToggle.IsOn;
             if (await ConfirmAsync(want ? "autostart_on" : "autostart_off",
-                    want ? "Start Jarvis New automatically when you sign in to Windows (HKCU Run, this user only, no admin)"
-                         : "Stop Jarvis New starting automatically with Windows",
+                    want ? "Start Jarvis automatically when you sign in to Windows (HKCU Run, this user only, no admin)"
+                         : "Stop Jarvis starting automatically with Windows",
                     want ? Autostart.ExePath : "HKCU Run / JarvisNew"))
                 Autostart.Set(want);
             else
@@ -2568,7 +2805,7 @@ public sealed partial class MainWindow : Window
         _prod.SafeMode = SafeModeToggle.IsOn;
         _prod.Save();
         _effectiveQuality = _prod.SafeMode ? "Low" : _holoSettings.Quality;
-        ProdState.Text = $"Jarvis New v{AppInfo.Version}. {Autostart.StatusText()}.";
+        ProdState.Text = $"Jarvis v{AppInfo.Version}. {Autostart.StatusText()}.";
         MemoryState.Text = $"Memories saved: {_memory.Count()}";
         AuditText.Text = string.Join("\n", new ToolStore().AuditLast(20));
         VoiceState.Text = VoicePaths.StatusText();

@@ -170,7 +170,7 @@ public static class ChatStore
             path = Path.Combine(folder, $"jarvis-chat-{stamp}-{i++}.txt");
         var lines = new List<string>
         {
-            "Jarvis New chat export — " + DateTime.Now.ToString("yyyy-MM-dd hh:mm tt"),
+            "Jarvis chat export — " + DateTime.Now.ToString("yyyy-MM-dd hh:mm tt"),
             "(sensitive replies like generated passwords are never exported)",
             "",
         };
@@ -184,8 +184,8 @@ public static class ChatStore
 // v2.5.2 glass: panel/bubble alpha must stay translucent (see-through).
 public static class ChatGlass
 {
-    public const byte PanelAlphaMax = 0x73;   // <=45%
-    public const byte BubbleAlphaMax = 0x80;  // <=50%
+    public const byte PanelAlphaMax = 0xA6;   // v5.8.2 readability <=65%
+    public const byte BubbleAlphaMax = 0xB3;  // v5.8.2 readability <=70%
 }
 
 // v2.6.1 glass overlays: card alpha translucent, blue accent B>R.

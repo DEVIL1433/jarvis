@@ -3755,7 +3755,7 @@ public sealed partial class MainWindow : Window
             try
             {
                 vision = await GeminiVision.DescribeAsync(png, "image/png",
-                    "This is dynamo's PC screen. Answer in simple short English: " +
+                    "This is dynamo's PC screen. Answer in the SAME language as the question (Hindi/English/Roman/Bengali), simple short sentences: " +
                     "what is on the screen? If there is an error message, explain " +
                     "the error and the fix step by step in simple words. Question: " + q);
             }
@@ -3765,7 +3765,7 @@ public sealed partial class MainWindow : Window
             else if (ocr.Trim().Length > 0)
             {
                 var (brainReply, _) = await BrainSummariseAsync(
-                    "Explain this screen text in simple short English. If it is " +
+                    "Explain this screen text simply, in the SAME language as this instruction's user question: " + q + ". If it is " +
                     "an error, explain error + fix:\n" + ocr);
                 reply = brainReply + "\n\n[Screen OCR] " + TrimForChat(ocr, 700);
             }
@@ -3773,6 +3773,7 @@ public sealed partial class MainWindow : Window
                 "For full screen understanding add a vision AI key in Settings " +
                 "(Gemini/OpenAI/Claude). " +
                 AiVision.CapabilityText(BrainSettings.Load()) + ".";
+            reply += "\n(Note: screenshot memory me tha, save/send nahi kiya.)";
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
             SetReply("[Screen] " + reply.Split('\n')[0], reply);
             _state = JarvisState.Speaking;

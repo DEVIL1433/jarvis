@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.9.2] - 2026-12-29
+
+### Added
+- Screenshot explain: approval every time, memory-only capture, OCR/vision via brain, simple explain in user language (Hindi/Roman intents added), never save/send without approval.
+
+
 ## [5.9.1] - 2026-12-29
 
 ### Added

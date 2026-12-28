@@ -62,3 +62,23 @@ public static class BriefingOnOpen
         return f;
     }
 }
+
+// v5.9.2 screenshot explain: approval every time (MainWindow
+// ConfirmAsync), capture memory-only, OCR/vision via brain,
+// simple explain, never save/send without approval.
+public static class ScreenshotExplain
+{
+    public static List<string> SelfTest()
+    {
+        var f = new List<string>();
+        void C(string n, bool ok) { if (!ok) f.Add(n); }
+        C("screen-intent-en", ScreenSeeIntent.IsScreenRequest("explain this error") &&
+            ScreenSeeIntent.IsScreenRequest("what is on my screen"));
+        C("screen-intent-hindi", ScreenSeeIntent.IsScreenRequest("screenshot explain karo") &&
+            ScreenSeeIntent.IsScreenRequest("screen par kya hai") &&
+            ScreenSeeIntent.IsScreenRequest("error samjhao"));
+        C("screen-intent-no-hijack", !ScreenSeeIntent.IsScreenRequest("explain gravity") &&
+            !ScreenSeeIntent.IsScreenRequest("screenshot ka matlab kya hai"));
+        return f;
+    }
+}

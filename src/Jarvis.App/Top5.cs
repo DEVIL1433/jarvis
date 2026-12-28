@@ -47,13 +47,25 @@ public static class ScreenSeeIntent
 {
     public static bool IsScreenRequest(string q)
     {
+        string raw = (q ?? "").Trim().ToLowerInvariant().TrimEnd('.', '!', '?').Trim();
+        // Hindi/Roman forms checked on raw text (Fuzzy drops 'karo').
+        if (raw is "screenshot explain karo" or "screenshot samjhao" or
+            "screen explain karo" or "ye kya hai screen par" or
+            "screen par kya hai" or "error samjhao" or
+            "screen dekho samjhao" ||
+            raw.Contains("screenshot") && (raw.Contains("explain") || raw.Contains("samjhao")))
+            return true;
         string t = Fuzzy.Fix(q).Trim().ToLowerInvariant().TrimEnd('.', '!', '?').Trim();
         t = Regex.Replace(t, @"^(jarvis[,\s]+|please\s+)", "");
         return t is "what is on my screen" or "what is on the screen" or
             "what do you see on my screen" or "look at my screen" or
             "see my screen" or "screen dekho" or "explain this error" or
             "what is this error" or "explain the error on my screen" or
-            "read my screen" or "what is this on my screen" ||
+            "read my screen" or "what is this on my screen" or
+            "screenshot explain karo" or "screenshot samjhao" or
+            "screen explain karo" or "ye kya hai screen par" or
+            "screen par kya hai" or "error samjhao" or
+            "explain my screen" or "screen dekho samjhao" ||
             t.Contains("on my screen") && (t.Contains("what") || t.Contains("explain") || t.Contains("read"));
     }
 }

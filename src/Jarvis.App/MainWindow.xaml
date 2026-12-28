@@ -262,6 +262,8 @@
             <ToggleSwitch x:Name="IncomingImportantOnlyToggle" Header="Sirf important (normal reminder par call nahi)"/>
             <TextBox x:Name="QuietHoursBox" Header="Quiet hours (HH-HH, e.g. 23-7; blank = none)"/>
             <Button Content="Test incoming call" Click="OnTestIncomingCall"/>
+            <TextBlock Text="🌅 MORNING BRIEFING" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <ToggleSwitch x:Name="BriefingToggle" Header="Briefing on open — din me ek baar, weather/agenda/battery/brain, bol ke + dikha ke"/>
             <TextBlock Text="🪟 WINDOWS TOOLS" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ToggleSwitch x:Name="ToolsToggle" Header="Windows tools enabled"/>
             <ToggleSwitch x:Name="ApprovalToggle" Header="Approval always for sensitive (level 2) actions — locked on" IsOn="True" IsEnabled="False"/>

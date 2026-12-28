@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.9.1] - 2026-12-29
+
+### Added
+- Morning briefing on open once per day: weather (honest if unavailable), agenda/reminders, battery, brain status, spoken + shown, honorific + language mirror. Settings toggle.
+
+
 ## [5.9.0] - 2026-12-29
 
 ### Added

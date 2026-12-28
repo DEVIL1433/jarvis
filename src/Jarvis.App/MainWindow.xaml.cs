@@ -315,6 +315,12 @@ public sealed partial class MainWindow : Window
         // Dead-brain fix: start Ollama hidden in background if installed
         // (no-op if absent/remote); offline+web fallback cover the rest.
         OllamaLauncher.WarmUp(BrainSettings.Load());
+        // v5.9.1 morning briefing on open: once per day, spoken+shown.
+        _ = Task.Run(async () =>
+        {
+            await Task.Delay(4000);
+            DispatcherQueue.TryEnqueue(() => _ = MaybeMorningBriefingAsync());
+        });
         // v5.1: auto daily benchmark once per day (silent, background).
         _ = Task.Run(() => { try { BrainV51.MaybeAutoBenchmark(); } catch { } });
         if (_prod.SafeMode)
@@ -2685,6 +2691,50 @@ public sealed partial class MainWindow : Window
         SendQuestion(heard);
     }
 
+    async Task MaybeMorningBriefingAsync()
+    {
+        try
+        {
+            if (!BriefingOnOpen.ShouldBrief(_prod.BriefingOnOpen,
+                    _prod.LastBriefingDate, DateTime.Now,
+                    _prod.SafeMode, _callActive)) return;
+            _prod.LastBriefingDate = DateTime.Now.ToString("yyyy-MM-dd");
+            _prod.Save();
+            string lastUser = JarvisCore.RecentHistory(6)
+                .LastOrDefault(t => t.Role == "user")?.Text ?? "";
+            string lang = LangMirror.Detect(lastUser) switch
+            { LangMirror.Lang.Hi => "hi", LangMirror.Lang.Bn => "bn", _ => "en" };
+            string weather = "";
+            try
+            {
+                using var cts = new System.Threading.CancellationTokenSource(12000);
+                weather = await Briefing.WeatherAsync(cts.Token);
+                if (weather.Contains("could not fetch")) weather = "";
+            }
+            catch { weather = ""; }
+            var agenda = new ToolStore().UpcomingReminders(5)
+                .Where(r => r.due.ToLocalTime().Date == DateTime.Today)
+                .Select(r => r.title + " " + r.due.ToLocalTime().ToString("h:mm tt"))
+                .ToList();
+            agenda.AddRange(Briefing.UpcomingCalendar(1)
+                .Select(e => e.Title + " " + e.When.ToLocalTime().ToString("h:mm tt")));
+            var brainState = BrainSetupState.Load();
+            string brainStatus = brainState.Model.Length > 0
+                ? "local " + brainState.Model + " ready"
+                : BrainSettings.Load().HasKey ? "cloud key saved, local backup ready"
+                : "not set up yet — Settings me brain setup karo";
+            string text = BriefingOnOpen.Compose(DateTime.Now, lang,
+                _prod.Address, weather, agenda,
+                HologramScene.BatteryText(), brainStatus);
+            JarvisCore.SaveChat("jarvis", text);
+            SetReply("[Briefing] " + text.Split('\n')[0], text);
+            _state = JarvisState.Speaking;
+            SpeakReply(string.Join(" ", text.Split('\n').Take(3)));
+            JarvisCore.Log("morning briefing on open done");
+        }
+        catch (Exception ex) { JarvisCore.Log("briefing failed: " + ex.Message); }
+    }
+
     async void SpeakReply(string reply)
     {
         // v5.4 speech race + stuck-Speaking fix: latest reply wins;
@@ -3056,6 +3106,7 @@ public sealed partial class MainWindow : Window
         IncomingCallToggle.IsOn = _prod.IncomingCallEnabled;
         IncomingImportantOnlyToggle.IsOn = _prod.IncomingImportantOnly;
         QuietHoursBox.Text = _prod.QuietHours;
+        BriefingToggle.IsOn = _prod.BriefingOnOpen;
         ToolsToggle.IsOn = ToolSettings.Load().ToolsEnabled;
         _holoSettings = HologramSettings.Load();
         AutoRotateToggle.IsOn = _holoSettings.AutoRotate;
@@ -3215,6 +3266,7 @@ public sealed partial class MainWindow : Window
         _prod.IncomingCallEnabled = IncomingCallToggle.IsOn;
         _prod.IncomingImportantOnly = IncomingImportantOnlyToggle.IsOn;
         _prod.QuietHours = QuietHoursBox.Text.Trim();
+        _prod.BriefingOnOpen = BriefingToggle.IsOn;
         _prod.MinimizeToTray = TrayToggle.IsOn;
         _prod.AutoQuality = AutoQualityToggle.IsOn;
         _prod.SafeMode = SafeModeToggle.IsOn;

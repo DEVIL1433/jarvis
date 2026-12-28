@@ -16,8 +16,8 @@ namespace Jarvis.App;
 
 public static class AppInfo
 {
-    public const string Version = "5.9.0.0";
-    public const string VersionShort = "5.9.0";
+    public const string Version = "5.9.1.0";
+    public const string VersionShort = "5.9.1";
     public static string AboutText() =>
         $"Jarvis v{Version}, Sir. Native Windows hologram assistant: " +
         "AI brain (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) " +
@@ -62,6 +62,9 @@ public sealed class ProdSettings
     public bool IncomingCallEnabled { get; set; } = true;
     public bool IncomingImportantOnly { get; set; } = true;
     public string QuietHours { get; set; } = "23-7";
+    // v5.9.1 morning briefing on open (once per day).
+    public bool BriefingOnOpen { get; set; } = true;
+    public string LastBriefingDate { get; set; } = "";
     public string Address =>
         Honorific == "Madam" ? "Madam" :
         Honorific == "Name" && CallName.Length > 0 ? CallName :

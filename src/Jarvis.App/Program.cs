@@ -957,8 +957,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.9.0.0" &&
-                    AppInfo.AboutText().Contains("5.9.0.0") &&
+                Check("prod-version-about", AppInfo.Version == "5.9.1.0" &&
+                    AppInfo.AboutText().Contains("5.9.1.0") &&
                     AppInfo.AboutText().Contains("call mode"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
@@ -981,6 +981,9 @@ public static class Program
                 Check("call-avatar-animation", avatarFails.Count == 0,
                     string.Join(",", avatarFails));
                 var incomingFails = IncomingCallPolicy.SelfTest();
+                var briefingFails = BriefingOnOpen.SelfTest();
+                Check("morning-briefing-on-open", briefingFails.Count == 0,
+                    string.Join(",", briefingFails));
                 Check("incoming-call-policy", incomingFails.Count == 0,
                     string.Join(",", incomingFails));
                 Check("call-mode-hint-in-brain",

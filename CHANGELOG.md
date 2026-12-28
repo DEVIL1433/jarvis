@@ -5,6 +5,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.9.3] - 2026-12-29
+
+### Added
+- File finder: natural search (mera resume kahan hai) in Documents/Downloads/Desktop, numbered matches, open only on confirm, never delete.
+
+
 ## [5.9.2] - 2026-12-29
 
 ### Added

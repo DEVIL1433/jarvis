@@ -69,6 +69,7 @@ public sealed partial class MainWindow : Window
     bool _callMuted;
     bool _avatarWasOnBeforeCall;
     string _incomingKind = "", _incomingReason = "";
+    List<string> _fileMatches = new(); // v5.9.3 file finder
     System.Threading.CancellationTokenSource? _ringCts;
     int _callSilences;
     string _lastCallHeard = "";
@@ -668,6 +669,60 @@ public sealed partial class MainWindow : Window
             AppendChat("user", originalQ);
             EndCall(speak: true);
             return;
+        }
+        // v5.9.3 file finder: show matches, open only on confirm.
+        if (FileFinder.ParseQuery(originalQ) is string fq)
+        {
+            AppendChat("user", originalQ);
+            if (fq == "__DELETE__")
+            {
+                SetReply("[Files] File finder se delete nahi hota, Sir. Sirf dhundh ke dikhata hu.",
+                         "File finder se delete nahi hota, Sir.");
+                return;
+            }
+            _fileMatches = FileFinder.Search(fq);
+            string fileReply = _fileMatches.Count == 0
+                ? $"Sir, '{fq}' Documents/Downloads/Desktop me nahi mila."
+                : $"Sir, '{fq}' ke matches:\n" + string.Join("\n",
+                    _fileMatches.Select((m, i) => $"{i + 1}. {Path.GetFileName(m)} — {Path.GetDirectoryName(m)}")) +
+                  "\nOpen karna hai to bolo 'open 1' (confirm ke baad hi khulega, delete kabhi nahi).";
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", fileReply);
+            SetReply("[Files] " + fileReply.Split('\n')[0], fileReply);
+            _state = JarvisState.Speaking;
+            SpeakReply(fileReply.Split('\n')[0]);
+            return;
+        }
+        var openMatch = System.Text.RegularExpressions.Regex.Match(
+            low.Trim().TrimEnd('.', '!', '?'), @"^open ([1-8])$");
+        if (openMatch.Success && _fileMatches.Count > 0)
+        {
+            int idx = int.Parse(openMatch.Groups[1].Value) - 1;
+            if (idx < _fileMatches.Count)
+            {
+                string path = _fileMatches[idx];
+                AppendChat("user", originalQ);
+                if (await ConfirmAsync("open_file",
+                        "Open this file: " + path, path))
+                {
+                    try
+                    {
+                        System.Diagnostics.Process.Start(
+                            new System.Diagnostics.ProcessStartInfo(path)
+                            { UseShellExecute = true });
+                        SetReply("[Files] Khola, Sir: " + Path.GetFileName(path),
+                                 "Khola, Sir: " + Path.GetFileName(path));
+                    }
+                    catch (Exception ex)
+                    {
+                        SetReply("[Files] Open nahi hua, Sir: " + FriendlyError.Safe(ex),
+                                 "Open nahi hua, Sir.");
+                    }
+                }
+                else SetReply("[Files] Theek hai, Sir. File nahi kholi.",
+                              "Theek hai, Sir. File nahi kholi.");
+                return;
+            }
         }
         if (low.Trim().TrimEnd('.', '!', '?') is "test incoming call" or
             "jarvis mujhe call karo" or "mujhe call karo")

@@ -82,3 +82,84 @@ public static class ScreenshotExplain
         return f;
     }
 }
+
+// v5.9.3 file finder: natural search in Documents/Downloads/
+// Desktop only, show matches, open only on confirm, never delete.
+public static class FileFinder
+{
+    static readonly string[] Stop =
+        { "mera","meri","my","file","kahan","hai","kaha","find","search",
+          "dhundo","dhoondo","khojo","please","jarvis","the","a","an",
+          "wala","wali","document","documents","download","downloads",
+          "desktop","me","mein","par","ko","ka","ki" };
+    public static string? ParseQuery(string? text)
+    {
+        string t = Regex.Replace((text ?? "").ToLowerInvariant()
+            .Trim().TrimEnd('.', '!', '?'), @"\s+", " ");
+        bool intent = t.Contains("kahan hai") || t.Contains("kaha hai") ||
+            t.StartsWith("find ") || t.StartsWith("search ") ||
+            t.Contains("dhundo") || t.Contains("dhoondo") ||
+            t.Contains("khojo") || t.StartsWith("file finder");
+        if (!intent) return null;
+        if (t.Contains("delete") || t.Contains("hatao")) return "__DELETE__";
+        var words = t.Split(' ').Where(w => !Stop.Contains(w) && w.Length > 1)
+            .ToList();
+        return words.Count == 0 ? null : string.Join(" ", words);
+    }
+    public static List<string> Rank(IEnumerable<string> paths, string query)
+    {
+        var terms = query.ToLowerInvariant().Split(' ',
+            StringSplitOptions.RemoveEmptyEntries);
+        return paths
+            .Select(p => (p, score: terms.Count(term =>
+                Path.GetFileName(p).ToLowerInvariant().Contains(term))))
+            .Where(x => x.score > 0)
+            .OrderByDescending(x => x.score)
+            .ThenByDescending(x => { try { return File.GetLastWriteTime(x.p); }
+                                      catch { return DateTime.MinValue; } })
+            .Take(8).Select(x => x.p).ToList();
+    }
+    public static List<string> Search(string query)
+    {
+        var roots = new[]
+        {
+            Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments),
+            Path.Combine(Environment.GetFolderPath(
+                Environment.SpecialFolder.UserProfile), "Downloads"),
+            Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
+        };
+        var found = new List<string>();
+        foreach (string r in roots)
+        {
+            try
+            {
+                if (!Directory.Exists(r)) continue;
+                found.AddRange(Directory.EnumerateFiles(r, "*",
+                    new EnumerationOptions
+                    {
+                        RecurseSubdirectories = true,
+                        MaxRecursionDepth = 4,
+                        IgnoreInaccessible = true,
+                    }).Take(4000));
+            }
+            catch { }
+        }
+        return Rank(found, query);
+    }
+    public static List<string> SelfTest()
+    {
+        var f = new List<string>();
+        void C(string n, bool ok) { if (!ok) f.Add(n); }
+        C("filefinder-parse", ParseQuery("mera resume kahan hai") == "resume" &&
+            ParseQuery("find my tax pdf") == "tax pdf" &&
+            ParseQuery("what is a file") == null &&
+            ParseQuery("resume delete karo dhundo") == "__DELETE__");
+        var ranked = Rank(new[]
+            { @"C:\Users\x\Downloads\resume-old.pdf",
+              @"C:\Users\x\Documents\photo.png",
+              @"C:\Users\x\Desktop\my-resume.docx" }, "resume");
+        C("filefinder-rank", ranked.Count == 2 &&
+            ranked.All(x => x.Contains("resume")));
+        return f;
+    }
+}

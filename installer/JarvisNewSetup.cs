@@ -1,4 +1,4 @@
-// Jarvis Setup v5.8.2.0 — GUI installer + uninstaller (same source).
+// Jarvis Setup v5.8.3.0 — GUI installer + uninstaller (same source).
 // Clean Dark Pro style, orange accent. User-scope only, NO admin:
 // installs to %LOCALAPPDATA%\JarvisNew, Desktop + Start Menu shortcuts,
 // HKCU uninstall registry entry. Upgrade keeps all user data (database,
@@ -30,14 +30,15 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("Jarvis Setup")]
 [assembly: AssemblyProduct("Jarvis")]
-[assembly: AssemblyVersion("5.8.2.0")]
-[assembly: AssemblyFileVersion("5.8.2.0")]
+[assembly: AssemblyCompany("xdynamo25")]
+[assembly: AssemblyVersion("5.8.3.0")]
+[assembly: AssemblyFileVersion("5.8.3.0")]
 
 namespace JarvisNewSetup
 {
     static class Program
     {
-        public const string Version = "5.8.2.0";
+        public const string Version = "5.8.3.0";
         public const string Magic = "JARVISNWPAYLOAD1"; // 16 bytes
         public static readonly Color Bg = Color.FromArgb(17, 17, 19);
         public static readonly Color Panel = Color.FromArgb(28, 28, 32);
@@ -547,7 +548,7 @@ namespace JarvisNewSetup
                     k.SetValue("DisplayName", opt.TestMode
                         ? "Jarvis (test install)" : "Jarvis");
                     k.SetValue("DisplayVersion", Program.Version);
-                    k.SetValue("Publisher", "dynamo");
+                    k.SetValue("Publisher", "xdynamo25"); // dynamo order 28 Dec: exact publisher name
                     k.SetValue("InstallLocation", target);
                     k.SetValue("UninstallString", "\"" +
                         Path.Combine(target, "Uninstall-JarvisNew.exe") + "\" /uninstall" +
@@ -796,9 +797,11 @@ namespace JarvisNewSetup
                 BackColor = Program.Panel, ForeColor = Program.TextMain,
                 Font = new Font("Consolas", 9f)
             };
+            DoubleBuffered = true;
             _result = new Label
             {
-                Text = "", Left = 30, Top = 506, Width = 400, Height = 26,
+                Text = "", Left = 30, Top = 506, Width = 430, Height = 26,
+                BackColor = Color.Transparent,
                 Font = new Font("Segoe UI Semibold", 12f), ForeColor = Program.Orange
             };
             _installBtn = new Button
@@ -821,6 +824,8 @@ namespace JarvisNewSetup
             Controls.AddRange(new Control[]
                 { title, sub, targetLabel, _upgrade, _fresh, _shortcuts, _launch, _autoBrain,
                   _progress, _logBox, _result, _installBtn, closeBtn });
+            _installBtn.BringToFront(); closeBtn.BringToFront();
+            Invalidate(true); Update();
         }
 
         void OnInstall(object sender, EventArgs e)
@@ -918,12 +923,19 @@ namespace JarvisNewSetup
                 BackColor = Program.Panel, ForeColor = Program.TextMain,
                 Font = new Font("Consolas", 9f)
             };
+            // v5.8.3 ROOT CAUSE of black box: this label was Width=360
+            // (x 30..390) overlapping Uninstall button (x 360..480) and
+            // earlier in Controls order = in front in WinForms z-order,
+            // painting dark rectangle over button's left 30px.
+            // Fix: width 320 (ends x=350, 10px gap), transparent, and
+            // buttons BringToFront after AddRange below.
             _result = new Label
             {
-                Text = "", Left = 30, Top = 362, Width = 360, Height = 26,
+                Text = "", Left = 30, Top = 362, Width = 320, Height = 26,
+                BackColor = Color.Transparent,
                 Font = new Font("Segoe UI Semibold", 12f), ForeColor = Program.Orange
             };
-            DoubleBuffered = true; // v5.8.2 black-box repaint glitch
+            DoubleBuffered = true;
             var btn = new Button
             {
                 Text = "Uninstall", Left = 360, Top = 356, Width = 120, Height = 38,
@@ -999,6 +1011,8 @@ namespace JarvisNewSetup
             { if (_busy) e.Cancel = true; };
             Controls.AddRange(new Control[]
                 { title, sub, _keepData, _logBox, _result, btn, closeBtn });
+            btn.BringToFront(); closeBtn.BringToFront();
+            Invalidate(true); Update();
         }
     }
 }

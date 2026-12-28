@@ -28,6 +28,22 @@ public static class JarvisTheme
                                        : Color.FromArgb(255, 255, 138, 31);
 }
 
+/// <summary>v5.8.5 Design B dock (dynamo chose 29 Dec 01:10): ONE
+/// frosted-glass dock, no side buttons outside. Left segment
+/// attach+mic orbs, divider, centre text, divider, right segment
+/// chat+send orbs. Dock 488,912 944x96, centre (960,960).</summary>
+public static class AskGlass
+{
+    public const float PillX = 488, PillY = 912, PillW = 944, PillH = 96;
+    public const float CentreX = 960, CentreY = 960;
+    public const float AttachX = 548, MicX = 632, ChatX = 1288, SendX = 1372;
+    public const float OrbR = 30, SmallOrbR = 26;
+    public const float DividerL = 692, DividerR = 1228;
+    // frosted glass: tint over blurred scene backdrop, never opaque
+    public const byte TintAlphaMax = 86;
+    public const byte OrbFillAlphaMax = 160;
+}
+
 
 /// <summary>Cinematic layers derived from dynamo's locked target mockup
 /// (make_assets.py): photoreal room/floor, glass platform, core texture,
@@ -882,107 +898,280 @@ public sealed class HologramScene
             var rf = Fmt(22); rf.HorizontalAlignment = CanvasHorizontalAlignment.Center;
             ds.DrawText(reply, new Windows.Foundation.Rect(560, 858, 800, 38), C(255, 255, 235, 210), rf);
         }
-        // v5.8.2 real floating-glass Ask pill (dynamo: baked photo
-        // pill + transparent overlay looked fake). Cover any baked
-        // pill fully, then draw shadow, backdrop-darkened glass,
-        // inner highlight, edge glow, glass mic/send, reflection.
-        DrawRealGlassPill(ds, pillText);
+        // v5.8.4 frosted-glass Ask pill: blurred scene backdrop
+        // sampled through the pill, single soft edge, blue platform
+        // reflection, centred text, glass mic/send orbs. No opaque
+        // mask, no black shadow blob, no double neon ring.
+        var backdrop = baseMode
+            ? (JarvisTheme.Blue && a.BaseBlue != null ? a.BaseBlue : a.Base)
+            : null;
+        DrawRealGlassPill(ds, pillText, backdrop);
     }
 
-    void DrawRealGlassPill(CanvasDrawingSession ds, string pillText)
+    // Cached blurred backdrop for the pill (scene behind the glass).
+    CanvasRenderTarget? _pillBackdrop;
+    bool _pillBackdropBlue;
+    CanvasRenderTarget? PillBackdrop(CanvasDrawingSession ds, CanvasBitmap? backdrop)
     {
-        float px = 572, py = 944, pw = 779, ph = 95;
-        // hide baked-in pill/buttons underneath (scene-dark mask)
-        using (var mask = new CanvasLinearGradientBrush(ds,
-            Color.FromArgb(255, 4, 8, 16), Color.FromArgb(255, 2, 4, 9)))
+        if (backdrop == null) return null;
+        if (_pillBackdrop != null && _pillBackdropBlue == JarvisTheme.Blue)
+            return _pillBackdrop;
+        try
         {
-            mask.StartPoint = new Vector2(px - 30, py - 24);
-            mask.EndPoint = new Vector2(px - 30, py + ph + 30);
-            ds.FillRoundedRectangle(px - 30, py - 24, pw + 60, ph + 54,
-                60, 60, mask);
+            _pillBackdrop?.Dispose();
+            var rt = new CanvasRenderTarget(ds, AskGlass.PillW, AskGlass.PillH, 96);
+            using (var bds = rt.CreateDrawingSession())
+            {
+                using var blur = new GaussianBlurEffect
+                { Source = backdrop, BlurAmount = 10f,
+                  BorderMode = EffectBorderMode.Soft };
+                // sample the exact scene region behind the pill, blurred
+                bds.DrawImage(blur,
+                    new Windows.Foundation.Rect(0, 0, AskGlass.PillW, AskGlass.PillH),
+                    new Windows.Foundation.Rect(AskGlass.PillX, AskGlass.PillY,
+                                                AskGlass.PillW, AskGlass.PillH),
+                    1f, CanvasImageInterpolation.Linear);
+            }
+            _pillBackdrop = rt;
+            _pillBackdropBlue = JarvisTheme.Blue;
+            return rt;
         }
-        // soft shadow + platform reflection
-        ds.FillEllipse(px + pw / 2, py + ph + 16, pw * 0.46f, 17,
-            Color.FromArgb(120, 0, 0, 0));
-        ds.FillEllipse(px + pw / 2, py + ph + 13, pw * 0.40f, 10,
-            C(46, 255, 150, 60));
-        // outer edge glow
-        ds.FillRoundedRectangle(px - 7, py - 7, pw + 14, ph + 14, 54, 54,
-            C(52, 255, 150, 60));
-        // glass body: dark backdrop gradient (readable, not photo)
-        using (var fill = new CanvasLinearGradientBrush(ds,
-            C(238, 52, 64, 84), C(242, 10, 16, 28)))
-        {
-            fill.StartPoint = new Vector2(px, py);
-            fill.EndPoint = new Vector2(px, py + ph);
-            ds.FillRoundedRectangle(px, py, pw, ph, 47, 47, fill);
-        }
-        // top glass sheen
-        using (var sheen = new CanvasLinearGradientBrush(ds,
-            Color.FromArgb(88, 255, 255, 255), Color.FromArgb(0, 255, 255, 255)))
-        {
-            sheen.StartPoint = new Vector2(px, py);
-            sheen.EndPoint = new Vector2(px, py + ph * 0.55f);
-            ds.FillRoundedRectangle(px + 6, py + 5, pw - 12, ph * 0.5f,
-                42, 42, sheen);
-        }
-        // edge + inner highlight
-        ds.DrawRoundedRectangle(px, py, pw, ph, 47, 47,
-            C(235, 255, 200, 140), 2.2f);
-        ds.DrawRoundedRectangle(px + 3, py + 3, pw - 6, ph - 6, 44, 44,
-            Color.FromArgb(70, 255, 255, 255), 1f);
-        // mic glass button
-        float mx = 633, my = 991;
-        ds.FillCircle(mx, my + 3, 31, Color.FromArgb(110, 0, 0, 0));
-        using (var mb = new CanvasRadialGradientBrush(ds,
-            C(235, 90, 130, 170), C(240, 18, 28, 46)))
-        {
-            mb.Center = new Vector2(mx - 10, my - 12);
-            mb.RadiusX = 44; mb.RadiusY = 44;
-            ds.FillCircle(mx, my, 30, mb);
-        }
-        ds.DrawCircle(mx, my, 30, C(240, 255, 200, 140), 2f);
-        ds.FillCircle(mx - 11, my - 14, 6, Color.FromArgb(150, 255, 255, 255));
-        ds.FillRoundedRectangle(mx - 6, my - 16, 12, 21, 6, 6, Amber);
-        for (int si = 0; si < 12; si++)
-        {
-            float a1 = si * MathF.PI / 12, a2 = (si + 1) * MathF.PI / 12;
-            ds.DrawLine(mx + 13 * MathF.Cos(a1), my + 3 + 12 * MathF.Sin(a1),
-                        mx + 13 * MathF.Cos(a2), my + 3 + 12 * MathF.Sin(a2), Amber, 2.6f);
-        }
-        ds.DrawLine(mx, my + 15, mx, my + 21, Amber, 2.6f);
-        DrawPillText(ds, pillText);
-        // send glass button
-        float sx = 1293;
-        ds.FillCircle(sx, my + 3, 31, Color.FromArgb(110, 0, 0, 0));
-        using (var sb = new CanvasRadialGradientBrush(ds,
-            C(235, 90, 130, 170), C(240, 18, 28, 46)))
-        {
-            sb.Center = new Vector2(sx - 10, my - 12);
-            sb.RadiusX = 44; sb.RadiusY = 44;
-            ds.FillCircle(sx, my, 30, sb);
-        }
-        ds.DrawCircle(sx, my, 30, C(240, 255, 200, 140), 2f);
-        ds.FillCircle(sx - 11, my - 14, 6, Color.FromArgb(150, 255, 255, 255));
-        var arrow = new[] { new Vector2(sx - 9, my - 11), new Vector2(sx + 14, my), new Vector2(sx - 9, my + 11), new Vector2(sx - 4, my) };
-        using var ga = CanvasGeometry.CreatePolygon(ds, arrow);
-        ds.FillGeometry(ga, Cream);
+        catch { _pillBackdrop = null; return null; }
     }
 
-    // Ask text centred in pill: measure glyphs, centre on (961,953).
+    static Color GlassCol(byte a, byte br, byte bg, byte bb,
+                          byte or, byte og, byte ob) =>
+        JarvisTheme.Blue ? Color.FromArgb(a, br, bg, bb)
+                         : Color.FromArgb(a, or, og, ob);
+
+    void DrawRealGlassPill(CanvasDrawingSession ds, string pillText,
+                           CanvasBitmap? backdrop)
+    {
+        float px = AskGlass.PillX, py = AskGlass.PillY;
+        float pw = AskGlass.PillW, ph = AskGlass.PillH, rad = ph / 2;
+        float cx = AskGlass.CentreX, cy = AskGlass.CentreY;
+
+        // soft BLUE glow/reflection on the platform under the pill
+        // (never a black shadow blob)
+        using (var refl = new CanvasRadialGradientBrush(ds, new[]
+        {
+            new CanvasGradientStop { Position = 0f,
+                Color = GlassCol(74, 45, 160, 255, 255, 150, 60) },
+            new CanvasGradientStop { Position = 0.55f,
+                Color = GlassCol(34, 30, 120, 235, 235, 110, 35) },
+            new CanvasGradientStop { Position = 1f,
+                Color = GlassCol(0, 20, 90, 220, 220, 90, 25) },
+        }))
+        {
+            refl.Center = new Vector2(cx, py + ph + 12);
+            refl.RadiusX = pw * 0.55f; refl.RadiusY = 30;
+            ds.FillEllipse(cx, py + ph + 12, pw * 0.55f, 30, refl);
+        }
+        using (var core = new CanvasRadialGradientBrush(ds,
+            GlassCol(88, 130, 215, 255, 255, 205, 150),
+            GlassCol(0, 60, 160, 255, 255, 140, 50)))
+        {
+            core.Center = new Vector2(cx, py + ph + 7);
+            core.RadiusX = pw * 0.36f; core.RadiusY = 15;
+            ds.FillEllipse(cx, py + ph + 7, pw * 0.36f, 15, core);
+        }
+
+        // single soft glowing edge: halo strokes share the pill
+        // centreline (falloff only, no second offset ring)
+        ds.DrawRoundedRectangle(px, py, pw, ph, rad, rad,
+            GlassCol(24, 60, 175, 255, 255, 150, 60), 11f);
+        ds.DrawRoundedRectangle(px, py, pw, ph, rad, rad,
+            GlassCol(42, 70, 190, 255, 255, 165, 75), 5.5f);
+
+        // frosted glass body, clipped to the pill shape
+        using var clip = CanvasGeometry.CreateRoundedRectangle(
+            ds, px, py, pw, ph, rad, rad);
+        using (ds.CreateLayer(1f, clip))
+        {
+            var blurred = PillBackdrop(ds, backdrop);
+            if (blurred != null)
+                ds.DrawImage(blurred, px, py);
+            // translucent tint over the blurred scene (see-through)
+            using (var tint = new CanvasLinearGradientBrush(ds, new[]
+            {
+                new CanvasGradientStop { Position = 0f,
+                    Color = GlassCol(52, 96, 175, 255, 255, 190, 120) },
+                new CanvasGradientStop { Position = 0.42f,
+                    Color = GlassCol(27, 18, 74, 145, 145, 74, 18) },
+                new CanvasGradientStop { Position = 1f,
+                    Color = GlassCol(62, 6, 34, 86, 86, 34, 6) },
+            }))
+            {
+                tint.StartPoint = new Vector2(px, py);
+                tint.EndPoint = new Vector2(px, py + ph);
+                ds.FillRoundedRectangle(px, py, pw, ph, rad, rad, tint);
+            }
+            // diagonal sheen from top-left, fading out mid-pill
+            using (var sheen = new CanvasLinearGradientBrush(ds, new[]
+            {
+                new CanvasGradientStop { Position = 0f,
+                    Color = Color.FromArgb(36, 255, 255, 255) },
+                new CanvasGradientStop { Position = 0.38f,
+                    Color = Color.FromArgb(16, 255, 255, 255) },
+                new CanvasGradientStop { Position = 0.62f,
+                    Color = Color.FromArgb(0, 255, 255, 255) },
+            }))
+            {
+                sheen.StartPoint = new Vector2(px, py);
+                sheen.EndPoint = new Vector2(px + pw * 0.72f, py + ph);
+                ds.FillRoundedRectangle(px, py, pw, ph, rad, rad, sheen);
+            }
+            // inner top highlight: bright at the top rim, gone by 40%
+            using (var hi = new CanvasLinearGradientBrush(ds, new[]
+            {
+                new CanvasGradientStop { Position = 0f,
+                    Color = GlassCol(185, 225, 248, 255, 255, 240, 220) },
+                new CanvasGradientStop { Position = 0.35f,
+                    Color = GlassCol(46, 170, 225, 255, 255, 215, 170) },
+                new CanvasGradientStop { Position = 1f,
+                    Color = GlassCol(0, 140, 210, 255, 255, 200, 140) },
+            }))
+            {
+                hi.StartPoint = new Vector2(px, py);
+                hi.EndPoint = new Vector2(px, py + ph);
+                ds.DrawRoundedRectangle(px + 2, py + 2, pw - 4, ph - 4,
+                    rad - 2, rad - 2, hi, 1.5f);
+            }
+        }
+
+        // the one crisp edge: gradient, brightest on top
+        using (var edge = new CanvasLinearGradientBrush(ds, new[]
+        {
+            new CanvasGradientStop { Position = 0f,
+                Color = GlassCol(238, 218, 246, 255, 255, 242, 222) },
+            new CanvasGradientStop { Position = 0.5f,
+                Color = GlassCol(175, 92, 198, 255, 255, 178, 92) },
+            new CanvasGradientStop { Position = 1f,
+                Color = GlassCol(155, 58, 162, 255, 255, 148, 58) },
+        }))
+        {
+            edge.StartPoint = new Vector2(px, py);
+            edge.EndPoint = new Vector2(px, py + ph);
+            ds.DrawRoundedRectangle(px, py, pw, ph, rad, rad, edge, 2f);
+        }
+
+        // Design B segment dividers (soft glass lines)
+        foreach (float dx in new[] { AskGlass.DividerL, AskGlass.DividerR })
+        {
+            ds.DrawLine(dx, cy - 30, dx, cy + 30,
+                GlassCol(90, 150, 220, 255, 255, 200, 140), 1.6f);
+            ds.DrawLine(dx + 1.6f, cy - 30, dx + 1.6f, cy + 30,
+                Color.FromArgb(38, 255, 255, 255), 1f);
+        }
+        DrawGlassOrb(ds, AskGlass.AttachX, cy, mic: false, kind: 2);
+        DrawGlassOrb(ds, AskGlass.MicX, cy, mic: true);
+        DrawPillText(ds, pillText);
+        DrawGlassOrb(ds, AskGlass.ChatX, cy, mic: false, kind: 3);
+        DrawGlassOrb(ds, AskGlass.SendX, cy, mic: false);
+    }
+
+    // Mic/send as glass orbs inside the pill: translucent radial
+    // fill, specular highlight, soft accent glow, crisp icon.
+    void DrawGlassOrb(CanvasDrawingSession ds, float ox, float oy, bool mic, int kind = 0)
+    {
+        float r = kind >= 2 ? AskGlass.SmallOrbR : AskGlass.OrbR;
+        using (var halo = new CanvasRadialGradientBrush(ds,
+            GlassCol(72, 55, 180, 255, 255, 165, 70),
+            GlassCol(0, 40, 150, 255, 255, 140, 45)))
+        {
+            halo.Center = new Vector2(ox, oy);
+            halo.RadiusX = r + 15; halo.RadiusY = r + 15;
+            ds.FillCircle(ox, oy, r + 15, halo);
+        }
+        using (var fill = new CanvasRadialGradientBrush(ds, new[]
+        {
+            new CanvasGradientStop { Position = 0f,
+                Color = GlassCol(118, 155, 218, 255, 255, 218, 155) },
+            new CanvasGradientStop { Position = 0.55f,
+                Color = GlassCol(104, 34, 96, 175, 175, 96, 34) },
+            new CanvasGradientStop { Position = 1f,
+                Color = GlassCol(122, 10, 46, 98, 98, 46, 10) },
+        }))
+        {
+            fill.Center = new Vector2(ox - 11, oy - 13);
+            fill.RadiusX = r + 16; fill.RadiusY = r + 16;
+            ds.FillCircle(ox, oy, r, fill);
+        }
+        ds.DrawCircle(ox, oy, r,
+            GlassCol(205, 165, 228, 255, 255, 222, 165), 1.7f);
+        // specular highlight, tilted like light on a glass sphere
+        var oldT = ds.Transform;
+        ds.Transform = Matrix3x2.CreateRotation(-0.45f, new Vector2(ox - 11, oy - 16)) * oldT;
+        ds.FillEllipse(ox - 12, oy - 18, 6f, 3.2f,
+            Color.FromArgb(135, 255, 255, 255));
+        ds.Transform = oldT;
+        var icon = GlassCol(255, 242, 251, 255, 255, 250, 242);
+        if (kind == 2)
+        {
+            // paperclip: tilted rounded strokes
+            var oldT2 = ds.Transform;
+            ds.Transform = Matrix3x2.CreateRotation(0.6f, new Vector2(ox, oy)) * oldT2;
+            ds.DrawRoundedRectangle(ox - 5, oy - 15, 10, 30, 5, 5, icon, 3f);
+            ds.DrawRoundedRectangle(ox - 10, oy - 10, 20, 26, 10, 10, icon, 3f);
+            ds.Transform = oldT2;
+        }
+        else if (kind == 3)
+        {
+            // chat bubble with tail + dots
+            ds.FillRoundedRectangle(ox - 15, oy - 12, 30, 22, 8, 8, icon);
+            var tail = new[] { new Vector2(ox - 8, oy + 9),
+                new Vector2(ox - 12, oy + 18), new Vector2(ox + 2, oy + 10) };
+            using var gt = CanvasGeometry.CreatePolygon(ds, tail);
+            ds.FillGeometry(gt, icon);
+            var dot = GlassCol(255, 20, 90, 160, 160, 90, 20);
+            foreach (float ddx in new[] { -8f, 0f, 8f })
+                ds.FillCircle(ox + ddx, oy - 1, 2.6f, dot);
+        }
+        else if (mic)
+        {
+            ds.FillRoundedRectangle(ox - 6.5f, oy - 17, 13, 23, 6.5f, 6.5f, icon);
+            for (int si = 0; si < 12; si++)
+            {
+                float a1 = si * MathF.PI / 12, a2 = (si + 1) * MathF.PI / 12;
+                ds.DrawLine(ox + 13.5f * MathF.Cos(a1), oy + 3 + 12.5f * MathF.Sin(a1),
+                            ox + 13.5f * MathF.Cos(a2), oy + 3 + 12.5f * MathF.Sin(a2),
+                            icon, 2.8f);
+            }
+            ds.DrawLine(ox, oy + 15.5f, ox, oy + 21, icon, 2.8f);
+            ds.DrawLine(ox - 6, oy + 21, ox + 6, oy + 21, icon, 2.8f);
+        }
+        else
+        {
+            var arrow = new[]
+            {
+                new Vector2(ox - 10, oy - 12), new Vector2(ox + 15, oy),
+                new Vector2(ox - 10, oy + 12), new Vector2(ox - 4.5f, oy),
+            };
+            using var ga = CanvasGeometry.CreatePolygon(ds, arrow);
+            ds.FillGeometry(ga, icon);
+        }
+    }
+
+    // Ask text optically centred on the pill centre (960,960):
+    // centre the glyph ink box, not the line box.
     void DrawPillText(CanvasDrawingSession ds, string pillText)
     {
         if (string.IsNullOrEmpty(pillText)) return;
-        var f = FmtPill(34);
-        using var layout = new CanvasTextLayout(ds.Device, pillText, f, 540, 80);
-        float tw = (float)layout.LayoutBounds.Width;
-        float th = (float)layout.LayoutBounds.Height;
-        float x = 961 - tw / 2, y = 953 - th / 2 - 2;
+        var f = FmtPill(32);
+        using var layout = new CanvasTextLayout(ds.Device, pillText, f, 500, 80);
+        var ink = layout.DrawBounds;
+        float x = AskGlass.CentreX - (float)(ink.X + ink.Width / 2);
+        float y = AskGlass.CentreY - (float)(ink.Y + ink.Height / 2);
         bool placeholder = pillText == "Ask Jarvis anything";
-        GlowText(ds, pillText, x, y,
-            placeholder ? Color.FromArgb(168, 185, 215, 235) : C(255, 252, 250, 246), f);
-        ds.DrawText("|", x + tw + 6, y + 2,
-            Color.FromArgb(140, 200, 230, 255), FmtLight(28));
+        var col = placeholder
+            ? GlassCol(222, 208, 234, 255, 255, 236, 214)
+            : Color.FromArgb(255, 252, 251, 248);
+        ds.DrawText(pillText, x, y + 1.2f,
+            GlassCol(105, 3, 20, 44, 44, 20, 3), f);
+        ds.DrawText(pillText, x, y, col, f);
+        float caretX = x + (float)(ink.X + ink.Width) + 9;
+        ds.FillRoundedRectangle(caretX, AskGlass.CentreY - 15, 2.4f, 30,
+            1.2f, 1.2f, GlassCol(175, 190, 232, 255, 255, 226, 190));
     }
 
     void DrawCards(CanvasDrawingSession ds, JarvisState state, string reply, bool hideRightCards = false)
@@ -1052,34 +1241,9 @@ public sealed class HologramScene
 
     void DrawAskPill(CanvasDrawingSession ds)
     {
-        float pw = 806, px = (1920 - pw) / 2, py = 928, ph = 76;
-        ds.FillRoundedRectangle(px - 4, py - 4, pw + 8, ph + 8, 42, 42, C(45, 255, 150, 60));
-        using (var fill = new CanvasLinearGradientBrush(ds, C(150, 58, 44, 34), C(130, 18, 14, 12)))
-        {
-            fill.StartPoint = new Vector2(px, py); fill.EndPoint = new Vector2(px, py + ph);
-            ds.FillRoundedRectangle(px, py, pw, ph, 38, 38, fill);
-        }
-        ds.DrawRoundedRectangle(px, py, pw, ph, 38, 38, C(240, 255, 195, 130), 2.2f);
-        // mic in glowing circle
-        float mx = px + 52, my = py + ph / 2;
-        ds.FillCircle(mx, my, 30, C(70, 255, 150, 60));
-        ds.DrawCircle(mx, my, 27, C(255, 255, 185, 110), 2.2f);
-        ds.FillRoundedRectangle(mx - 6, my - 15, 12, 20, 6, 6, Amber);
-        for (int s = 0; s < 12; s++)
-        {
-            float a1 = s * MathF.PI / 12, a2 = (s + 1) * MathF.PI / 12;
-            ds.DrawLine(mx + 12 * MathF.Cos(a1), my + 3 + 11 * MathF.Sin(a1),
-                        mx + 12 * MathF.Cos(a2), my + 3 + 11 * MathF.Sin(a2), Amber, 2.4f);
-        }
-        ds.DrawLine(mx, my + 14, mx, my + 20, Amber, 2.4f);
-        ds.DrawText("Ask Jarvis anything", px + 108, py + 20, Cream, Fmt(27));
-        ds.DrawText("I", px + 108 + 248, py + 19, C(200, 255, 240, 225), Fmt(27));
-        // send in circle
-        float sx = px + pw - 52;
-        ds.DrawCircle(sx, my, 27, C(210, 255, 220, 190), 1.8f);
-        var arrow = new[] { new Vector2(sx - 9, my - 10), new Vector2(sx + 13, my), new Vector2(sx - 9, my + 10), new Vector2(sx - 4, my) };
-        using var ga = CanvasGeometry.CreatePolygon(ds, arrow);
-        ds.FillGeometry(ga, Cream);
+        // fallback scene (no base bitmap): same frosted glass pill,
+        // layered translucency instead of sampled backdrop
+        DrawRealGlassPill(ds, "Ask Jarvis anything", null);
     }
 
     public static string Trunc(string s, int n) => s.Length <= n ? s : s[..n] + "…";

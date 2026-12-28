@@ -489,23 +489,50 @@ public static class SolarSystemRenderer
             ds.Transform = o;
         }
         // own glass Ask pill (solar backdrop covers base pill/cards)
-        using (var pill = new CanvasLinearGradientBrush(ds,
-            Color.FromArgb(150, 10, 54, 96), Color.FromArgb(120, 4, 20, 44)))
+        // v5.8.4: same AskGlass geometry/centreline as home scene,
+        // translucent fill, single soft edge, glass orbs, centred text
+        ds.DrawRoundedRectangle(AskGlass.PillX, AskGlass.PillY,
+            AskGlass.PillW, AskGlass.PillH, 48, 48,
+            Color.FromArgb(36, 60, 180, 255), 9f);
+        using (var pill = new CanvasLinearGradientBrush(ds, new[]
         {
-            pill.StartPoint = new Vector2(568, 940); pill.EndPoint = new Vector2(1355, 1043);
-            ds.FillRoundedRectangle(568, 940, 787, 103, 52, 52, pill);
+            new CanvasGradientStop { Position = 0f,
+                Color = Color.FromArgb(84, 70, 160, 240) },
+            new CanvasGradientStop { Position = 0.45f,
+                Color = Color.FromArgb(52, 14, 64, 130) },
+            new CanvasGradientStop { Position = 1f,
+                Color = Color.FromArgb(86, 5, 30, 78) },
+        }))
+        {
+            pill.StartPoint = new Vector2(AskGlass.PillX, AskGlass.PillY);
+            pill.EndPoint = new Vector2(AskGlass.PillX, AskGlass.PillY + AskGlass.PillH);
+            ds.FillRoundedRectangle(AskGlass.PillX, AskGlass.PillY,
+                AskGlass.PillW, AskGlass.PillH, 48, 48, pill);
         }
-        ds.DrawRoundedRectangle(568, 940, 787, 103, 52, 52,
-                                Color.FromArgb(210, 80, 215, 255), 2f);
-        ds.FillCircle(633, 991, 34, Color.FromArgb(190, 16, 120, 220));
-        ds.DrawCircle(633, 991, 34, Cyan, 2f);
-        ds.DrawText("🎙", 614, 968, Pale, _body);
-        ds.FillCircle(1288, 991, 34, Color.FromArgb(190, 16, 120, 220));
-        ds.DrawCircle(1288, 991, 34, Cyan, 2f);
-        ds.DrawText("➤", 1272, 968, Pale, _body);
+        ds.DrawRoundedRectangle(AskGlass.PillX, AskGlass.PillY,
+            AskGlass.PillW, AskGlass.PillH, 48, 48,
+            Color.FromArgb(215, 170, 228, 255), 2f);
+        foreach (float dx in new[] { AskGlass.DividerL, AskGlass.DividerR })
+            ds.DrawLine(dx, AskGlass.CentreY - 30, dx, AskGlass.CentreY + 30,
+                Color.FromArgb(110, 150, 220, 255), 1.6f);
+        foreach (var (ox, rr) in new[] { (AskGlass.AttachX, AskGlass.SmallOrbR),
+                (AskGlass.MicX, AskGlass.OrbR), (AskGlass.ChatX, AskGlass.SmallOrbR),
+                (AskGlass.SendX, AskGlass.OrbR) })
+        {
+            ds.FillCircle(ox, AskGlass.CentreY, rr,
+                Color.FromArgb(120, 30, 105, 190));
+            ds.DrawCircle(ox, AskGlass.CentreY, rr,
+                Color.FromArgb(205, 165, 228, 255), 1.7f);
+            ds.FillEllipse(ox - 11, AskGlass.CentreY - 16, 9.5f, 5f,
+                Color.FromArgb(160, 255, 255, 255));
+        }
+        ds.DrawText("📎", AskGlass.AttachX - 17, AskGlass.CentreY - 21, Pale, _body);
+        ds.DrawText("🎙", AskGlass.MicX - 19, AskGlass.CentreY - 23, Pale, _body);
+        ds.DrawText("💬", AskGlass.ChatX - 17, AskGlass.CentreY - 21, Pale, _body);
+        ds.DrawText("➤", AskGlass.SendX - 16, AskGlass.CentreY - 23, Pale, _body);
         ds.DrawText("Ask Jarvis anything",
-                    new Windows.Foundation.Rect(700, 968, 520, 46),
-                    Color.FromArgb(190, 205, 238, 255), _label);
+                    new Windows.Foundation.Rect(710, AskGlass.CentreY - 23, 500, 46),
+                    Color.FromArgb(215, 210, 238, 255), _label);
 
         // ---- HUD panels (reference layout) ----
         Panel(ds, 28, 26, 430, 104);

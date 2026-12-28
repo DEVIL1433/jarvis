@@ -1135,6 +1135,8 @@ public static class Program
                         ChatPanelPolicy.ParseCommand("open histry") == true &&
                         !ChatPanelPolicy.FriendlyToolFailure("open chat history").Contains("Tool failed"));
                 Check("chat-glass-alpha", ChatGlass.PanelAlphaMax <= 0xA6 && ChatGlass.BubbleAlphaMax <= 0xB3); // v5.8.2 readability
+                Check("ask-glass-pill", AskGlass.CentreY == AskGlass.PillY + AskGlass.PillH / 2 && AskGlass.AttachX > AskGlass.PillX && AskGlass.SendX < AskGlass.PillX + AskGlass.PillW && AskGlass.DividerL < AskGlass.CentreX && AskGlass.DividerR > AskGlass.CentreX && AskGlass.TintAlphaMax <= 86 && AskGlass.OrbFillAlphaMax <= 160); // v5.8.5 Design B dock: all orbs inside, dividers flank centre
+                Check("lang-mirror-english", LangMirror.Detect("how its look like") == LangMirror.Lang.En && LangMirror.Pick("how its look like", "EN", "HI", "BN") == "EN" && LangMirror.Detect("tumi kemon acho bolo") == LangMirror.Lang.Bn && LangMirror.Detect("mujhe batao kya hai") == LangMirror.Lang.Hi); // v5.8.5 English question = English answer
                 Check("overlay-glass-alpha", OverlayGlass.CardAlphaMax <= 0x73 && OverlayGlass.DimAlphaMax <= 0x40 && OverlayGlass.BlueAccentIsBlue);
                 // v2.6 understanding routing (his exact bug question first)
                 {
@@ -1581,7 +1583,7 @@ public static class Program
                     $"rotY={hsCar.RotY:F2} rotX={hsCar.RotX:F2}");
                 // procedural GLB round-trip keeps texture/materials
                 string earthGlb = Path.Combine(Path.GetTempPath(),
-                    "jarvis-earth-roundtrip.glb");
+                    "jarvis-earth-roundtrip-" + Environment.ProcessId + ".glb"); // unique: live Jarvis may hold the fixed name
                 GltfLoader.WriteGlb(earthM, earthGlb);
                 var earthRt = GltfLoader.Load(earthGlb);
                 Check("holo-earth-glb-roundtrip",

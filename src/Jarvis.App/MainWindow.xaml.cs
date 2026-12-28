@@ -224,13 +224,13 @@ public sealed partial class MainWindow : Window
             // v5.4: safety-setting/credential/code/update commands are
             // PC-only, never from the phone (even with approval).
             if (PhoneGuard.BlockedFromPhone(text))
-                return "Eta phone theke hobe na, Sir. PC te nije koro (settings/permission/code/update PC-only).";
+                return LangMirror.Pick(text, "This cannot be done from the phone, Sir. Please do it on the PC (settings/permission/code/update are PC-only).", "Ye phone se nahi hoga, Sir. PC par khud karo (settings/permission/code/update PC-only hai).", "Eta phone theke hobe na, Sir. PC te nije koro (settings/permission/code/update PC-only).");
             // H3: permission/mail/post/trade from phone needs PC Approve.
             if (PhoneGuard.NeedsPcApproval(text) &&
                 !await ConfirmAsync("phone_pc_approval",
                     $"Phone theke request: \"{text}\"\nPC te Approve korle tobei hobe.",
                     "phone request"))
-                return "PC te approval pai nai, Sir. Phone theke eta hobe na.";
+                return LangMirror.Pick(text, "No approval received on the PC, Sir. This cannot be done from the phone.", "PC par approval nahi mila, Sir. Phone se ye nahi hoga.", "PC te approval pai nai, Sir. Phone theke eta hobe na.");
             if (PriceIntent.Parse(text) is { } phonePrice)
                 return await PriceAnswer.AnswerAsync(phonePrice);
             if (await BrainV51.TryHandleAsync(text, AskApprovalAsync) is { } b51p)
@@ -255,7 +255,7 @@ public sealed partial class MainWindow : Window
             if (BrainRouter.LocalIntent(text) is string local) return local;
             var br = await new BrainRouter().AskAsync(text, JarvisCore.RecentHistory());
             return ToolSuggestion.Sanitize(br.Text,
-                "Sir, answer ta thik moto pelam na. Abar bolo.");
+                "Sir, I did not get a proper answer. Please say it again.");
         };
         if (AssistantSettings.Load().PhoneEnabled) PhoneControl.Start();
         CodingWatcher.Notify += msg => DispatcherQueue.TryEnqueue(() =>
@@ -689,10 +689,13 @@ public sealed partial class MainWindow : Window
                     (!WebModels.IsKnownObject(objIntent.Canonical) &&
                      objIntent.Confidence < 0.9))
                 {
-                    string askReply = "Sir, object ta clear bujhlam na — " +
+                    string askReply = LangMirror.Pick(originalQ,
+                        $"Sir, the object is not clear to me — I understood '{objIntent.Canonical}'. If that is right, tell me the exact name and I will show the hologram. Nothing downloaded, I will not guess.",
+                        $"Sir, object saaf samajh nahi aaya — '{objIntent.Canonical}' samjha. Sahi hai to exact naam bolo, hologram dikhata hoon. Kuch download nahi kiya, guess nahi karunga.",
+                        "Sir, object ta clear bujhlam na — " +
                         $"'{objIntent.Canonical}' bujhlam. Thik hole exact " +
                         "name ta bolo, ami hologram dekhai. " +
-                        "Nothing downloaded, guess korbo na.";
+                        "Nothing downloaded, guess korbo na.");
                     JarvisCore.SaveChat("user", originalQ);
                     JarvisCore.SaveChat("jarvis", askReply);
                     SetReply("[Hologram] " + askReply, askReply);
@@ -759,11 +762,11 @@ public sealed partial class MainWindow : Window
         // v4.6.1 price questions: real market answer, never URL/tool JSON
         if (PriceIntent.Parse(q) is { } priceAsk)
         {
-            _state = JarvisState.Thinking; ReplyText.Text = "Price check kori, Sir…";
+            _state = JarvisState.Thinking; ReplyText.Text = LangMirror.Pick(q, "Checking the price, Sir…", "Price check karta hoon, Sir…", "Price check kori, Sir…");
             string priceReply;
             RouterTelemetry.Record("price", "Web", 0);
             try { priceReply = await PriceAnswer.AnswerAsync(priceAsk); }
-            catch { priceReply = "Price check korte parlam na, Sir. Internet check kore abar bolo."; }
+            catch { priceReply = LangMirror.Pick(q, "I could not check the price, Sir. Please check the internet and ask again.", "Price check nahi kar paya, Sir. Internet check karke phir bolo.", "Price check korte parlam na, Sir. Internet check kore abar bolo."); }
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", priceReply);
             SetReply("[Price] " + priceReply.Split('\n')[0], priceReply);
             _state = JarvisState.Speaking; SpeakReply(priceReply.Split('\n')[0]);
@@ -1078,12 +1081,15 @@ public sealed partial class MainWindow : Window
                     catch { }
                 }
                 if (reply.Length == 0)
-                    reply = "Sir, ekhon sothik answer pelam na. Internet check kore abar bolo, " +
-                            "ba 'search online " + q + "' bolo.";
+                    reply = LangMirror.Pick(q,
+                        "Sir, I did not get a correct answer just now. Please check the internet and ask again, or say 'search online " + q + "'.",
+                        "Sir, abhi sahi jawab nahi mila. Internet check karke phir bolo, ya 'search online " + q + "' bolo.",
+                        "Sir, ekhon sothik answer pelam na. Internet check kore abar bolo, " +
+                        "ba 'search online " + q + "' bolo.");
                 brain = "Web";
             }
             reply = ToolSuggestion.Sanitize(reply,
-                "Sir, answer ta thik moto pelam na. Abar bolo.");
+                "Sir, I did not get a proper answer. Please say it again.");
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", reply);
             SetReply($"[{brain}] {reply}", reply);
         }
@@ -1266,9 +1272,10 @@ public sealed partial class MainWindow : Window
                     {
                         // v5.8.2: no match = honest fail, current
                         // hologram stays, never a random model.
-                        reply = result.Message +
-                            $" '{lbl}' ka sahi model nahi mila, Sir. " +
-                            "Random model nahi dikhaunga — exact name bolo.";
+                        reply = result.Message + LangMirror.Pick(q,
+                            $" I did not find a correct model for '{lbl}', Sir. I will not show a random model — please tell me the exact name.",
+                            $" '{lbl}' ka sahi model nahi mila, Sir. Random model nahi dikhaunga — exact name bolo.",
+                            $" '{lbl}' er sothik model pelam na, Sir. Random model dekhai na — exact name bolo.");
                         _state = _holo.Active
                             ? JarvisState.Object : JarvisState.Speaking;
                         JarvisCore.SaveChat("user", q);
@@ -1550,7 +1557,7 @@ public sealed partial class MainWindow : Window
     void SetReply(string tagged, string bubble, bool sensitive = false)
     {
         // v4.6.1 last line of defence: tool JSON never reaches chat/strip
-        bubble = ToolSuggestion.Sanitize(bubble, "Sir, answer ta thik moto pelam na. Abar bolo.");
+        bubble = ToolSuggestion.Sanitize(bubble, "Sir, I did not get a proper answer. Please say it again.");
         tagged = ToolSuggestion.Sanitize(tagged, "[Jarvis] " + bubble);
         // Typo correction is shown, never hidden: 'Understood as: ...'
         if (_understoodNote is string note && !sensitive)
@@ -1574,13 +1581,13 @@ public sealed partial class MainWindow : Window
         {
             "panelBg" => b ? Windows.UI.Color.FromArgb(0x59, 0x06, 0x14, 0x24)
                            : Windows.UI.Color.FromArgb(0x59, 0x1A, 0x0E, 0x06),
-            "panelBorder" => b ? Windows.UI.Color.FromArgb(0xFF, 0x2D, 0xAF, 0xFF)
+            "panelBorder" => b ? Windows.UI.Color.FromArgb(0xB8, 0x2D, 0xAF, 0xFF)
                                : Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x9A, 0x3C),
             "header" => b ? Windows.UI.Color.FromArgb(0xFF, 0x8A, 0xD8, 0xFF)
                           : Windows.UI.Color.FromArgb(0xFF, 0xFF, 0xC9, 0x8A),
             "userBg" => b ? Windows.UI.Color.FromArgb(0x73, 0x08, 0x3A, 0x7A)
                           : Windows.UI.Color.FromArgb(0x73, 0x7A, 0x3A, 0x08),
-            "userBorder" => b ? Windows.UI.Color.FromArgb(0xFF, 0x3C, 0xB4, 0xFF)
+            "userBorder" => b ? Windows.UI.Color.FromArgb(0xCC, 0x3C, 0xB4, 0xFF)
                               : Windows.UI.Color.FromArgb(0xFF, 0xFF, 0x9A, 0x3C),
             "jarvisBg" => b ? Windows.UI.Color.FromArgb(0x59, 0x2A, 0x36, 0x42)
                             : Windows.UI.Color.FromArgb(0x59, 0x42, 0x36, 0x2A),
@@ -1627,12 +1634,14 @@ public sealed partial class MainWindow : Window
             ReplyText.Foreground = ChatBrush("text");
             ChatPanel.BorderBrush = ChatBrush("panelBorder");
             ChatHeader.Foreground = ChatBrush("header");
-            AttachButton.Background = ChatBrush("jarvisBg");
-            AttachButton.BorderBrush = ChatBrush("userBorder");
-            AttachButton.Foreground = ChatBrush("header");
-            ChatButton.Background = ChatBrush("jarvisBg");
-            ChatButton.BorderBrush = ChatBrush("userBorder");
-            ChatButton.Foreground = ChatBrush("header");
+            // v5.8.4 side round buttons: same frosted-glass family
+            // as the Ask pill (translucent gradient, soft single edge)
+            // v5.8.5 Design B: attach/chat orbs drawn in dock scene;
+            // XAML buttons stay transparent hit targets.
+            AttachButton.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0,0,0,0));
+            AttachButton.BorderThickness = new Microsoft.UI.Xaml.Thickness(0);
+            ChatButton.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Windows.UI.Color.FromArgb(0,0,0,0));
+            ChatButton.BorderThickness = new Microsoft.UI.Xaml.Thickness(0);
             foreach (var child in ChatList.Children)
             {
                 if (child is Border wrap && wrap.Child is StackPanel stack &&
@@ -1804,8 +1813,8 @@ public sealed partial class MainWindow : Window
     {
         if (_voice.IsListening) { _voice.StopListening(send: true); return; }
         _micTest = true;
-        VoiceState.Text = "Mic test: bolo kuch, Sir… (3-4 second, fir ruk jao)";
-        StartListeningUi("Mic test — bolo, Sir…");
+        VoiceState.Text = "Mic test: say something, Sir… (3-4 seconds, then stop)";
+        StartListeningUi("Mic test — say something, Sir…");
     }
     async void OnSetupProvider(object sender, RoutedEventArgs e)
     {
@@ -2820,7 +2829,7 @@ public sealed partial class MainWindow : Window
         bool pinTooShort = PhonePinBox.Password.Length is > 0 and < 8;
         if (PhonePinBox.Password.Length >= 8) aSave.SetPhonePin(PhonePinBox.Password);
         if (pinTooShort)
-            PhoneState.Text = "Phone PIN 8+ character hote hobe, Sir. Old PIN unchanged.";
+            PhoneState.Text = "Phone PIN must be 8+ characters, Sir. Old PIN unchanged.";
         aSave.SaveSecret("ha-token", HaTokenBox.Password);
         aSave.SaveSecret("telegram-token", TelegramTokenBox.Password);
         aSave.SaveSecret("gmail-token", GmailTokenBox.Password);

@@ -166,8 +166,8 @@ public static class JarvisPrompt
 {
     public const string System =
         "You are Jarvis, dynamo's personal AI assistant. Call him Sir sometimes, not every line. " +
-        "Answer in simple, short, clear English. Short sentences. Simple words. " +
-        "Dynamo may write broken English, spelling mistakes, or roman Bengali (like 'tumi ki paro', 'seting open karo', 'volum badao') — FIRST interpret the intended meaning, ignore spelling/grammar errors, reply in simple English. " +
+        "LANGUAGE MIRRORING (strict): reply in the SAME language the user used in THIS message. English question = English answer. Default English. Hindi only if user writes Hindi, Bengali only if user writes Bengali. Never switch language on your own, never mix Bengali/Hindi into an English answer. Simple short sentences, simple words. " +
+        "User may write broken English, spelling mistakes, roman Hindi or roman Bengali — FIRST interpret the intended meaning, ignore spelling/grammar errors, reply in that same language. " +
         "NEVER reply that you do not understand because of spelling. Make your best guess of the meaning and answer it; if useful say 'Understood as: ...'. " +
         "Ask one short clarifying question ONLY if truly ambiguous or a destructive action. " +
         "Be helpful and honest. If you do not know, say so. Never claim you did an action you did not do. " +
@@ -181,7 +181,40 @@ public static class JarvisPrompt
         "add_note{text}, list_reminders, list_notes, lock_pc, screenshot, clipboard_read, create_file{name,text} " +
         "like {\"tool\":\"open_app\",\"args\":{\"app\":\"notepad\"}} and no other text. " +
         "Never suggest shell, PowerShell, cmd, admin or install actions; those are blocked. " +
-        "If he writes roman Bengali or Bangla, reply in same style simple short. For code requests give short explanation + one code block, safe code only.";
+        "For code requests give short explanation + one code block, safe code only.";
+}
+
+/// <summary>v5.8.5 language mirroring (dynamo 29 Dec 01:23: English
+/// 'how its look like' got a Roman Bengali reply). Detect the user's
+/// language from THIS message; default English; Hindi/Bengali only
+/// when the user actually used them.</summary>
+public static class LangMirror
+{
+    public enum Lang { En, Hi, Bn }
+    static readonly string[] BnWords = { "tumi","ami","amar","kemon","acho","bolo","koro","korbo","hobe","bujhlam","bujhi","chai","dekhau","dekhao","eta","ota","kothay","keno","bhalo","thik","ache","nao","dao","shono","ekhon","pore","lagbe","parbo","parbe","jano","mane","ki","ke","ta","te","theke","hole","ashbe","gelo","kore","diye","naki","accha","sob","kuchu","kichu" };
+    static readonly string[] HiWords = { "kya","hai","hain","karo","karna","mujhe","mera","meri","tum","aap","kaise","kyun","kyu","batao","dikhao","chahiye","nahi","nahin","aur","yeh","ye","woh","wo","kaisa","kaisi","lagta","lagti","hoga","hogi","abhi","phir","bolna","sunna","dekho","samjha","samajh","accha","theek","thik","matlab","kaun","kahan","kab","kitna","bahut","jaldi","kuch","bhi","toh","bhi" };
+    public static Lang Detect(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return Lang.En;
+        foreach (char c in text)
+        {
+            if (c >= '\u0980' && c <= '\u09FF') return Lang.Bn;
+            if (c >= '\u0900' && c <= '\u097F') return Lang.Hi;
+        }
+        var words = text.ToLowerInvariant()
+            .Split(new[] { ' ', ',', '.', '?', '!', ';', ':', '\'', '"' },
+                   StringSplitOptions.RemoveEmptyEntries);
+        int bn = words.Count(w => BnWords.Contains(w));
+        int hi = words.Count(w => HiWords.Contains(w));
+        // 'karo/bolo/thik/accha' overlap: need 2+ markers to leave English
+        if (bn >= 2 && bn > hi) return Lang.Bn;
+        if (hi >= 2 && hi > bn) return Lang.Hi;
+        if (bn >= 3) return Lang.Bn;
+        if (hi >= 3) return Lang.Hi;
+        return Lang.En;
+    }
+    public static string Pick(string? userText, string en, string hi, string bn) =>
+        Detect(userText) switch { Lang.Hi => hi, Lang.Bn => bn, _ => en };
 }
 
 public sealed class GeminiProvider : IAIProvider

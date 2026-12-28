@@ -1,4 +1,4 @@
-// Jarvis Setup v5.8.3.0 — GUI installer + uninstaller (same source).
+// Jarvis Setup v5.8.5.0 — GUI installer + uninstaller (same source).
 // Clean Dark Pro style, orange accent. User-scope only, NO admin:
 // installs to %LOCALAPPDATA%\JarvisNew, Desktop + Start Menu shortcuts,
 // HKCU uninstall registry entry. Upgrade keeps all user data (database,
@@ -31,14 +31,14 @@ using Microsoft.Win32;
 [assembly: AssemblyTitle("Jarvis Setup")]
 [assembly: AssemblyProduct("Jarvis")]
 [assembly: AssemblyCompany("xdynamo25")]
-[assembly: AssemblyVersion("5.8.3.0")]
-[assembly: AssemblyFileVersion("5.8.3.0")]
+[assembly: AssemblyVersion("5.8.5.0")]
+[assembly: AssemblyFileVersion("5.8.5.0")]
 
 namespace JarvisNewSetup
 {
     static class Program
     {
-        public const string Version = "5.8.3.0";
+        public const string Version = "5.8.5.0";
         public const string Magic = "JARVISNWPAYLOAD1"; // 16 bytes
         public static readonly Color Bg = Color.FromArgb(17, 17, 19);
         public static readonly Color Panel = Color.FromArgb(28, 28, 32);
@@ -923,7 +923,7 @@ namespace JarvisNewSetup
                 BackColor = Program.Panel, ForeColor = Program.TextMain,
                 Font = new Font("Consolas", 9f)
             };
-            // v5.8.3 ROOT CAUSE of black box: this label was Width=360
+            // v5.8.5 ROOT CAUSE of black box: this label was Width=360
             // (x 30..390) overlapping Uninstall button (x 360..480) and
             // earlier in Controls order = in front in WinForms z-order,
             // painting dark rectangle over button's left 30px.

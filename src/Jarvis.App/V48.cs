@@ -648,11 +648,10 @@ public static class TelegramRemote
     {
         "/status" or "status" =>
             $"Jarvis online, Sir. {HologramScene.BatteryText()}. " +
-            "Risky kaj PC te Approve lagbe.",
+            LangMirror.Pick(text, "Risky work needs approval on the PC.", "Risky kaam PC par approve karna hoga.", "Risky kaj PC te Approve lagbe."),
         "/help" or "help" => "Owner commands: /status /help. " +
-            "Approval buttons ashle Approve/Deny tap koro.",
-        _ => "Bujhlam na, Sir. /status ba /help bolo. " +
-             "Full control PC thekei hobe (approval-gated).",
+            LangMirror.Pick(text, "Tap Approve/Deny when the approval buttons appear.", "Approval button aaye to Approve/Deny tap karo.", "Approval buttons ashle Approve/Deny tap koro."),
+        _ => LangMirror.Pick(text, "I did not understand, Sir. Say /status or /help. Full control stays on the PC (approval-gated).", "Samajh nahi aaya, Sir. /status ya /help bolo. Full control PC se hi hoga (approval-gated).", "Bujhlam na, Sir. /status ba /help bolo. Full control PC thekei hobe (approval-gated)."),
     };
 
     public static string StartPolling()

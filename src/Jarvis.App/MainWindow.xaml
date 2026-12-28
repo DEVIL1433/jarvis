@@ -18,16 +18,16 @@
                    MaxLines="2" TextTrimming="CharacterEllipsis"/>
       </Border>
       <Button x:Name="MicButton" Width="76" Height="76" CornerRadius="38" Background="Transparent" BorderThickness="0"
-              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="594,915,0,0" Click="OnMic"/>
+              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="594,922,0,0" Click="OnMic"/>
       <!-- Ask input: NO rectangle in any state. Text/caret sit directly on
            the glass pill (scene draws pill + placeholder). All TextControl
            state brushes transparent, no border/underline/focus visual. -->
-      <TextBox x:Name="AskBox" Width="540" Height="64" FontSize="34" FontFamily="Segoe UI" Padding="0"
+      <TextBox x:Name="AskBox" Width="500" Height="64" FontSize="32" FontFamily="Segoe UI" Padding="0"
                TextAlignment="Center" VerticalContentAlignment="Center"
                Background="Transparent" BorderBrush="Transparent" BorderThickness="0"
                Foreground="#FFFFFF" PlaceholderForeground="Transparent"
                UseSystemFocusVisuals="False" FocusVisualPrimaryThickness="0" FocusVisualSecondaryThickness="0"
-               HorizontalAlignment="Left" VerticalAlignment="Top" Margin="691,921,0,0" KeyDown="OnAskKey" TextChanged="OnAskTextChanged">
+               HorizontalAlignment="Left" VerticalAlignment="Top" Margin="710,928,0,0" KeyDown="OnAskKey" TextChanged="OnAskTextChanged">
         <TextBox.Resources>
           <SolidColorBrush x:Key="TextControlBackground" Color="Transparent"/>
           <SolidColorBrush x:Key="TextControlBackgroundPointerOver" Color="Transparent"/>
@@ -49,7 +49,7 @@
         </TextBox.Resources>
       </TextBox>
       <Button Width="76" Height="76" CornerRadius="38" Background="Transparent" BorderThickness="0"
-              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="1250,915,0,0" Click="OnSend"/>
+              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="1334,922,0,0" Click="OnSend"/>
 
       <!-- v2.5 chat panel Design 1: right tall glass panel, bubbles.
            Covers Memory/System cards when open (mockup). Colours are
@@ -115,17 +115,10 @@
                  FontFamily="Segoe UI Semilight" Foreground="#BFE8FF"
                  HorizontalAlignment="Left" VerticalAlignment="Top" Margin="64,38,0,0"
                  IsHitTestVisible="False"/>
-      <!-- v2.7 attach file/photo/PDF button left of mic -->
-      <Button x:Name="AttachButton" Content="📎" FontFamily="Segoe UI Emoji" FontSize="24"
-              Width="64" Height="64" CornerRadius="32"
-              Background="#66261606" BorderBrush="#99FF9A3C" BorderThickness="1.5"
-              Foreground="#FFC98A" HorizontalAlignment="Left" VerticalAlignment="Top"
-              Margin="505,922,0,0" Click="OnAttach"/>
-      <!-- Chat toggle button near Ask pill -->
-      <Button x:Name="ChatButton" Content="💬" FontFamily="Segoe UI Emoji" FontSize="24" Width="64" Height="64" CornerRadius="32"
-              Background="#66261606" BorderBrush="#99FF9A3C" BorderThickness="1.5"
-              Foreground="#FFC98A" HorizontalAlignment="Left" VerticalAlignment="Top"
-              Margin="1385,922,0,0" Click="OnToggleChat"/>
+      <!-- v5.8.5 Design B: attach orb drawn in dock, transparent hit target -->
+      <Button x:Name="AttachButton" Width="64" Height="64" CornerRadius="32" Background="Transparent" BorderThickness="0" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="516,928,0,0" Click="OnAttach"/>
+      <!-- v5.8.5 Design B: chat orb drawn in dock, transparent hit target -->
+      <Button x:Name="ChatButton" Width="64" Height="64" CornerRadius="32" Background="Transparent" BorderThickness="0" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="1256,928,0,0" Click="OnToggleChat"/>
       <!-- v5.8.2 always-visible window/fullscreen toggle -->
       <Button x:Name="WindowToggleButton" Content="⛶ Window" FontSize="15"
               Padding="14,6" CornerRadius="12" Background="#4D061A30"

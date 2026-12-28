@@ -76,6 +76,9 @@ public sealed class VoiceService
     public event Action<float[]>? UtteranceReady;      // 16kHz mono samples
     public event Action<string>? Error;
     public event Action? PlaybackFinished;
+    public event Action? PlaybackStarted;   // Call Mode barge-in watch
+    public event Action? BargeInDetected;   // Call Mode user spoke over TTS
+    public event Action? CallSegmentEmpty;  // Call Mode: nobody spoke
 
     WaveInEvent? _mic;
     readonly List<float> _samples = new();
@@ -91,6 +94,12 @@ public sealed class VoiceService
 
     public bool IsListening => _mic != null;
     bool _wakeMode; int _speechMs;
+    // Call Mode mode: continuous turns + barge-in watch while
+    // Jarvis speaks (mic open, higher threshold, echo guard).
+    bool _callMode, _bargeWatch;
+    int _bargeSpeechMs;
+    DateTime _playbackStart = DateTime.MinValue;
+    public bool IsCallListening => _mic != null && _callMode && !_bargeWatch;
     public bool IsWakeListening => _mic != null && _wakeMode;
     // v5.4: speaking includes the synth phase, so wake listening
     // never starts (and kills Piper) while a reply is being made.
@@ -132,11 +141,12 @@ public sealed class VoiceService
     }
 
     // ---- Mic capture (push-to-talk / toggle) ----
-    public void StartListening(bool wakeMode = false)
+    public void StartListening(bool wakeMode = false, bool callMode = false)
     {
         if (_mic != null) return;
         StopSpeaking();
-        _wakeMode = wakeMode; _speechMs = 0;
+        _wakeMode = wakeMode; _callMode = callMode; _bargeWatch = false;
+        _speechMs = 0; _bargeSpeechMs = 0;
         lock (_samplesGate) _samples.Clear(); _speechSeen = false; _silenceMs = 0; _totalMs = 0;
         try
         {
@@ -164,6 +174,31 @@ public sealed class VoiceService
         }
     }
 
+    // Call Mode barge-in watch: open the mic WHILE Jarvis speaks.
+    // Samples are only kept from the moment real user speech is
+    // confirmed (CallMode.ShouldBargeIn), then capture continues
+    // as a normal call turn so the user's words are not lost.
+    public void StartBargeWatch()
+    {
+        if (_mic != null || !IsSpeaking) return;
+        _wakeMode = false; _callMode = true; _bargeWatch = true;
+        _speechMs = 0; _bargeSpeechMs = 0; _silenceMs = 0; _totalMs = 0;
+        _speechSeen = false;
+        lock (_samplesGate) _samples.Clear();
+        try
+        {
+            if (WaveInEvent.DeviceCount == 0) { _bargeWatch = false; return; }
+            _mic = new WaveInEvent
+            {
+                WaveFormat = new WaveFormat(16000, 16, 1),
+                BufferMilliseconds = 100
+            };
+            _mic.DataAvailable += OnMicData;
+            _mic.StartRecording();
+        }
+        catch { _mic = null; _bargeWatch = false; }
+    }
+
     void OnMicData(object? sender, WaveInEventArgs e)
     {
         int n = e.BytesRecorded / 2;
@@ -180,7 +215,41 @@ public sealed class VoiceService
         float rms = n > 0 ? (float)Math.Sqrt(sum / n) : 0;
         Level?.Invoke(Math.Min(1f, rms * 6f));
         _totalMs += 100;
-        float thresh = _wakeMode ? 0.028f : 0.02f; // wake: stricter VAD, less false wake
+        if (_bargeWatch)
+        {
+            // Jarvis is speaking: only sustained loud voice counts.
+            if (rms > CallMode.BargeThreshold) _bargeSpeechMs += 100;
+            else _bargeSpeechMs = 0;
+            int sinceStart = (int)(DateTime.Now - _playbackStart)
+                .TotalMilliseconds;
+            if (CallMode.ShouldBargeIn(rms, _bargeSpeechMs, sinceStart))
+            {
+                _bargeWatch = false; // now a normal call turn
+                _speechSeen = true; _speechMs = _bargeSpeechMs;
+                _silenceMs = 0; _totalMs = _bargeSpeechMs;
+                StopSpeaking();       // user wins, reply stops
+                BargeInDetected?.Invoke();
+            }
+            else if (!IsSpeaking)
+            {
+                // Reply ended on its own; UI re-arms call listening
+                // via PlaybackFinished. Drop the watch mic quietly.
+                StopListening(send: false, silentRestart: true);
+            }
+            else
+            {
+                // Echo / silence: keep only a 300 ms tail so the
+                // start of a barge-in sentence is not clipped,
+                // without keeping the whole TTS reply as samples.
+                lock (_samplesGate)
+                {
+                    if (_samples.Count > 4800)
+                        _samples.RemoveRange(0, _samples.Count - 4800);
+                }
+            }
+            return;
+        }
+        float thresh = _wakeMode ? 0.028f : CallMode.SpeechThreshold;
         if (rms > thresh) { _speechSeen = true; _silenceMs = 0; _speechMs += 100; }
         else if (_speechSeen) _silenceMs += 100;
         if (_wakeMode)
@@ -195,6 +264,24 @@ public sealed class VoiceService
             else if (_speechSeen && _speechMs < 300 && _silenceMs >= 900)
                 StopListening(send: false, silentRestart: true); // click/noise, ignore
         }
+        else if (_callMode)
+        {
+            // Call Mode VAD: short silence ends the turn; long
+            // silence with no speech prompts instead of erroring;
+            // a click/cough is ignored and listening continues.
+            switch (CallMode.Decide(_speechMs, _silenceMs, _totalMs))
+            {
+                case CallMode.VadAction.EndTurn:
+                    StopListening(send: true); break;
+                case CallMode.VadAction.NoSpeech:
+                    StopListening(send: false, silentRestart: true); break;
+                case CallMode.VadAction.IgnoreNoise:
+                    _speechSeen = false; _speechMs = 0;
+                    _silenceMs = 0; _totalMs = 0;
+                    lock (_samplesGate) _samples.Clear();
+                    break;
+            }
+        }
         // Silence stop after speech, hard caps otherwise.
         else if ((_speechSeen && _silenceMs >= 1200) || _totalMs >= 15000 || (!_speechSeen && _totalMs >= 8000))
             StopListening(send: true);
@@ -205,12 +292,14 @@ public sealed class VoiceService
     {
         var mic = _mic; _mic = null;
         bool wasWake = _wakeMode; _wakeMode = false;
+        bool wasCall = _callMode; _callMode = false; _bargeWatch = false;
         if (mic == null) return;
         try { mic.StopRecording(); } catch { }
         mic.Dispose();
         float[] snapshot;
         lock (_samplesGate) { snapshot = _samples.ToArray(); _samples.Clear(); }
         if (send && snapshot.Length > 4000) UtteranceReady?.Invoke(snapshot);
+        else if (silentRestart && wasCall) CallSegmentEmpty?.Invoke();
         else if (silentRestart && wasWake) WakeSegmentEmpty?.Invoke();
         else if (send) Error?.Invoke("I heard nothing, Sir — mic se awaz nahi aayi. " +
                 "Closer to the mic bolo, ya Settings > Test microphone se check karo.");
@@ -430,7 +519,9 @@ public sealed class VoiceService
             _reader = reader;
             _out = outDev;
             _ampStart = DateTime.Now;
+            _playbackStart = DateTime.Now; // Call Mode barge echo guard
             outDev.Play();
+            PlaybackStarted?.Invoke();
         }
         finally
         {

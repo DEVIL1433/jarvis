@@ -16,8 +16,8 @@ namespace Jarvis.App;
 
 public static class AppInfo
 {
-    public const string Version = "5.8.3.0";
-    public const string VersionShort = "5.8.3";
+    public const string Version = "5.9.0.0";
+    public const string VersionShort = "5.9.0";
     public static string AboutText() =>
         $"Jarvis v{Version}, Sir. Native Windows hologram assistant: " +
         "AI brain (Gemini/OpenAI/Claude/Groq/OpenRouter/DeepSeek/Mistral/custom) " +
@@ -28,7 +28,9 @@ public static class AppInfo
         "Say 'health check', 'backup jarvis', 'setup', or 'settings'. " +
         "F11 or Alt+Enter toggles full screen / window mode. " +
         "Say 'chat' or press Ctrl+H for the chat panel. Ctrl+Space show/hide from any app; " +
-        "say 'Jarvis' wake word; drop a file/photo/PDF to read it; ask 'what is on my screen'; " +
+        "say 'Jarvis' wake word; tap the call button or say 'call mode' for a continuous voice call " +
+        "(barge-in, short spoken replies, corrections saved to memory/rules); " +
+        "drop a file/photo/PDF to read it; ask 'what is on my screen'; " +
         "61 hologram objects, drag to rotate.";
 }
 
@@ -56,6 +58,10 @@ public sealed class ProdSettings
     public string Gender { get; set; } = "";
     public string Honorific { get; set; } = "Sir";
     public bool ProfileAsked { get; set; } = false;
+    // v5.9.0 incoming call (Jarvis khud call kare): laptop scope.
+    public bool IncomingCallEnabled { get; set; } = true;
+    public bool IncomingImportantOnly { get; set; } = true;
+    public string QuietHours { get; set; } = "23-7";
     public string Address =>
         Honorific == "Madam" ? "Madam" :
         Honorific == "Name" && CallName.Length > 0 ? CallName :
@@ -475,7 +481,8 @@ public static class BackupService
                   "answer-cache.json", "skills-store-state.json",
                   "dictation-dictionary.json", "dictation-history.json",
                   "rag-index.json", "voice-id-profile.json",
-                  "router-telemetry.json", "safemode.flag" })
+                  "router-telemetry.json", "safemode.flag",
+                  "call-adaptation.json" }) // Call Mode rules/mistakes
                 AddFile(Path.Combine(data, name), name);
             AddFolder(Path.Combine(data, "skills"), "skills");
             AddFolder(Path.Combine(data, "plugins"), "plugins");

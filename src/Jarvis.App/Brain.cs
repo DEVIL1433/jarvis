@@ -1070,6 +1070,14 @@ public sealed class BrainRouter
         if (learnHint.Length > 0) providerQuestion = learnHint + "\n" + providerQuestion;
         string v5Hint = BrainV5.ContextHint(_s.Dir);
         if (v5Hint.Length > 0) providerQuestion = v5Hint + "\n" + providerQuestion;
+        // Call Mode adaptation: corrections/preferences/rules and
+        // repeated mistakes learned on calls apply to every next
+        // answer (memory+rules, honestly not live retraining).
+        string callHint = new CallAdaptStore(_s.Dir).ContextHint();
+        if (callHint.Length > 0) providerQuestion = callHint + "\n" + providerQuestion;
+        if (CallMode.Active)
+            providerQuestion = CallMode.BrainInstruction(question) +
+                "\n" + providerQuestion;
         // v5.1 smart router decision recorded for learning/stats.
         try { BrainV51.RouterDecision(question, _s.Dir, _s.HasKey); } catch { }
         providerQuestion = Reasoning.WrapQuestion(providerQuestion, v42, plan);

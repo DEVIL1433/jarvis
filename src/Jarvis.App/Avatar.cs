@@ -22,6 +22,11 @@ public sealed class AvatarAnimator
     public float Sway;                    // radians whole-body sway
     double _t;
     float _mouth, _gesture, _yaw, _pitch;
+    // v5.9.0 Call Mode avatar: saamne hil-dul ke baat kare.
+    public bool CallModeOn;
+    double _bargeT = -10; // time of last barge-in (interrupt reaction)
+    public void NotifyBargeIn() => _bargeT = _t;
+    public bool BargeReacting => _t - _bargeT < 0.9;
 
     public static float BlinkAt(double t)
     {
@@ -49,17 +54,17 @@ public sealed class AvatarAnimator
         {
             case JarvisState.Listening:
                 // lean in, head tilted, eyes on the speaker; slight
-                // nod with the user's voice level
+                // nod with the user's voice level (call: lean more)
                 yawT = 0.10f * (float)Math.Sin(_t * 0.5);
-                pitchT = 0.07f + micLevel * 0.05f;
-                gestureT = 0.12f;
+                pitchT = (CallModeOn ? 0.12f : 0.07f) + micLevel * 0.06f;
+                gestureT = CallModeOn ? 0.20f : 0.12f;
                 Bob = -3f - micLevel * 4f;
                 break;
             case JarvisState.Thinking:
                 // look up-side, slow head sway, hand rises a little
                 yawT = 0.34f + 0.06f * (float)Math.Sin(_t * 0.8);
                 pitchT = -0.13f;
-                gestureT = 0.38f;
+                gestureT = CallModeOn ? 0.48f : 0.38f;
                 Bob = (float)Math.Sin(_t * 1.1) * 2f;
                 break;
             case JarvisState.Speaking:
@@ -68,8 +73,8 @@ public sealed class AvatarAnimator
                 yawT = 0.14f * (float)Math.Sin(_t * 0.9);
                 pitchT = 0.03f + mouthT * 0.05f *
                          (float)Math.Sin(_t * 7.0);
-                gestureT = 0.35f + 0.45f * mouthT;
-                Bob = (float)Math.Sin(_t * 2.3) * 3f;
+                gestureT = (CallModeOn ? 0.45f : 0.35f) + 0.45f * mouthT;
+                Bob = (float)Math.Sin(_t * 2.3) * (CallModeOn ? 4f : 3f);
                 break;
             default: // Idle / Object: calm idle, look around slowly
                 yawT = 0.16f * (float)Math.Sin(_t * 0.32);
@@ -77,6 +82,17 @@ public sealed class AvatarAnimator
                 gestureT = 0.05f + 0.04f * (float)Math.Sin(_t * 0.6);
                 Bob = Breath * 2.5f;
                 break;
+        }
+        // Barge-in reaction: interrupted -> mouth shuts fast, head
+        // lifts toward the user, hand up ("haan, bolo"), small step
+        // back bob. Fades over ~0.9 s into listening lean.
+        if (BargeReacting)
+        {
+            float w = 1f - (float)((_t - _bargeT) / 0.9);
+            mouthT = 0f;
+            yawT *= 1f - w; pitchT = pitchT * (1f - w) + (-0.06f) * w;
+            gestureT = Math.Max(gestureT, 0.75f * w);
+            Bob += 5f * w;
         }
         float k = Math.Clamp((float)dt * 6f, 0f, 1f);
         _yaw += (yawT - _yaw) * k;
@@ -159,6 +175,33 @@ public sealed class AvatarAnimator
             v.Z += mouth * 0.012f * band * front * centre;
         }
         return v;
+    }
+
+    // v5.9.0 selftest: animation states move the right way.
+    public static List<string> SelfTest()
+    {
+        var f = new List<string>();
+        void C(string n, bool ok) { if (!ok) f.Add(n); }
+        var a = new AvatarAnimator { CallModeOn = true };
+        for (int i = 0; i < 60; i++) a.Update(1.0 / 30, JarvisState.Speaking, 0.6f, 0f);
+        C("avatar-call-lipsync", a.Mouth > 0.3f && a.Gesture > 0.4f);
+        float speakMouth = a.Mouth;
+        a.NotifyBargeIn();
+        for (int i = 0; i < 10; i++) a.Update(1.0 / 30, JarvisState.Listening, 0f, 0.4f);
+        C("avatar-call-barge", a.Mouth < speakMouth * 0.5f && a.Gesture > 0.3f);
+        var b = new AvatarAnimator { CallModeOn = true };
+        for (int i = 0; i < 90; i++) b.Update(1.0 / 30, JarvisState.Listening, 0f, 0.5f);
+        C("avatar-call-listen-lean", b.HeadPitch > 0.08f && b.Mouth < 0.05f);
+        var c = new AvatarAnimator { CallModeOn = true };
+        for (int i = 0; i < 90; i++) c.Update(1.0 / 30, JarvisState.Thinking, 0f, 0f);
+        C("avatar-call-thinking", Math.Abs(c.HeadYaw) > 0.2f && c.HeadPitch < -0.05f);
+        var d = new AvatarAnimator();
+        float breath1 = 0, breath2 = 0;
+        for (int i = 0; i < 30; i++) { d.Update(1.0 / 30, JarvisState.Idle, 0f, 0f); breath1 = d.Breath; }
+        for (int i = 0; i < 60; i++) { d.Update(1.0 / 30, JarvisState.Idle, 0f, 0f); breath2 = d.Breath; }
+        C("avatar-idle-breath-blink", Math.Abs(breath1 - breath2) > 0.3f &&
+            BlinkAt(0.12) > 0.8f && BlinkAt(2.0) == 0f);
+        return f;
     }
 
     // Command parse: avatar mode / core mode / avatar man|woman.

@@ -119,6 +119,61 @@
       <Button x:Name="AttachButton" Width="64" Height="64" CornerRadius="32" Background="Transparent" BorderThickness="0" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="516,928,0,0" Click="OnAttach"/>
       <!-- v5.8.5 Design B: chat orb drawn in dock, transparent hit target -->
       <Button x:Name="ChatButton" Width="64" Height="64" CornerRadius="32" Background="Transparent" BorderThickness="0" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="1256,928,0,0" Click="OnToggleChat"/>
+      <!-- v5.9.0 Call Mode: small pill under brain status (Design B dock
+           untouched); panel visible only during a call / incoming call. -->
+      <Button x:Name="CallButton" Content="📞 Call" FontSize="15"
+              Padding="14,6" CornerRadius="12" Background="#4D061A30"
+              BorderBrush="#992DAFFF" BorderThickness="1.2" Foreground="#DFF4FF"
+              HorizontalAlignment="Left" VerticalAlignment="Top"
+              Margin="36,104,0,0" Click="OnCallButton"/>
+      <Border x:Name="CallPanel" Visibility="Collapsed" CornerRadius="14"
+              Background="#CC061A30" BorderBrush="#992DAFFF" BorderThickness="1.2"
+              Padding="14,10" Width="430"
+              HorizontalAlignment="Left" VerticalAlignment="Top" Margin="36,146,0,0">
+        <StackPanel Spacing="6">
+          <TextBlock x:Name="CallStateLabel" Text="📞 Call — Listening…"
+                     FontSize="19" FontFamily="Segoe UI Semibold" Foreground="#DFF4FF"/>
+          <TextBlock x:Name="CallNoteLabel" FontSize="13" TextWrapping="Wrap"
+                     FontFamily="Segoe UI Semilight" Foreground="#A8D4F2"
+                     Text="Bolo, mai sun raha hu. Avatar saamne baat karega. Beech me bolne se mai ruk jaunga (barge-in; headphone best). 'Bye' ya End dabao. Note: local model live retrain nahi hota — memory + rules se seekhta hai; API key se brain aur smart hoga."/>
+          <StackPanel Orientation="Horizontal" Spacing="8">
+            <Button x:Name="CallMuteButton" Content="🔇 Mute" FontSize="15"
+                    Padding="14,6" CornerRadius="12" Background="#664D061A"
+                    BorderBrush="#992DAFFF" BorderThickness="1.2" Foreground="#FFFFFF"
+                    Click="OnCallMute"/>
+            <Button x:Name="EndCallButton" Content="⏹ End call" FontSize="15"
+                    Padding="14,6" CornerRadius="12" Background="#66B3261E"
+                    BorderBrush="#CCFF7A6B" BorderThickness="1.2" Foreground="#FFFFFF"
+                    Click="OnEndCall"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+      <!-- v5.9.0 incoming call: Jarvis khud call kare (reminder/briefing/
+           important alert only, settings + quiet hours controlled). -->
+      <Border x:Name="IncomingCallPanel" Visibility="Collapsed" CornerRadius="20"
+              Background="#E6061A30" BorderBrush="#CC2DAFFF" BorderThickness="1.5"
+              Padding="28,22" Width="520"
+              HorizontalAlignment="Center" VerticalAlignment="Top" Margin="0,180,0,0">
+        <StackPanel Spacing="10">
+          <TextBlock Text="📞 JARVIS CALLING…" FontSize="24" HorizontalAlignment="Center"
+                     FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+          <TextBlock x:Name="IncomingCallReason" FontSize="18" TextWrapping="Wrap"
+                     HorizontalAlignment="Center" TextAlignment="Center"
+                     FontFamily="Segoe UI Semilight" Foreground="#F2FAFF"/>
+          <StackPanel Orientation="Horizontal" Spacing="16" HorizontalAlignment="Center">
+            <Button x:Name="IncomingAcceptButton" Content="✅ Accept" FontSize="19"
+                    Padding="26,10" CornerRadius="16" Background="#6622A355"
+                    BorderBrush="#CC4CE08A" BorderThickness="1.4" Foreground="#FFFFFF"
+                    Click="OnIncomingAccept"/>
+            <Button x:Name="IncomingDeclineButton" Content="❌ Decline" FontSize="19"
+                    Padding="26,10" CornerRadius="16" Background="#66B3261E"
+                    BorderBrush="#CCFF7A6B" BorderThickness="1.4" Foreground="#FFFFFF"
+                    Click="OnIncomingDecline"/>
+          </StackPanel>
+          <TextBlock Text="Decline = message chat me, reminder baad me." FontSize="13"
+                     HorizontalAlignment="Center" Foreground="#A8D4F2"/>
+        </StackPanel>
+      </Border>
       <!-- v5.8.2 always-visible window/fullscreen toggle -->
       <Button x:Name="WindowToggleButton" Content="⛶ Window" FontSize="15"
               Padding="14,6" CornerRadius="12" Background="#4D061A30"
@@ -195,6 +250,18 @@
             <ToggleSwitch x:Name="MuteToggle" Header="Mute voice"/>
             <Button Content="Test microphone (bolo, Jarvis sun ke dikhayega)" Click="OnMicTest"/>
             <ToggleSwitch x:Name="WakeToggle" Header="Wake word 'Jarvis' — say Jarvis + command (pauses under 30% battery)"/>
+            <TextBlock Text="📞 CALL MODE" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"
+                       Text="Continuous voice call with animated avatar in front: tap 📞 Call (or say 'call mode' / 'baat karo'), speak Hindi/English/Roman/Bengali mix, Jarvis answers short by voice and listens again. Speak while Jarvis talks to barge in (headphones best). Mute/End buttons in call panel; say 'bye' to end. Corrections, preferences and names saved to memory + rules + mistake notebook. Honest note: local model does not retrain live — memory/rules se seekhta hai; API key se brain aur smart hoga."/>
+            <TextBlock x:Name="CallNotebookState" FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"/>
+            <Button Content="Start call mode" Click="OnCallButton"/>
+            <TextBlock Text="📲 INCOMING CALL (Jarvis khud call kare)" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
+            <TextBlock FontSize="15" Foreground="#A8D4F2" TextWrapping="Wrap"
+                       Text="Reminder / morning briefing / important alert par Jarvis incoming-call screen + ringtone dikhayega. Accept = Call Mode shuru. Decline = message chat me, reminder baad me. No spam: sirf important, quiet hours me call nahi."/>
+            <ToggleSwitch x:Name="IncomingCallToggle" Header="Incoming call ON (reminder/briefing/important alert)"/>
+            <ToggleSwitch x:Name="IncomingImportantOnlyToggle" Header="Sirf important (normal reminder par call nahi)"/>
+            <TextBox x:Name="QuietHoursBox" Header="Quiet hours (HH-HH, e.g. 23-7; blank = none)"/>
+            <Button Content="Test incoming call" Click="OnTestIncomingCall"/>
             <TextBlock Text="🪟 WINDOWS TOOLS" FontSize="20" FontFamily="Segoe UI Semibold" Foreground="#8AD8FF"/>
             <ToggleSwitch x:Name="ToolsToggle" Header="Windows tools enabled"/>
             <ToggleSwitch x:Name="ApprovalToggle" Header="Approval always for sensitive (level 2) actions — locked on" IsOn="True" IsEnabled="False"/>

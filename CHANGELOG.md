@@ -3,6 +3,18 @@
 All notable changes to Jarvis are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [5.9.0] - 2026-12-29
+
+### Added
+- Call Mode continuous conversation (VAD, barge-in, short replies, language mirror, corrections to memory/rules, mute/end, bye ends) with animated hologram avatar (lip-sync, blink, nod/lean/thinking/gesture, barge reaction). Incoming update call on laptop: reminder/briefing/important/project/mail/today, ringtone, Accept speaks update summary (honest if mail not connected), Decline message + snooze, quiet hours + important-only settings. Design B dock unchanged.
+
+
+### Added
+- **Call Mode** — continuous voice conversation: tap the 📞 button (or say `call mode` / `baat karo`), speak in Hindi/English/Roman mix, a short silence ends your turn (VAD), Jarvis answers short by voice and listens again. Speaking while Jarvis talks barges in and stops the reply (headphones work best). End with the End call button, `Esc`, or `call band karo`. Visible Listening/Thinking/Speaking state.
+- Call adaptation: corrections (`nahi, mera matlab ...`), preferences, names and repeated mistakes are saved to memory + rules (`call-adaptation.json`, included in backups) + the mistake notebook, and applied to the next answers. Say `call notebook` to see what was learned. Honest note: the local model does not retrain live — it improves through memory/rules; adding an API key in Settings makes the brain smarter.
+
 ## [5.8.2] - 2026-12-28
 
 ### Fixed

@@ -5,12 +5,12 @@
     <TargetPlatformMinVersion>10.0.17763.0</TargetPlatformMinVersion>
     <RootNamespace>Jarvis.App</RootNamespace>
     <AssemblyName>JarvisNew</AssemblyName>
-    <Version>5.8.5</Version>
+    <Version>5.9.0</Version>
     <Company>xdynamo25</Company>
     <Authors>xdynamo25</Authors>
     <Product>Jarvis</Product>
-    <AssemblyVersion>5.8.5.0</AssemblyVersion>
-    <FileVersion>5.8.5.0</FileVersion>
+    <AssemblyVersion>5.9.0.0</AssemblyVersion>
+    <FileVersion>5.9.0.0</FileVersion>
     <Platforms>x64</Platforms>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <UseWinUI>true</UseWinUI>

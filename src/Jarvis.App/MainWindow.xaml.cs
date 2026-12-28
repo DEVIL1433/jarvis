@@ -64,6 +64,15 @@ public sealed partial class MainWindow : Window
     // v4.2 dictation anywhere state
     bool _dictating;
     bool _micTest; // v5.8.2 Settings mic test: transcribe only, no command
+    // Call Mode (next version) state (continuous conversation)
+    bool _callActive;
+    bool _callMuted;
+    bool _avatarWasOnBeforeCall;
+    string _incomingKind = "", _incomingReason = "";
+    System.Threading.CancellationTokenSource? _ringCts;
+    int _callSilences;
+    string _lastCallHeard = "";
+    readonly CallAdaptStore _callStore = new();
     // v4.5 provider picker: per-provider model text kept while switching;
     // key box is cleared on switch so a key never lands on wrong provider.
     readonly Dictionary<string, string> _uiModels = new();
@@ -160,6 +169,7 @@ public sealed partial class MainWindow : Window
         _approvals.DenyAll(); // H2: every queued approval denied
         ApprovalPanel.Visibility = Visibility.Collapsed;
         try { _voice.StopSpeaking(); _voice.CancelListening(); } catch { }
+        if (_callActive) EndCall(speak: false);
         _state = JarvisState.Idle;
         SetReply("[System] Emergency stop, Sir. Sob kaj cancel.",
                  "Emergency stop, Sir. Sob system-control kaj cancel.");
@@ -199,6 +209,7 @@ public sealed partial class MainWindow : Window
         {
             if (_state == JarvisState.Listening) _state = JarvisState.Idle;
             ReplyText.Text = "[Voice] " + msg;
+            if (_callActive) { EndCall(speak: false); return; }
             // v5.4 wake mic loop fix: a failing mic (no device / no
             // permission) must not re-arm in a tight loop. Back off
             // 5s, 15s, 30s... and only then retry wake.
@@ -213,7 +224,47 @@ public sealed partial class MainWindow : Window
         _voice.PlaybackFinished += () => DispatcherQueue.TryEnqueue(() =>
         {
             if (_state == JarvisState.Speaking) _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
-            MaybeRestartWake();
+            if (_callActive) CallRelisten(); // next call turn
+            else MaybeRestartWake();
+        });
+        // Call Mode: barge-in watch while speaking, silence prompt
+        _voice.PlaybackStarted += () => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (_callActive)
+            {
+                SetCallState(CallState.Speaking);
+                _voice.StartBargeWatch();
+            }
+        });
+        _voice.BargeInDetected += () => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_callActive) return;
+            _callSilences = 0;
+            _avatar.NotifyBargeIn(); // avatar reacts: mouth shut, haan bolo
+            SetCallState(CallState.Listening);
+            ReplyText.Text = "[Call] Sun raha hu, Sir — bolo.";
+        });
+        _voice.CallSegmentEmpty += () => DispatcherQueue.TryEnqueue(() =>
+        {
+            if (!_callActive) return;
+            // Barge-watch mic teardown right after a reply ends is
+            // a turn transition, not user silence.
+            if (CallMode.State == CallState.Speaking)
+            { CallRelisten(); return; }
+            _callSilences++;
+            if (_callSilences >= 3)
+            {
+                EndCall(speak: false);
+                SetReply("[Call] Awaz nahi aayi, Sir. Call band kar diya. " +
+                         "Phir baat karni ho to 📞 dabao.",
+                         "Awaz nahi aayi, Sir. Call band kar diya.");
+            }
+            else
+            {
+                ReplyText.Text = "[Call] Sun raha hu, Sir — kuch bolo, " +
+                    "ya 'call band karo' bolo.";
+                CallRelisten();
+            }
         });
         _effectiveQuality = _prod.SafeMode ? "Low" : _holoSettings.Quality;
         _holo.Mode = _holoSettings.Mode == "realistic" ? HoloMode.Realistic : HoloMode.Hologram;
@@ -475,6 +526,11 @@ public sealed partial class MainWindow : Window
             foreach (var (id, title) in new ToolStore().DueReminders())
             {
                 new ToolStore().MarkNotified(id);
+                bool important = title.Contains("important", StringComparison.OrdinalIgnoreCase) ||
+                    title.Contains("urgent", StringComparison.OrdinalIgnoreCase) ||
+                    title.Contains("class", StringComparison.OrdinalIgnoreCase);
+                if (ShowIncomingCall("reminder", "Reminder: " + title, important))
+                    continue; // Accept = call, Decline = message + snooze
                 ReplyText.Text = "[Reminder] " + title + ", Sir.";
                 _state = JarvisState.Thinking;
                 SpeakReply("Reminder, Sir: " + title);
@@ -508,8 +564,10 @@ public sealed partial class MainWindow : Window
         _morph += Math.Clamp(_morphTarget - _morph, -dt * 0.7f, dt * 0.7f);
         _holo.AutoRotate = _holoSettings.AutoRotate;
         _holo.Update(dt);
-        if (_holoSettings.AvatarMode && _avatarHolo.Active)
+        if ((_holoSettings.AvatarMode || _callActive ||
+             IncomingCallPanel.Visibility == Visibility.Visible) && _avatarHolo.Active)
         {
+            _avatar.CallModeOn = _callActive;
             _avatar.Update(dt, _state, _voice.CurrentAmplitude, _micLevel);
             _avatar.ApplyTo(_avatarHolo);
         }
@@ -556,7 +614,7 @@ public sealed partial class MainWindow : Window
             if (++_draws <= 3) JarvisCore.Log($"draw {_draws} size={sender.Size.Width}x{sender.Size.Height} assets={_assets != null}");
             var size = sender.Size;
             _scene.Draw(args.DrawingSession, (float)size.Width, (float)size.Height,
-                args.Timing.TotalTime.TotalSeconds, _state, _morph, _core, drawCards: true, reply: "", assets: _assets, pillText: _askTextCache.Length == 0 ? "Ask Jarvis anything" : "", holo: _holo.Active ? _holo : (_holoSettings.AvatarMode && _avatarHolo.Active ? _avatarHolo : _holo), holoQuality: _effectiveQuality, particleLimit: QualityPolicy.ParticleBudget(_effectiveQuality), hideRightCards: _chatOpen);
+                args.Timing.TotalTime.TotalSeconds, _state, _morph, _core, drawCards: true, reply: "", assets: _assets, pillText: _askTextCache.Length == 0 ? "Ask Jarvis anything" : "", holo: _holo.Active && !_callActive ? _holo : ((_holoSettings.AvatarMode || _callActive) && _avatarHolo.Active ? _avatarHolo : _holo), holoQuality: _effectiveQuality, particleLimit: QualityPolicy.ParticleBudget(_effectiveQuality), hideRightCards: _chatOpen);
             if (_draws <= 3) JarvisCore.Log("draw ok " + _draws);
         }
         catch (Exception ex) { if (_draws <= 3) JarvisCore.Log("draw FAIL: " + ex); }
@@ -589,13 +647,48 @@ public sealed partial class MainWindow : Window
             q.ToLowerInvariant() != originalQ.Trim().ToLowerInvariant()
             ? q : null;
         string low = q.ToLowerInvariant();
+        // Call Mode commands first (exact phrases only). Works
+        // typed, wake-word, push-to-talk and inside a call.
+        if (CallMode.IsStartCommand(originalQ) || CallMode.IsStartCommand(q))
+        {
+            if (!ChatPanelPolicy.IsSensitiveText(originalQ))
+                AppendChat("user", originalQ);
+            StartCall();
+            return;
+        }
+        if (_callActive && (CallMode.IsEndCommand(originalQ) ||
+                            CallMode.IsEndCommand(q)))
+        {
+            AppendChat("user", originalQ);
+            EndCall(speak: true);
+            return;
+        }
+        if (low.Trim().TrimEnd('.', '!', '?') is "test incoming call" or
+            "jarvis mujhe call karo" or "mujhe call karo")
+        {
+            OnTestIncomingCall(this, new RoutedEventArgs());
+            return;
+        }
+        if (low.Trim().TrimEnd('.', '!', '?') is "call notebook" or
+            "call rules" or "kya seekha" or "what did you learn")
+        {
+            string nb = _callStore.NotebookText();
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", nb);
+            SetReply("[Call] " + nb.Split('\n')[0], nb);
+            _state = JarvisState.Speaking;
+            SpeakReply(CallMode.ShortSpoken(nb));
+            return;
+        }
         // v2.5: clear/export chat handled before append+save, so a clear
         // really clears (no command rows saved back into history).
         string lowTrim = low.Trim().TrimEnd('.', '!', '?').Trim();
         if (lowTrim is "clear chat" or "clear chats" or "delete chats" or "delete chat history")
-        { OnClearChat(this, new RoutedEventArgs()); return; }
+        { OnClearChat(this, new RoutedEventArgs());
+          if (_callActive) CallRelisten(); return; }
         if (lowTrim is "export chat" or "export chats")
-        { OnExportChat(this, new RoutedEventArgs()); return; }
+        { OnExportChat(this, new RoutedEventArgs());
+          if (_callActive) CallRelisten(); return; }
         // v5.1.2 chat/history local priority before brain/tool/web
         if (ChatPanelPolicy.IsToggleCommand(q) ||
             ChatPanelPolicy.ParseCommand(q) is not null)
@@ -689,13 +782,10 @@ public sealed partial class MainWindow : Window
                     (!WebModels.IsKnownObject(objIntent.Canonical) &&
                      objIntent.Confidence < 0.9))
                 {
-                    string askReply = LangMirror.Pick(originalQ,
-                        $"Sir, the object is not clear to me — I understood '{objIntent.Canonical}'. If that is right, tell me the exact name and I will show the hologram. Nothing downloaded, I will not guess.",
-                        $"Sir, object saaf samajh nahi aaya — '{objIntent.Canonical}' samjha. Sahi hai to exact naam bolo, hologram dikhata hoon. Kuch download nahi kiya, guess nahi karunga.",
-                        "Sir, object ta clear bujhlam na — " +
+                    string askReply = "Sir, object ta clear bujhlam na — " +
                         $"'{objIntent.Canonical}' bujhlam. Thik hole exact " +
                         "name ta bolo, ami hologram dekhai. " +
-                        "Nothing downloaded, guess korbo na.");
+                        "Nothing downloaded, guess korbo na.";
                     JarvisCore.SaveChat("user", originalQ);
                     JarvisCore.SaveChat("jarvis", askReply);
                     SetReply("[Hologram] " + askReply, askReply);
@@ -762,11 +852,11 @@ public sealed partial class MainWindow : Window
         // v4.6.1 price questions: real market answer, never URL/tool JSON
         if (PriceIntent.Parse(q) is { } priceAsk)
         {
-            _state = JarvisState.Thinking; ReplyText.Text = LangMirror.Pick(q, "Checking the price, Sir…", "Price check karta hoon, Sir…", "Price check kori, Sir…");
+            _state = JarvisState.Thinking; ReplyText.Text = "Price check kori, Sir…";
             string priceReply;
             RouterTelemetry.Record("price", "Web", 0);
             try { priceReply = await PriceAnswer.AnswerAsync(priceAsk); }
-            catch { priceReply = LangMirror.Pick(q, "I could not check the price, Sir. Please check the internet and ask again.", "Price check nahi kar paya, Sir. Internet check karke phir bolo.", "Price check korte parlam na, Sir. Internet check kore abar bolo."); }
+            catch { priceReply = "Price check korte parlam na, Sir. Internet check kore abar bolo."; }
             JarvisCore.SaveChat("user", q); JarvisCore.SaveChat("jarvis", priceReply);
             SetReply("[Price] " + priceReply.Split('\n')[0], priceReply);
             _state = JarvisState.Speaking; SpeakReply(priceReply.Split('\n')[0]);
@@ -916,6 +1006,10 @@ public sealed partial class MainWindow : Window
                 SpeakReply(cyberReply);
             }
             SetReply("[Cyber] " + cyberReply, cyberReply, sensitive: cyber.Sensitive);
+            // Call Mode: sensitive content stays unspoken, but the
+            // call must not stall — speak only a safe pointer.
+            if (_callActive && cyber.Sensitive)
+                SpeakReply("Screen par dikha diya, Sir. Bolna safe nahi hai.");
             return;
         }
         if (await TryAgentMemoryAsync(q) is { } am)
@@ -1081,11 +1175,8 @@ public sealed partial class MainWindow : Window
                     catch { }
                 }
                 if (reply.Length == 0)
-                    reply = LangMirror.Pick(q,
-                        "Sir, I did not get a correct answer just now. Please check the internet and ask again, or say 'search online " + q + "'.",
-                        "Sir, abhi sahi jawab nahi mila. Internet check karke phir bolo, ya 'search online " + q + "' bolo.",
-                        "Sir, ekhon sothik answer pelam na. Internet check kore abar bolo, " +
-                        "ba 'search online " + q + "' bolo.");
+                    reply = "Sir, ekhon sothik answer pelam na. Internet check kore abar bolo, " +
+                            "ba 'search online " + q + "' bolo.";
                 brain = "Web";
             }
             reply = ToolSuggestion.Sanitize(reply,
@@ -1272,10 +1363,9 @@ public sealed partial class MainWindow : Window
                     {
                         // v5.8.2: no match = honest fail, current
                         // hologram stays, never a random model.
-                        reply = result.Message + LangMirror.Pick(q,
-                            $" I did not find a correct model for '{lbl}', Sir. I will not show a random model — please tell me the exact name.",
-                            $" '{lbl}' ka sahi model nahi mila, Sir. Random model nahi dikhaunga — exact name bolo.",
-                            $" '{lbl}' er sothik model pelam na, Sir. Random model dekhai na — exact name bolo.");
+                        reply = result.Message +
+                            $" '{lbl}' ka sahi model nahi mila, Sir. " +
+                            "Random model nahi dikhaunga — exact name bolo.";
                         _state = _holo.Active
                             ? JarvisState.Object : JarvisState.Speaking;
                         JarvisCore.SaveChat("user", q);
@@ -1813,8 +1903,8 @@ public sealed partial class MainWindow : Window
     {
         if (_voice.IsListening) { _voice.StopListening(send: true); return; }
         _micTest = true;
-        VoiceState.Text = "Mic test: say something, Sir… (3-4 seconds, then stop)";
-        StartListeningUi("Mic test — say something, Sir…");
+        VoiceState.Text = "Mic test: bolo kuch, Sir… (3-4 second, fir ruk jao)";
+        StartListeningUi("Mic test — bolo, Sir…");
     }
     async void OnSetupProvider(object sender, RoutedEventArgs e)
     {
@@ -2337,6 +2427,264 @@ public sealed partial class MainWindow : Window
         return null;
     }
 
+    // ---- Call Mode (next version): continuous conversation ----
+    void SetCallState(CallState state)
+    {
+        CallMode.State = state;
+        _state = state switch
+        {
+            CallState.Listening => JarvisState.Listening,
+            CallState.Thinking => JarvisState.Thinking,
+            CallState.Speaking => JarvisState.Speaking,
+            _ => _holo.Active ? JarvisState.Object : JarvisState.Idle,
+        };
+        CallStateLabel.Text = state switch
+        {
+            CallState.Listening => "📞 Call — Listening… bolo, Sir",
+            CallState.Thinking => "📞 Call — Thinking…",
+            CallState.Speaking => "📞 Call — Speaking… (beech me bolo, ruk jaunga)",
+            _ => "📞 Call",
+        };
+    }
+
+    void OnCallButton(object sender, RoutedEventArgs e)
+    {
+        if (_callActive) { EndCall(speak: true); return; }
+        SettingsPanel.Visibility = Visibility.Collapsed;
+        StartCall();
+    }
+    void OnEndCall(object sender, RoutedEventArgs e) => EndCall(speak: true);
+
+    void OnCallMute(object sender, RoutedEventArgs e)
+    {
+        _callMuted = !_callMuted;
+        CallMuteButton.Content = _callMuted ? "🔊 Unmute" : "🔇 Mute";
+        if (_callMuted)
+        {
+            try { _voice.StopSpeaking(); _voice.CancelListening(); } catch { }
+            CallStateLabel.Text = "📞 Call — Muted (Unmute dabao)";
+        }
+        else CallRelisten();
+    }
+
+    // ---- v5.9.0 incoming call: Jarvis khud call kare ----
+    bool ShowIncomingCall(string kind, string reason, bool important)
+    {
+        if (!IncomingCallPolicy.ShouldCall(_prod.IncomingCallEnabled,
+                _prod.IncomingImportantOnly, _prod.QuietHours, kind,
+                important, DateTime.Now, _callActive))
+            return false;
+        _incomingKind = kind; _incomingReason = reason;
+        IncomingCallReason.Text = reason;
+        IncomingCallPanel.Visibility = Visibility.Visible;
+        _avatarWasOnBeforeCall = _holoSettings.AvatarMode;
+        _ = SetAvatarAsync(true, null);
+        _state = JarvisState.Listening;
+        JarvisCore.Log("incoming call shown kind=" + kind);
+        _ringCts?.Cancel();
+        _ringCts = new System.Threading.CancellationTokenSource();
+        var token = _ringCts.Token;
+        _ = Task.Run(async () =>
+        {
+            // Ringtone: gentle double-beep, 30 s max, then decline path.
+            for (int i = 0; i < 15 && !token.IsCancellationRequested; i++)
+            {
+                try { Console.Beep(880, 220); await Task.Delay(180, token);
+                      Console.Beep(880, 220); await Task.Delay(1400, token); }
+                catch { break; }
+            }
+            if (!token.IsCancellationRequested)
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (IncomingCallPanel.Visibility == Visibility.Visible)
+                        DeclineIncoming(auto: true);
+                });
+        });
+        return true;
+    }
+
+    void StopRinging()
+    {
+        try { _ringCts?.Cancel(); } catch { }
+        IncomingCallPanel.Visibility = Visibility.Collapsed;
+    }
+
+    // Update summary from connected sources only, honest gaps.
+    string BuildUpdateSummary()
+    {
+        var upcoming = new ToolStore().UpcomingReminders(3);
+        string today = upcoming.Count == 0
+            ? "Aaj ka kaam: koi reminder/agenda nahi hai"
+            : "Aaj ka kaam: " + string.Join("; ",
+                upcoming.Select(r => r.title + " (" +
+                    r.due.ToLocalTime().ToString("h:mm tt") + ")"));
+        var aSet = AssistantSettings.Load();
+        string mail = aSet.HasSecret("gmail-token") || aSet.ImapHost.Length > 0
+            ? "Mail connected hai, 'mail check karo' bolo to padh dunga"
+            : "Mail connected nahi hai, isliye mail update nahi de sakta";
+        string project = "Project progress ke liye koi connected project source nahi hai, jo bataoge wahi yaad rakhunga";
+        return "Hello, Sir. Update call hai. " + today + ". " +
+               mail + ". " + project + ". Bolo, kya karna hai?";
+    }
+
+    void OnIncomingAccept(object sender, RoutedEventArgs e)
+    {
+        StopRinging();
+        SettingsPanel.Visibility = Visibility.Collapsed;
+        StartCall(BuildUpdateSummary());
+    }
+
+    void DeclineIncoming(bool auto)
+    {
+        StopRinging();
+        if (!_avatarWasOnBeforeCall && !_callActive)
+            _ = SetAvatarAsync(false, null);
+        string msg = IncomingCallPolicy.DeclineMessage(_incomingReason);
+        try
+        {
+            new ToolStore().AddReminder(_incomingReason,
+                DateTimeOffset.Now.AddMinutes(
+                    IncomingCallPolicy.DeclineSnoozeMinutes));
+        }
+        catch { }
+        JarvisCore.SaveChat("jarvis", msg);
+        SetReply("[Call] " + msg, msg);
+        _state = JarvisState.Idle;
+        MaybeRestartWake();
+    }
+    void OnIncomingDecline(object sender, RoutedEventArgs e) =>
+        DeclineIncoming(auto: false);
+    void OnTestIncomingCall(object sender, RoutedEventArgs e)
+    {
+        SettingsPanel.Visibility = Visibility.Collapsed;
+        if (!ShowIncomingCall("today",
+                "Test update call: aaj ka kaam, project progress, mail update.",
+                important: true))
+            SetReply("[Call] Incoming call abhi band hai ya quiet hours hai, Sir. Settings me check karo.",
+                     "Incoming call abhi band hai ya quiet hours hai, Sir. Settings me check karo.");
+    }
+
+    void StartCall(string? firstLine = null)
+    {
+        if (_callActive) { CallRelisten(); return; }
+        _callActive = true;
+        _callMuted = false;
+        CallMuteButton.Content = "🔇 Mute";
+        CallMode.Active = true;
+        _callSilences = 0;
+        // Animated avatar saamne: modest man/woman, lip-sync + blink
+        // + nod/lean/gesture. Previous core/avatar choice restored
+        // on End. Model missing = honest note, call still works.
+        _avatarWasOnBeforeCall = _holoSettings.AvatarMode;
+        _ = SetAvatarAsync(true, null).ContinueWith(t =>
+        {
+            if (t.IsCompletedSuccessfully && !_avatarHolo.Active)
+                DispatcherQueue.TryEnqueue(() =>
+                    CallNoteLabel.Text = "Avatar model library me nahi hai, Sir — core dikhega, call chalegi. " + CallMode.HonestNote);
+        });
+        _wakeArmed = false;
+        _dictating = false; _micTest = false;
+        try { _voice.CancelListening(); _voice.StopSpeaking(); } catch { }
+        CallPanel.Visibility = Visibility.Visible;
+        string greet = firstLine ?? ("Hello, Sir. Call mode on hai. Bolo, mai sun raha hu. " +
+            "Beech me bolne se mai ruk jaunga. Band karna ho to bolo, bye.");
+        JarvisCore.SaveChat("jarvis", greet);
+        SetReply("[Call] " + greet, greet);
+        SetCallState(CallState.Speaking);
+        SpeakReply(greet); // PlaybackFinished -> CallRelisten
+        JarvisCore.Log("call mode started");
+    }
+
+    void EndCall(bool speak)
+    {
+        if (!_callActive) return;
+        _callActive = false;
+        _callMuted = false;
+        CallMode.Active = false;
+        CallMode.State = CallState.Off;
+        CallPanel.Visibility = Visibility.Collapsed;
+        if (!_avatarWasOnBeforeCall) _ = SetAvatarAsync(false, null);
+        try { _voice.CancelListening(); } catch { }
+        _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
+        JarvisCore.Log("call mode ended");
+        if (speak)
+        {
+            string bye = "Theek hai, Sir. Call band. Phir baat karte hain.";
+            JarvisCore.SaveChat("jarvis", bye);
+            SetReply("[Call] " + bye, bye);
+            SpeakReply(bye); // call inactive: no re-listen, wake resumes
+        }
+        else MaybeRestartWake();
+    }
+
+    // Next turn: listen again (VAD ends the turn on silence).
+    void CallRelisten()
+    {
+        if (!_callActive || _callMuted) return;
+        if (_voice.IsListening) return; // barge capture already running
+        SetCallState(CallState.Listening);
+        ReplyText.Text = "[Call] Listening… bolo, Sir.";
+        _voice.StartListening(callMode: true);
+        if (!_voice.IsListening && _callActive)
+        {
+            // Mic failed to open; Error handler ends the call.
+            SetCallState(CallState.Thinking);
+        }
+    }
+
+    // A heard call turn: end/adaptation handled locally, anything
+    // else goes through the normal intent-first pipeline
+    // (commands, holograms, brain) with short spoken replies.
+    void HandleCallTurn(string heardRaw)
+    {
+        string heard = CallMode.NormalizeHeard(heardRaw);
+        if (heard.Length == 0) { CallRelisten(); return; }
+        _callSilences = 0;
+        _lastCallHeard = heard;
+        if (CallMode.IsEndCommand(heard)) { EndCall(speak: true); return; }
+        if (CallAdaptParser.Parse(heard) is { } adapt)
+        {
+            // Save everywhere it must survive: rules/mistake store,
+            // long-term memory, and (for mistakes) the brain
+            // mistake notebook. Secrets already refused by parser.
+            _callStore.Add(adapt.Kind,
+                adapt.Kind == "mistake" ? adapt.Value : adapt.MemoryFact);
+            try
+            {
+                _memory.Remember(adapt.MemoryFact,
+                    category: adapt.Kind == "preference" ? "preference"
+                        : adapt.Kind == "name" || adapt.Kind == "callname"
+                            ? "identity" : "general",
+                    source: "call-mode");
+            }
+            catch { }
+            if (adapt.Kind == "mistake")
+                BrainV51.AddCallMistake(heard, adapt.Value);
+            if (adapt.Kind == "callname")
+            {
+                _prod.CallName = adapt.Value;
+                _prod.Honorific = "Name";
+                _prod.ProfileAsked = true;
+                _prod.Save();
+            }
+            if (adapt.Kind == "name" && _prod.UserName.Length == 0)
+            {
+                _prod.UserName = adapt.Value;
+                _prod.Save();
+            }
+            AppendChat("user", heard);
+            JarvisCore.SaveChat("user", heard);
+            JarvisCore.SaveChat("jarvis", adapt.Reply);
+            SetReply("[Call] " + adapt.Reply, adapt.Reply);
+            SetCallState(CallState.Speaking);
+            SpeakReply(adapt.Reply); // finished -> re-listen
+            JarvisCore.Log("call adaptation saved kind=" + adapt.Kind);
+            return;
+        }
+        SetCallState(CallState.Thinking);
+        SendQuestion(heard);
+    }
+
     async void SpeakReply(string reply)
     {
         // v5.4 speech race + stuck-Speaking fix: latest reply wins;
@@ -2344,12 +2692,23 @@ public sealed partial class MainWindow : Window
         // (callers set Speaking before calling), and a watchdog
         // clears Speaking if playback-finished never arrives.
         int gen = ++_speakGen;
+        // Call Mode: spoken reply is short (full text stays in
+        // chat) and uses the profile honorific (Sir/Madam/name).
+        if (_callActive) reply = CallMode.ShortSpoken(reply);
+        reply = _prod.ApplyHonorific(reply);
         if (!_voiceSettings.SpeakReplies || _voiceSettings.Muted ||
+            (_callActive && _callMuted) ||
             string.IsNullOrWhiteSpace(reply))
         {
             if (_state == JarvisState.Speaking)
                 _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
-            MaybeRestartWake();
+            if (_callActive)
+            {
+                // Muted call still continues: brief pause, listen.
+                await Task.Delay(600);
+                if (gen == _speakGen && !_callMuted) CallRelisten();
+            }
+            else MaybeRestartWake();
             return;
         }
         try
@@ -2361,7 +2720,7 @@ public sealed partial class MainWindow : Window
             {
                 if (_state == JarvisState.Speaking)
                     _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
-                MaybeRestartWake();
+                if (_callActive) CallRelisten(); else MaybeRestartWake();
                 return;
             }
             // Watchdog: poll until playback ends (normal path is the
@@ -2373,7 +2732,7 @@ public sealed partial class MainWindow : Window
                 !_voice.IsSpeaking)
             {
                 _state = _holo.Active ? JarvisState.Object : JarvisState.Idle;
-                MaybeRestartWake();
+                if (_callActive) CallRelisten(); else MaybeRestartWake();
             }
         }
         catch (Exception ex)
@@ -2382,7 +2741,7 @@ public sealed partial class MainWindow : Window
             JarvisCore.Log("voice speak failed: " + ex.Message);
             ReplyText.Text += "\n[Voice] Voice unavailable, Sir.";
             if (_state == JarvisState.Speaking) _state = JarvisState.Idle;
-            MaybeRestartWake();
+            if (_callActive) CallRelisten(); else MaybeRestartWake();
         }
     }
 
@@ -2398,6 +2757,14 @@ public sealed partial class MainWindow : Window
 
     void OnMic(object sender, RoutedEventArgs e)
     {
+        if (_callActive)
+        {
+            // Mic tap during a call sends the turn now (or barges).
+            if (_voice.IsSpeaking) _voice.StopSpeaking();
+            if (_voice.IsCallListening) _voice.StopListening(send: true);
+            else CallRelisten();
+            return;
+        }
         if (_voice.IsListening) { _voice.StopListening(send: true); return; }
         if (_voice.IsSpeaking) _voice.StopSpeaking(); // barge-in
         StartListeningUi("Listening… click mic again to send, Esc to cancel.");
@@ -2412,7 +2779,9 @@ public sealed partial class MainWindow : Window
         string meter = new string('█', bars) + new string('░', 10 - bars);
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (_state == JarvisState.Listening)
+            if (_callActive && CallMode.State == CallState.Listening)
+                ReplyText.Text = $"[Call] Listening… {meter}  (bolo, rukne par mai jawab dunga)";
+            else if (_state == JarvisState.Listening)
                 ReplyText.Text = $"Listening… {meter}  (click mic / release Space to send, Esc cancel)";
         });
     }
@@ -2526,6 +2895,28 @@ public sealed partial class MainWindow : Window
             }
             return;
         }
+        // Call Mode turn: transcribe, then HandleCallTurn loops.
+        if (_callActive)
+        {
+            DispatcherQueue.TryEnqueue(async () =>
+            {
+                SetCallState(CallState.Thinking);
+                ReplyText.Text = "[Call] Samajh raha hu, Sir…";
+                try
+                {
+                    var (text, _) = await _voice.TranscribeAsync(samples);
+                    HandleCallTurn(text);
+                }
+                catch (Exception ex)
+                {
+                    JarvisCore.Log("call transcribe failed: " + ex.Message);
+                    ReplyText.Text = "[Call] Awaz clear nahi aayi, Sir. " +
+                        "Phir se bolo.";
+                    CallRelisten();
+                }
+            });
+            return;
+        }
         // v2.7 wake word: "Jarvis" alone -> listen; "Jarvis, open
         // notepad" -> command in same sentence. Wake word must start
         // the sentence (false-wake guard).
@@ -2602,6 +2993,7 @@ public sealed partial class MainWindow : Window
     }
     void MaybeRestartWake()
     {
+        if (_callActive) return; // call owns the mic
         var (batt, charging) = BatteryNow();
         _wakePausedBattery = _voiceSettings.WakeWord && !charging && batt >= 0 && batt < 30;
         if (WakePolicy.ShouldRun(_voiceSettings.WakeWord, _prod.SafeMode, batt, charging)
@@ -2618,6 +3010,12 @@ public sealed partial class MainWindow : Window
             bool should = WakePolicy.ShouldRun(_voiceSettings.WakeWord, _prod.SafeMode, batt, charging);
             if (should && !_wakeArmed && !_voice.IsListening && !_voice.IsSpeaking
                 && _state != JarvisState.Thinking) MaybeRestartWake();
+            if (_callActive)
+            {
+                WakeLabel.Text = "📞 Call mode — " + CallMode.State;
+                WakeLabel.Foreground = ChatBrush("header");
+                return;
+            }
             bool listening = _wakeArmed && _voice.IsWakeListening;
             WakeDot.Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(
                 listening ? Windows.UI.Color.FromArgb(255, 53, 224, 101)
@@ -2633,6 +3031,7 @@ public sealed partial class MainWindow : Window
 
     void OpenSettings()
     {
+        if (_callActive) EndCall(speak: false);
         _voice.CancelListening(); _wakeArmed = false;
         var s = BrainSettings.Load();
         _uiProvider = s.Provider;
@@ -2653,6 +3052,10 @@ public sealed partial class MainWindow : Window
         MuteToggle.IsOn = _voiceSettings.Muted;
         WakeToggle.IsOn = _voiceSettings.WakeWord;
         VoiceState.Text = VoicePaths.StatusText();
+        CallNotebookState.Text = _callStore.NotebookText();
+        IncomingCallToggle.IsOn = _prod.IncomingCallEnabled;
+        IncomingImportantOnlyToggle.IsOn = _prod.IncomingImportantOnly;
+        QuietHoursBox.Text = _prod.QuietHours;
         ToolsToggle.IsOn = ToolSettings.Load().ToolsEnabled;
         _holoSettings = HologramSettings.Load();
         AutoRotateToggle.IsOn = _holoSettings.AutoRotate;
@@ -2809,6 +3212,9 @@ public sealed partial class MainWindow : Window
         if (ChatToggle.IsOn != _chatOpen) SetChatOpen(ChatToggle.IsOn);
         var webSettings = WebSettings.Load();
         webSettings.WebSearchEnabled = WebToggle.IsOn; webSettings.Save();
+        _prod.IncomingCallEnabled = IncomingCallToggle.IsOn;
+        _prod.IncomingImportantOnly = IncomingImportantOnlyToggle.IsOn;
+        _prod.QuietHours = QuietHoursBox.Text.Trim();
         _prod.MinimizeToTray = TrayToggle.IsOn;
         _prod.AutoQuality = AutoQualityToggle.IsOn;
         _prod.SafeMode = SafeModeToggle.IsOn;
@@ -2829,7 +3235,7 @@ public sealed partial class MainWindow : Window
         bool pinTooShort = PhonePinBox.Password.Length is > 0 and < 8;
         if (PhonePinBox.Password.Length >= 8) aSave.SetPhonePin(PhonePinBox.Password);
         if (pinTooShort)
-            PhoneState.Text = "Phone PIN must be 8+ characters, Sir. Old PIN unchanged.";
+            PhoneState.Text = "Phone PIN 8+ character hote hobe, Sir. Old PIN unchanged.";
         aSave.SaveSecret("ha-token", HaTokenBox.Password);
         aSave.SaveSecret("telegram-token", TelegramTokenBox.Password);
         aSave.SaveSecret("gmail-token", GmailTokenBox.Password);
@@ -2983,8 +3389,10 @@ public sealed partial class MainWindow : Window
                     ChatScroll.ViewportHeight, ChatScroll.ScrollableHeight), null, true);
             e.Handled = true; return;
         }
+        if (e.Key == VirtualKey.Escape && _callActive)
+        { EndCall(speak: true); e.Handled = true; return; }
         // Space hold = push-to-talk (only when not typing a question).
-        if (e.Key == VirtualKey.Space && AskBox.Text.Length == 0 && !_spaceHeld)
+        if (e.Key == VirtualKey.Space && AskBox.Text.Length == 0 && !_spaceHeld && !_callActive)
         {
             _spaceHeld = true;
             if (_voice.IsSpeaking) _voice.StopSpeaking(); // barge-in

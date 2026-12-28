@@ -157,6 +157,25 @@ public static class BrainV51
         }
     }
 
+    // Call Mode mode: user-corrected mistake goes into the same
+    // error/mistake notebook (secret-scrubbed by Clean/AddError).
+    public static void AddCallMistake(string question, string reason,
+        string? dir = null)
+    {
+        AddError(new ErrorEntry
+        {
+            Id = "call-" + Guid.NewGuid().ToString("N")[..12],
+            Q = Clean(question, 220),
+            A = "",
+            Source = "CallMode",
+            Topic = "call",
+            Eval = 0,
+            Reason = Clean(reason, 220),
+            Fix = "Call correction note: agli baar ye galti repeat " +
+                  "nahi karni; rule call-adaptation me bhi hai.",
+        }, dir);
+    }
+
     // Pull bad-feedback / low-eval traces into the notebook.
     public static int SyncErrors(string? dir = null)
     {

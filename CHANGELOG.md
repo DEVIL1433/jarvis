@@ -5,6 +5,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.9.7] - 2026-12-29
+
+### Fixed
+- Startup crash / black screen: Call Mode incoming-call panel state is now cached in a plain flag, so the background draw thread never touches XAML (0x8001010E wrong-thread crash). Hologram core, cards and Design B dock draw again on launch; safety guard added so a draw error can never close the app. Includes v5.9.4 clipboard, v5.9.5 study and v5.9.6 PC health. Publisher xdynamo25.
+
+## [5.9.6] - 2026-12-29
+
+### Added
+- PC health (battery/charging, RAM/CPU heavy apps, disk, honest temperature, warning thresholds, charger reminder). Also includes v5.9.4 clipboard helper and v5.9.5 study mode plus. Final: Call Mode + avatar + incoming update call + morning briefing + screenshot explain + file finder + clipboard + study + PC health. Design B dock unchanged, Publisher xdynamo25.
+
+
+## [5.9.4] - 2026-12-29
+
+### Added
+- Clipboard helper: explain/translate Hindi-English-Bengali on command, approval before reading, chat only, never auto-send.
+
+
 ## [5.9.3] - 2026-12-29
 
 ### Added

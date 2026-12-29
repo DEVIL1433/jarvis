@@ -700,8 +700,15 @@ public static class StudyMode
         bool ok = letter - 'A' == l.Answer;
         Mark(l.N, ok);
         int done = _quizLesson; _quizLesson = 0;
+        if (!ok)
+        {
+            try { BrainV51.AddCallMistake(
+                $"Study lesson {done} quiz: {l.Quiz}",
+                $"Correct: {(char)('A' + l.Answer)}) {l.Options[l.Answer]}"); }
+            catch { }
+        }
         return ok ? $"Correct, Sir! Lesson {done} done. Say 'next lesson'."
-                  : $"Wrong, Sir. Correct is {(char)('A' + l.Answer)}) {l.Options[l.Answer]}. Say 'lesson {done}' again, or 'next lesson'.";
+                  : $"Wrong, Sir. Correct is {(char)('A' + l.Answer)}) {l.Options[l.Answer]}. Mistake notebook me note kar liya. Say 'lesson {done}' again, or 'next lesson'.";
     }
 }
 

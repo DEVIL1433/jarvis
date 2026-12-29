@@ -957,8 +957,8 @@ public static class Program
                     !Router.SuggestionAllowed("what is the gold price", "open_url",
                         new Dictionary<string,string>{{"url","https://example.com"}}, out _) &&
                     PriceIntent.Parse("what is the gold price")?.Kind == "gold");
-                Check("prod-version-about", AppInfo.Version == "5.9.3.0" &&
-                    AppInfo.AboutText().Contains("5.9.3.0") &&
+                Check("prod-version-about", AppInfo.Version == "5.9.7.0" &&
+                    AppInfo.AboutText().Contains("5.9.7.0") &&
                     AppInfo.AboutText().Contains("call mode"));
                 var v47fails = V47.SelfTest();
                 Check("v47-security-features", v47fails.Count == 0, string.Join(",", v47fails));
@@ -984,6 +984,15 @@ public static class Program
                 var briefingFails = BriefingOnOpen.SelfTest();
                 var screenFails = ScreenshotExplain.SelfTest();
                 var fileFails = FileFinder.SelfTest();
+                var clipFails = ClipboardHelper.SelfTest();
+                var studyFails = StudyPlus.SelfTest();
+                var healthFails = PcHealth.SelfTest();
+                Check("pc-health", healthFails.Count == 0,
+                    string.Join(",", healthFails));
+                Check("study-mode-plus", studyFails.Count == 0,
+                    string.Join(",", studyFails));
+                Check("clipboard-helper", clipFails.Count == 0,
+                    string.Join(",", clipFails));
                 Check("file-finder", fileFails.Count == 0,
                     string.Join(",", fileFails));
                 Check("screenshot-explain", screenFails.Count == 0,
@@ -1997,7 +2006,7 @@ public static class Program
                     glbMs.Write(padBin);
                     byte[] qBytes = glbMs.ToArray();
                     var (qValid, qErr, qTris) = WebModels.ValidateGlb(qBytes);
-                    string qPath = Path.Combine(JarvisCore.DataDir, "quantized-test.glb");
+                    string qPath = Path.Combine(JarvisCore.DataDir, "quantized-test-" + Guid.NewGuid().ToString("N") + ".glb");
                     File.WriteAllBytes(qPath, qBytes);
                     var qMesh = GltfLoader.Load(qPath);
                     bool qOk = qValid && qTris == 2 && qMesh.TriangleCount == 2 &&

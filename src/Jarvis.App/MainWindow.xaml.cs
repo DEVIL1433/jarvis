@@ -66,10 +66,13 @@ public sealed partial class MainWindow : Window
     bool _micTest; // v5.8.2 Settings mic test: transcribe only, no command
     // Call Mode (next version) state (continuous conversation)
     bool _callActive;
+    volatile bool _incomingVisible; // UI-thread cached; OnUpdate game-loop must never touch XAML (v5.9.6 crash 0x8001010E)
     bool _callMuted;
     bool _avatarWasOnBeforeCall;
     string _incomingKind = "", _incomingReason = "";
     List<string> _fileMatches = new(); // v5.9.3 file finder
+    int _flashcardLesson; // v5.9.5 study flashcard
+    DateTime _lastBatteryWarn = DateTime.MinValue; // v5.9.6
     System.Threading.CancellationTokenSource? _ringCts;
     int _callSilences;
     string _lastCallHeard = "";
@@ -528,6 +531,25 @@ public sealed partial class MainWindow : Window
         bool hasReply = ReplyText.Text.Length > 0;
         ReplyStrip.Visibility = hasReply ? Visibility.Visible : Visibility.Collapsed;
         _holo.SuppressLabel = hasReply;
+        // v5.9.6 charger reminder: battery <30% discharging, 30 min gap.
+        try
+        {
+            if ((DateTime.Now - _lastBatteryWarn).TotalMinutes > 30 &&
+                !_callActive)
+            {
+                int bp = Windows.System.Power.PowerManager.RemainingChargePercent;
+                bool chg = Windows.System.Power.PowerManager.BatteryStatus !=
+                           Windows.System.Power.BatteryStatus.Discharging;
+                if (!chg && bp >= 0 && bp < 30)
+                {
+                    _lastBatteryWarn = DateTime.Now;
+                    string warn = $"Battery {bp}% hai, Sir — charger lagao.";
+                    ReplyText.Text = "[PC] " + warn;
+                    SpeakReply(warn);
+                }
+            }
+        }
+        catch { }
         try
         {
             foreach (var (id, title) in new ToolStore().DueReminders())
@@ -567,12 +589,18 @@ public sealed partial class MainWindow : Window
 
     void OnUpdate(ICanvasAnimatedControl sender, CanvasAnimatedUpdateEventArgs args)
     {
+        try { OnUpdateInner(sender, args); }
+        catch (Exception ex) { if (!_updateFailLogged) { _updateFailLogged = true; JarvisCore.Log("update FAIL: " + ex); } }
+    }
+    bool _updateFailLogged;
+    void OnUpdateInner(ICanvasAnimatedControl sender, CanvasAnimatedUpdateEventArgs args)
+    {
         float dt = (float)args.Timing.ElapsedTime.TotalSeconds;
         _morph += Math.Clamp(_morphTarget - _morph, -dt * 0.7f, dt * 0.7f);
         _holo.AutoRotate = _holoSettings.AutoRotate;
         _holo.Update(dt);
         if ((_holoSettings.AvatarMode || _callActive ||
-             IncomingCallPanel.Visibility == Visibility.Visible) && _avatarHolo.Active)
+             _incomingVisible) && _avatarHolo.Active)
         {
             _avatar.CallModeOn = _callActive;
             _avatar.Update(dt, _state, _voice.CurrentAmplitude, _micLevel);
@@ -668,6 +696,98 @@ public sealed partial class MainWindow : Window
         {
             AppendChat("user", originalQ);
             EndCall(speak: true);
+            return;
+        }
+        // v5.9.6 PC health.
+        if (PcHealth.Parse(originalQ) != null)
+        {
+            AppendChat("user", originalQ);
+            string healthReply = PcHealth.Report();
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", healthReply);
+            SetReply("[PC] " + healthReply.Split('\n')[1], healthReply);
+            _state = JarvisState.Speaking;
+            SpeakReply(healthReply.Split('\n')[1]);
+            return;
+        }
+        // v5.9.5 study mode plus (lessons/quiz/flashcard/mistakes).
+        if (StudyPlus.Parse(originalQ) is string studyCmd)
+        {
+            AppendChat("user", originalQ);
+            var prog = StudyMode.Progress();
+            string studyReply = studyCmd switch
+            {
+                "menu" => StudyPlus.Menu(prog.done, prog.quizOk, prog.next),
+                "progress" => $"Progress, Sir: {prog.done}/14 lessons, {prog.quizOk} quiz correct. Next lesson {prog.next}. Progress saved hai.",
+                "flashcard" => "Flashcard, Sir:\nFront: " +
+                    StudyPlus.Flashcard(prog.next).front +
+                    "\nSoch ke bolo 'answer dikhao', ya 'lesson " + prog.next + "' padho.",
+                "quiz" => StudyMode.LessonText(prog.next),
+                "mistakes" => _callStore.NotebookText(),
+                _ => StudyPlus.Menu(prog.done, prog.quizOk, prog.next),
+            };
+            if (studyCmd == "quiz") StudyMode.SetQuiz(prog.next);
+            if (studyCmd == "flashcard") _flashcardLesson = prog.next;
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", studyReply);
+            SetReply("[Study] " + studyReply.Split('\n')[0], studyReply);
+            _state = JarvisState.Speaking;
+            SpeakReply(studyReply.Split('\n')[0]);
+            return;
+        }
+        if (low.Trim().TrimEnd('.', '!', '?') is "answer dikhao" or "show answer"
+            && _flashcardLesson > 0)
+        {
+            string back = "Answer, Sir: " + StudyPlus.Flashcard(_flashcardLesson).back;
+            _flashcardLesson = 0;
+            AppendChat("user", originalQ);
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", back);
+            SetReply("[Study] " + back.Split('\n')[0], back);
+            _state = JarvisState.Speaking;
+            SpeakReply(back.Split('\n')[0]);
+            return;
+        }
+        // v5.9.4 clipboard helper: approval, chat only, never send.
+        if (ClipboardHelper.Parse(originalQ) is { } clipReq)
+        {
+            AppendChat("user", originalQ);
+            if (!await ConfirmAsync("clipboard_read",
+                    "Read your clipboard text now and " + clipReq.action +
+                    " it here in chat (never sent anywhere)",
+                    "Clipboard"))
+            {
+                SetReply("[Clipboard] Theek hai, Sir. Clipboard nahi padha.",
+                         "Theek hai, Sir. Clipboard nahi padha.");
+                return;
+            }
+            string clip = "";
+            try
+            {
+                var content = Windows.ApplicationModel.DataTransfer.Clipboard.GetContent();
+                if (content.Contains(Windows.ApplicationModel.DataTransfer.StandardDataFormats.Text))
+                    clip = await content.GetTextAsync() ?? "";
+            }
+            catch { }
+            if (clip.Trim().Length == 0)
+            {
+                SetReply("[Clipboard] Clipboard me text nahi hai, Sir. Pehle kuch copy karo.",
+                         "Clipboard me text nahi hai, Sir.");
+                return;
+            }
+            if (clip.Length > 4000) clip = clip[..4000];
+            _state = JarvisState.Thinking;
+            ReplyText.Text = "[Clipboard] Samajh raha hu, Sir…";
+            var (clipReply, _) = await BrainSummariseAsync(
+                ClipboardHelper.BrainPrompt(clipReq.action, clipReq.target,
+                    SecretRedactor.Redact(clip)));
+            string full = clipReply +
+                "\n(Note: clipboard sirf yahi chat me use hua, kahi bheja nahi.)";
+            JarvisCore.SaveChat("user", originalQ);
+            JarvisCore.SaveChat("jarvis", full);
+            SetReply("[Clipboard] " + full.Split('\n')[0], full);
+            _state = JarvisState.Speaking;
+            SpeakReply(full.Split('\n')[0]);
             return;
         }
         // v5.9.3 file finder: show matches, open only on confirm.
@@ -2537,7 +2657,7 @@ public sealed partial class MainWindow : Window
             return false;
         _incomingKind = kind; _incomingReason = reason;
         IncomingCallReason.Text = reason;
-        IncomingCallPanel.Visibility = Visibility.Visible;
+        IncomingCallPanel.Visibility = Visibility.Visible; _incomingVisible = true;
         _avatarWasOnBeforeCall = _holoSettings.AvatarMode;
         _ = SetAvatarAsync(true, null);
         _state = JarvisState.Listening;
@@ -2567,7 +2687,7 @@ public sealed partial class MainWindow : Window
     void StopRinging()
     {
         try { _ringCts?.Cancel(); } catch { }
-        IncomingCallPanel.Visibility = Visibility.Collapsed;
+        IncomingCallPanel.Visibility = Visibility.Collapsed; _incomingVisible = false;
     }
 
     // Update summary from connected sources only, honest gaps.
